@@ -77,9 +77,9 @@ Add tasks, contracts or data-model files only for large features.
 | 057 | [Update channels](057-update-channels/plan.md) | built 2026-12-18; edge installs wait on edge's key |
 | 059 | [One list of graphs, and Connections apart](059-unified-graph-picker/plan.md) | built 2026-12-26 |
 | 060 | [Stored questions and actions where people work](060-stored-workflows/plan.md) | built 2026-12-26 |
-| 061 | [Views first, and one result in three modes](061-views-and-result-modes/plan.md) | built 2026-12-27 |
-| 062 | [A query's result is drawn as the Data grid is](062-grid-consistency/plan.md) | built 2026-12-27 |
-| 063 | [Arranging a view's answer: filters, order, groups, columns](063-view-arrangement/plan.md) | built 2026-12-27 |
+| 061 | [Views first, and one result in three modes](061-views-and-result-modes/plan.md) | built 2026-12-27; on the Data table's controls 2026-12-28 |
+| 062 | [A query's result is drawn as the Data grid is](062-grid-consistency/plan.md) | built 2026-12-27; on the Data table's controls 2026-12-28 |
+| 063 | [Arranging a view's answer: filters, order, groups, columns](063-view-arrangement/plan.md) | built 2026-12-27; on the Data table's controls 2026-12-28 |
 
 Each plan's first line holds its full status. 012 is not scheduled: it records every Omnigraph change Studio would use, what Studio does
 without it, and which plan waits on it. Each feature plan's Deferred section names its IDs.

@@ -237,21 +237,14 @@ impl ColumnLayout {
         self.hidden.iter().any(|hidden| hidden == key)
     }
 
+    /// The keys of the columns that can move: every one but the pinned one.
+    fn movable(all: &[ColumnSpec]) -> Vec<String> {
+        all.iter().skip(1).map(|c| c.key.clone()).collect()
+    }
+
     /// The unpinned columns' keys in this layout's order, hidden ones included.
     fn arranged(&self, all: &[ColumnSpec]) -> Vec<String> {
-        let rest = all.get(1..).unwrap_or_default();
-        let mut keys: Vec<String> = self
-            .order
-            .iter()
-            .filter(|key| rest.iter().any(|c| c.key == **key))
-            .cloned()
-            .collect();
-        for column in rest {
-            if !keys.contains(&column.key) {
-                keys.push(column.key.clone());
-            }
-        }
-        keys
+        studio_ui::column_order::arranged(&Self::movable(all), &self.order)
     }
 
     /// Every column in this layout's order, the pinned one first, with whether it shows.
@@ -282,12 +275,7 @@ impl ColumnLayout {
         if all.first().is_some_and(|first| first.key == key) {
             return;
         }
-        match self.hidden.iter().position(|hidden| hidden == key) {
-            Some(index) => {
-                self.hidden.remove(index);
-            }
-            None => self.hidden.push(key.to_owned()),
-        }
+        studio_ui::column_order::toggle(&mut self.hidden, key);
     }
 
     /// Shows every column, in schema order.
@@ -298,41 +286,18 @@ impl ColumnLayout {
 
     /// Moves a shown column `step` places among the shown ones; the pinned column stays.
     pub fn step(&mut self, all: &[ColumnSpec], key: &str, step: isize) {
-        let shown: Vec<String> = self
-            .arranged(all)
-            .into_iter()
-            .filter(|k| !self.is_hidden(k))
-            .collect();
-        let Some(from) = shown.iter().position(|k| k == key) else {
-            return;
-        };
-        let to = from as isize + step;
-        if to < 0 || to as usize >= shown.len() {
-            return;
-        }
-        self.move_onto(all, key, &shown[to as usize]);
+        studio_ui::column_order::step(
+            &mut self.order,
+            &self.hidden,
+            &Self::movable(all),
+            key,
+            step,
+        );
     }
 
     /// Puts `key` in `target`'s place: after it when moving right, before it when moving left.
     pub fn move_onto(&mut self, all: &[ColumnSpec], key: &str, target: &str) {
-        let mut keys = self.arranged(all);
-        let (Some(from), Some(to)) = (
-            keys.iter().position(|k| k == key),
-            keys.iter().position(|k| k == target),
-        ) else {
-            return;
-        };
-        if from == to {
-            return;
-        }
-        let moved = keys.remove(from);
-        keys.insert(to, moved);
-        let schema: Vec<&str> = all.iter().skip(1).map(|c| c.key.as_str()).collect();
-        self.order = if keys.iter().map(String::as_str).eq(schema) {
-            Vec::new()
-        } else {
-            keys
-        };
+        studio_ui::column_order::move_onto(&mut self.order, &Self::movable(all), key, target);
     }
 }
 
@@ -976,11 +941,7 @@ pub fn can_sort_by(columns: &[ColumnSpec], sort: &Sort) -> bool {
 
 /// How a Sort chip says an order: the property's title among `choices`, and an arrow.
 pub fn sort_label(choices: &[(String, String)], sort: &Sort) -> String {
-    let title = choices
-        .iter()
-        .find(|(name, _)| *name == sort.property)
-        .map_or(sort.property.as_str(), |(_, title)| title.as_str());
-    format!("{title} {}", if sort.descending { "↓" } else { "↑" })
+    studio_ui::ds::sort_label(choices, &sort.property, sort.descending)
 }
 
 /// The whole sentence a filter reads as, for a pill's tooltip: a group's parts joined.

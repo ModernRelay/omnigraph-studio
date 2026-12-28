@@ -1,6 +1,6 @@
 # 063: Arranging a view's answer (filters, order, groups, columns)
 
-Status: built 2026-12-27 (branch `feat/stored-workflows-b7`, with [060](../060-stored-workflows/plan.md) and [061](../061-views-and-result-modes/plan.md))
+Status: built 2026-12-27, consolidated onto the Data table's controls 2026-12-28 (branch `feat/stored-workflows-b7`, with [060](../060-stored-workflows/plan.md) and [061](../061-views-and-result-modes/plan.md))
 
 ## Problem
 
@@ -18,9 +18,12 @@ used by type tables); a stored question's view ignored them.
   Save as new view or the name dialog, as before.
 - V: layout is stable. Hiding or moving a column and narrowing rows change what is drawn, never the
   place of what stays; the column widths a person dragged stay with the column name.
-- VI, VIII: Arrange (`studio_query::ArrangeRows`, ctrl/cmd-alt-A) and Reset
-  (`studio_query::ResetArrangement`, ctrl/cmd-alt-shift-A) are actions with keys, tooltips and
-  palette entries; every control in the dialog is a real button, select or field, reached by Tab.
+- VI, VIII: there is no separate Arrange surface. The controls are the Data table's, with its
+  actions and keys: Add a filter (`studio_table::AddFilter`, ⌘F in the results), Clear filters
+  (`ClearFilters`, ⌘⌥⌫), ↵ and Esc for the filter being written (`ConfirmEdit`, `Cancel`,
+  in `QueryResults && editing`); Reset (`studio_query::ResetArrangement`, ⌘⌥⇧A) shows every row and
+  column. Every control is a real button or menu, reached by Tab, with a tooltip that says why
+  it is off.
 - IX: arranging is local work over rows the tab already holds (a result is capped by the server's
   answer limit); it runs once per change, never in a frame.
 
@@ -73,14 +76,25 @@ answer and changes nothing in it, so:
 - **Scope.** The bar always says "3 of 5 rows" (or "5 rows"), and what is on: filters, order,
   grouping, columns. Zero matches is an answer: "No rows match", with the way back.
 
-### The tab
+### The tab (consolidated 2026-12-28)
 
-- A stored read's answer has an **arrange bar** above its rows: the count and scope, what is not
-  applied and why, **Reset** and **Arrange**. Narrow windows (under 1,200 px) draw them as icons.
-- **Arrange** opens one dialog over a copy: filters (column, operator, value), sort and direction,
-  grouping, and columns (show, move earlier / later). Apply puts it into the tab; Cancel changes
-  nothing; Reset in the dialog clears it. A filter the dialog cannot edit (a kept operator) is
-  shown and removable, never rewritten.
+A stored read's answer has **the Data table's controls**, not a dialog of its own. One
+implementation draws them for both (`studio_ui::ds`, module `arrange`); the table and the tab
+differ only in what they act on.
+
+- **The bar** over the rows is the table's toolbar: the row count ("3 of 5 rows"), and the chips
+  Columns, Sort, Group and Filters. A set chip says what it is set to and clears with its ×.
+  Under 760 px (measured, as the table's toolbar is) the chips are their icons, with tooltips that
+  name them. Under the bar, while a filter stands, is written or something is not applied, is the
+  table's filter bar: filter pills (a click edits one in place), the filter being written as a
+  pill (column menu with kind icons, test menu offering exactly `Op::for_kind`, value field),
+  what is not applied and why, and Clear all. ↵ adds the filter, Esc drops it; a value the column
+  cannot be tested with is said in the draft, which stays (`projection::check_filter`).
+- **Headers** behave as the table's: a click orders ascending, descending, none; the arrow says
+  so; the ⋯ button and a right click open the column menu (order, group, filter, move, hide, show
+  all); dragging a header onto another moves it. Column widths stay as before.
+- Columns are moved, hidden and shown by the table's own rule (`studio_ui::column_order`), over the
+  names the answer has; a name it lacks stays where it was saved. The last column shown stays.
 - The tab's arrangement is the view's working copy: it is part of what makes a view's tab
   **changed** (the dot, Save, Save as new view, Revert), exactly as parameter values are. Save
   writes the arrangement into **this view only**; Save as new view writes it into a new view; Revert
@@ -93,7 +107,20 @@ answer and changes nothing in it, so:
   column still names its nodes. Choosing a node a filter removed leaves the selection alone.
 - Selection steps (↑ ↓ ← →) walk the rows and columns shown; a selection the new arrangement
   does not show is let go. The inspector, copy cell and copy row keep working on the answer's own
-  cells.
+  cells. A result is never edited.
+
+### What is shared with the Data table
+
+| Piece | Where | Data table | Query tab |
+|---|---|---|---|
+| Chip skeleton, Sort, Columns, Group, Filters chips | `ds::menu_chip` and friends | choices from the schema | choices from the answer's columns |
+| Filter being written (pill, menus, ↵/Esc) | `ds::filter_draft_pill` | `FilterHost`: paths, relationships, server tests | local typed operators |
+| Header: arrow, click, menu, drag | `ds::column_header`, `ds::column_menu` | server order | local order |
+| Column order, hide, move | `studio_ui::column_order` | `ColumnLayout` | `Arrangement` |
+| Width measure, compact rule | `ds::measure_width`, `ds::compact_toolbar` | toolbar | bar |
+
+What stays separate: the table builds queries and relationships against the server
+(`type_table::FilterHost`); the tab applies `studio_ui::projection` to rows it holds.
 
 ### Branch review
 
@@ -111,12 +138,11 @@ change a count and are not part of it.
 | All filters or none on drift | Apply the filters that still work | A half of a filter set silently shows more than the view means; the bar says what to fix |
 | `Arrangement` is a plain value over `SavedView`'s existing fields | New settings keys | The fields exist, are serialised, and compare, copy and revert as one value |
 | The projection lives in `studio_ui` | In `query_editor` | The review (a sibling feature crate) must count with it; `studio_ui` already depends on the settings types |
-| One dialog | A popover per concern | A value needs a text field; one place for keyboard order, Apply and Cancel |
+| The Data table's controls, one implementation | A dialog of its own (first built 2026-12-27) | Two ways to do one thing: a stored read's answer is a table, so it filters, sorts, groups and picks columns as one does, with the same keys and chips |
 | Local operators only | Translating to GQ and re-asking | No refetch; the engine's filters stay with Data's table |
 
 ## Deferred
 
-- Sorting by clicking a header, and dragging a column to reorder it.
 - Collapsible groups; aggregates per group.
 - A view of a `.gq` file's query keeps no arrangement (ad hoc `.gq` behaviour is unchanged).
 - Operators that need the engine (full text, relationships) wait on a server answer shape that
@@ -137,3 +163,11 @@ change a count and are not part of it.
   tab and uncounted in review; an untestable saved filter is said in the tab and unknown in review.
 - Offscreen snapshots against `omnigraph-server` 0.18.1 serving `dev/workflows` (synthetic): see
   the pull request's frames, `b7/customize/`.
+- 2026-12-28 (consolidation): the Arrange dialog, its bar button and `ArrangeRows` are gone; the
+  tab uses the table's chips, filter pill, header and keys. Tests: `studio_ui` (`column_order`,
+  `ds::arrange` headers, `projection::check_filter`), `query_editor` (a filter written, added,
+  edited in place, dropped and cleared; a draft the answer cannot test says why and stays; the
+  table's keys in the results; header click and menu order, group and filter; columns move, hide
+  and show all; a filter on a partial answer; narrow chips), `type_table` (437 tests unchanged
+  through the shared chips, headers, menu and draft pill). Frames: `b7/arrange/` on the
+  screenshots branch (synthetic `dev/workflows`, Omnigraph 0.18.1).

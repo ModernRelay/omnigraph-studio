@@ -141,7 +141,7 @@ pub trait Cells {
 
 /// What a column holds, over **every** non-empty cell (so no row's place decides it): what a
 /// filter may test it with ([`Op::allows`]) and how a sort reads it. One source of truth for the
-/// arrange dialog's choices, for validating a saved filter and for the review's counts.
+/// arranging controls' choices, for validating a saved filter and for the review's counts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     /// Nothing but empty cells: tested as text, which truthfully matches nothing.
@@ -229,6 +229,23 @@ impl Issue {
                 | Issue::FilterKind { .. }
                 | Issue::Partial { .. }
         )
+    }
+
+    /// What is wrong with one filter being written, as a sentence by itself: the reason
+    /// without the "Filters not applied" it would be said under.
+    pub fn why(&self) -> String {
+        match self {
+            Issue::FilterValue { why, .. } => {
+                let mut chars = why.chars();
+                let first = chars.next().map(|c| c.to_uppercase().to_string());
+                format!("{}{}.", first.unwrap_or_default(), chars.as_str())
+            }
+            Issue::FilterKind { column, op, kind } => format!(
+                "“{op}” cannot test “{column}”, which holds {}.",
+                kind.label()
+            ),
+            other => other.words(),
+        }
     }
 
     pub fn words(&self) -> String {
@@ -658,6 +675,18 @@ fn prepare(cells: &impl Cells, filter: &SavedFilter, column: Option<usize>) -> R
     test(Check::Text(op, text(&filter.value)))
 }
 
+/// Whether `filter` can be tested against `cells` as it stands: its column is there, its
+/// operator is one that reads that column's kind, and its value reads as that kind of value.
+/// What a filter being written is checked by before it is added, so what the person adds is
+/// what the tab then applies.
+pub fn check_filter(cells: &impl Cells, filter: &SavedFilter) -> Result<(), Issue> {
+    let column = cells
+        .column_names()
+        .iter()
+        .position(|name| *name == filter.property);
+    prepare(cells, filter, column).map(|_| ())
+}
+
 impl Test {
     fn holds(&self, cell: &Value) -> bool {
         let empty = is_empty(cell);
@@ -926,6 +955,33 @@ mod tests {
                 .and_then(|row| row.get(column))
                 .unwrap_or(&NULL)
         }
+    }
+
+    /// A filter is checked as it will be applied, before it is added: its column, its operator
+    /// against the column's kind, and its value; and what is wrong is a sentence on its own.
+    #[test]
+    fn a_filter_being_written_is_checked_as_it_will_be_applied() {
+        let table = tasks();
+        let filter = |property: &str, op: &str, value: Value| SavedFilter {
+            property: property.into(),
+            op: op.into(),
+            value,
+        };
+        assert_eq!(
+            check_filter(&table, &filter("points", "ge", json!("3"))),
+            Ok(())
+        );
+        let bad = check_filter(&table, &filter("points", "ge", json!("many"))).unwrap_err();
+        assert_eq!(bad.why(), "The value is not a number.");
+        let kind = check_filter(&table, &filter("points", "contains", json!("1"))).unwrap_err();
+        assert!(kind.why().contains("holds numbers"), "{}", kind.why());
+        assert!(!kind.why().starts_with("Filters not applied"));
+        let gone = check_filter(&table, &filter("nope", "eq", json!("x"))).unwrap_err();
+        assert!(matches!(gone, Issue::FilterColumn(_)));
+        assert_eq!(
+            check_filter(&table, &filter("points", "is_empty", Value::Null)),
+            Ok(())
+        );
     }
 
     /// slug, status, points, done, tags

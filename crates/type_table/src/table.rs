@@ -2999,8 +2999,65 @@ impl TypeTable {
             .collect()
     }
 
+    /// What a person does to the column `key` from its header or menu
+    /// (`studio_ui::ds::column_header`).
+    fn column_commands(&self, key: &str, cx: &mut Context<Self>) -> studio_ui::ds::OnColumn {
+        let table = cx.entity().downgrade();
+        let key = key.to_owned();
+        Rc::new(move |command, window, cx| {
+            table
+                .update(cx, |table, cx| {
+                    table.run_column_command(&key, command, window, cx)
+                })
+                .ok();
+        })
+    }
+
+    fn run_column_command(
+        &mut self,
+        key: &str,
+        command: studio_ui::ds::ColumnCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use studio_ui::ds::ColumnCommand as C;
+        let sortable = self
+            .column_index(key)
+            .and_then(|at| self.columns[at].property().filter(|p| Sort::allowed(p)))
+            .map(|p| p.name.clone());
+        match command {
+            C::Sort(descending) => {
+                if let Some(property) = sortable {
+                    self.set_sort(
+                        Some(Sort {
+                            property,
+                            descending,
+                        }),
+                        cx,
+                    )
+                }
+            }
+            C::CycleSort => {
+                if let Some(property) = sortable {
+                    self.cycle_sort(property, cx)
+                }
+            }
+            C::Group(on) => self.set_grouping(on.then(|| key.to_owned()), cx),
+            C::Filter => self.set_draft_property(key.to_owned(), window, cx),
+            C::Move(step) => {
+                self.arrange_columns(cx, |layout, all| layout.step(all, key, step));
+            }
+            C::MoveOnto { dragged } => {
+                self.arrange_columns(cx, |layout, all| layout.move_onto(all, &dragged, key));
+            }
+            C::Hide => self.arrange_columns(cx, |layout, all| layout.toggle(all, key)),
+            C::ShowAll => self.arrange_columns(cx, |layout, _| layout.reset()),
+            C::OpenMenu(position) => self.open_header_menu(key.to_owned(), position, window, cx),
+        }
+    }
+
     /// A column header's right-click menu: order, group and filter by the column, move it, or
-    /// hide it.
+    /// hide it (`studio_ui::ds::column_menu`).
     fn open_header_menu(
         &mut self,
         key: String,
@@ -3014,101 +3071,27 @@ impl TypeTable {
         let column = self.columns[col].clone();
         let pinned = col == 0;
         let last = col + 1 == self.columns.len();
-        let sortable = column
-            .property()
-            .filter(|p| Sort::allowed(p))
-            .map(|p| p.name.clone());
-        let groupable = self.can_group_by(&key).then(|| key.clone());
-        let filterable = !self.ops_for(&key).is_empty();
-        let sort = self.sort.clone();
-        let grouped = self.grouping.as_ref().map(|g| g.property.clone());
-        let arranged = self.layout != ColumnLayout::default();
-        // Entries line up with the checked ones when the menu has any.
-        let checks = sortable.is_some() || groupable.is_some();
-        let plain = move |label: &'static str| {
-            let entry = ContextMenuEntry::new(label);
-            if checks {
-                entry.toggleable(IconPosition::Start, false)
-            } else {
-                entry
-            }
+        let sortable = column.property().filter(|p| Sort::allowed(p));
+        let spec = studio_ui::ds::ColumnMenu {
+            sort: sortable.map(|p| {
+                self.sort
+                    .as_ref()
+                    .filter(|sort| sort.property == p.name)
+                    .map(|sort| sort.descending)
+            }),
+            group: self.can_group_by(&key).then(|| {
+                self.grouping
+                    .as_ref()
+                    .is_some_and(|grouping| grouping.property == key)
+            }),
+            filter: !self.ops_for(&key).is_empty(),
+            moves: (!pinned).then_some([col <= 1, last]),
+            hide: (!pinned).then_some(false),
+            arranged: self.layout != ColumnLayout::default(),
         };
-        let table = cx.entity().downgrade();
-        let menu = ContextMenu::build(window, cx, move |mut menu, _, _| {
-            let run = |f: Box<TableAction>| {
-                let table = table.clone();
-                move |window: &mut Window, cx: &mut App| {
-                    table.update(cx, |table, cx| f(table, window, cx)).ok();
-                }
-            };
-            if let Some(name) = sortable {
-                let ordered = sort.as_ref().filter(|sort| sort.property == name);
-                for (label, descending) in [("Sort ascending", false), ("Sort descending", true)] {
-                    let name = name.clone();
-                    menu = menu.toggleable_entry(
-                        label,
-                        ordered.is_some_and(|sort| sort.descending == descending),
-                        IconPosition::Start,
-                        None,
-                        run(Box::new(move |table, _, cx| {
-                            table.set_sort(
-                                Some(Sort {
-                                    property: name.clone(),
-                                    descending,
-                                }),
-                                cx,
-                            )
-                        })),
-                    );
-                }
-            }
-            if let Some(name) = groupable {
-                let on = grouped.as_ref() == Some(&name);
-                menu = menu.toggleable_entry(
-                    "Group by this column",
-                    on,
-                    IconPosition::Start,
-                    None,
-                    run(Box::new(move |table, _, cx| {
-                        table.set_grouping((!on).then(|| name.clone()), cx)
-                    })),
-                );
-            }
-            if filterable {
-                let key = key.clone();
-                menu = menu.item(plain("Filter…").handler(run(Box::new(
-                    move |table, window, cx| table.set_draft_property(key.clone(), window, cx),
-                ))));
-            }
-            if !pinned {
-                menu = menu.separator();
-                for (label, step, disabled) in
-                    [("Move left", -1, col <= 1), ("Move right", 1, last)]
-                {
-                    let key = key.clone();
-                    menu = menu.item(plain(label).disabled(disabled).handler(run(Box::new(
-                        move |table, _, cx| {
-                            table.arrange_columns(cx, |layout, all| layout.step(all, &key, step))
-                        },
-                    ))));
-                }
-                let key = key.clone();
-                menu = menu.item(plain("Hide column").handler(run(Box::new(
-                    move |table, _, cx| {
-                        table.arrange_columns(cx, |layout, all| layout.toggle(all, &key))
-                    },
-                ))));
-            }
-            if arranged {
-                menu = menu
-                    .separator()
-                    .item(
-                        plain("Show all columns").handler(run(Box::new(|table, _, cx| {
-                            table.arrange_columns(cx, |layout, _| layout.reset())
-                        }))),
-                    );
-            }
-            menu
+        let act = self.column_commands(&key, cx);
+        let menu = ContextMenu::build(window, cx, move |menu, _, _| {
+            studio_ui::ds::column_menu(menu, &spec, act.clone())
         });
         let subscription = cx.subscribe_in(
             &menu,
@@ -3130,87 +3113,56 @@ impl TypeTable {
         // The columns not shown: counted every render, so not by matching each column.
         let hidden = self.all_columns.len().saturating_sub(self.columns.len());
         let table = cx.entity().downgrade();
-        let open = self.toolbar_menus[1].is_deployed();
-        let menu = PopoverMenu::new("columns-menu")
-            .anchor(gpui::Anchor::TopRight)
-            .with_handle(self.toolbar_menus[1].clone())
-            .trigger(
-                studio_ui::ds::chip_button(
-                    "columns",
-                    IconName::Eye,
-                    "Columns",
-                    (hidden > 0).then(|| format!("{hidden} hidden").into()),
-                )
-                .label_hidden(self.compact_toolbar())
-                .disabled(self.all_columns.len() < 2)
-                .when(!open, |button| {
-                    // Off, it says why rather than what it would do (constitution VI).
-                    let about = if self.all_columns.len() < 2 {
-                        format!("{} has one column", self.type_name)
-                    } else {
-                        "Show or hide columns · drag a column's header to move it".to_owned()
+        let (state_table, toggle_table, show_table) = (table.clone(), table.clone(), table);
+        studio_ui::ds::columns_chip(
+            studio_ui::ds::ColumnsControl {
+                handle: self.toolbar_menus[1].clone(),
+                hidden,
+                compact: self.compact_toolbar(),
+                off: (self.all_columns.len() < 2)
+                    .then(|| format!("{} has one column", self.type_name)),
+                about: "Show or hide columns · drag a column's header to move it".to_owned(),
+                clear: "Show every column, in its first order",
+            },
+            Rc::new(move |cx: &App| {
+                let Some(table) = state_table.upgrade() else {
+                    return studio_ui::ds::ColumnsState {
+                        choices: Vec::new(),
+                        arranged: false,
                     };
-                    button.tip(studio_ui::ds::tooltip(self.chip_tip("Columns", &about)))
-                }),
-            )
-            .menu(move |window, cx| {
-                let table = table.clone();
-                Some(ContextMenu::build_persistent(
-                    window,
-                    cx,
-                    move |mut menu, _, cx| {
-                        menu = menu.keep_open_on_confirm(true);
-                        let Some(entity) = table.upgrade() else {
-                            return menu;
-                        };
-                        let (choices, arranged) = {
-                            let table = entity.read(cx);
-                            (
-                                table.column_choices(),
-                                table.layout != ColumnLayout::default(),
-                            )
-                        };
-                        for (key, title, shown) in choices {
-                            let table = table.clone();
-                            menu = menu.toggleable_entry(
-                                title,
-                                shown,
-                                IconPosition::Start,
-                                None,
-                                move |_, cx| {
-                                    table
-                                        .update(cx, |table, cx| {
-                                            table.arrange_columns(cx, |layout, all| {
-                                                layout.toggle(all, &key)
-                                            })
-                                        })
-                                        .ok();
-                                },
-                            );
-                        }
-                        let table = table.clone();
-                        menu.separator().item(
-                            ContextMenuEntry::new("Show all columns")
-                                .toggleable(IconPosition::Start, false)
-                                .disabled(!arranged)
-                                .handler(move |_, cx| {
-                                    table
-                                        .update(cx, |table, cx| {
-                                            table.arrange_columns(cx, |layout, _| layout.reset())
-                                        })
-                                        .ok();
-                                }),
-                        )
-                    },
-                ))
-            });
-        let reset = cx.listener(|this, _, _, cx| {
-            this.arrange_columns(cx, |layout, _| layout.reset());
-            cx.notify();
-        });
-        studio_ui::ds::control_chip("columns-chip", menu).when(hidden > 0, |chip| {
-            chip.on_clear("Show every column, in its first order", reset)
-        })
+                };
+                let table = table.read(cx);
+                studio_ui::ds::ColumnsState {
+                    choices: table
+                        .column_choices()
+                        .into_iter()
+                        .map(|(key, title, shown)| studio_ui::ds::ColumnChoice {
+                            key,
+                            title,
+                            shown,
+                            locked: false,
+                        })
+                        .collect(),
+                    arranged: table.layout != ColumnLayout::default(),
+                }
+            }),
+            Rc::new(move |key: &str, cx: &mut App| {
+                let key = key.to_owned();
+                toggle_table
+                    .update(cx, |table, cx| {
+                        table.arrange_columns(cx, |layout, all| layout.toggle(all, &key))
+                    })
+                    .ok();
+            }),
+            Rc::new(move |cx: &mut App| {
+                show_table
+                    .update(cx, |table, cx| {
+                        table.arrange_columns(cx, |layout, _| layout.reset());
+                        cx.notify();
+                    })
+                    .ok();
+            }),
+        )
     }
 
     /// The toolbar's Group menu: the properties rows can be grouped by, and No grouping.
@@ -3225,141 +3177,97 @@ impl TypeTable {
                 .map_or_else(|| key.clone(), |(_, label)| label.clone())
         });
         let table = cx.entity().downgrade();
-        let open = self.toolbar_menus[2].is_deployed();
-        let grouped = current_label.is_some();
-        let menu = PopoverMenu::new("group-menu")
-            .anchor(gpui::Anchor::TopRight)
-            .with_handle(self.toolbar_menus[2].clone())
-            .trigger(
-                studio_ui::ds::chip_button(
-                    "group",
-                    IconName::ListTree,
-                    "Group",
-                    current_label.map(SharedString::from),
-                )
-                .label_hidden(self.compact_toolbar())
-                .disabled(choices.is_empty())
-                .when(!open, |button| {
-                    let about = if choices.is_empty() {
-                        format!(
-                            "No property or relationship of {} groups its rows",
-                            self.type_name
-                        )
-                    } else {
-                        "Group the rows by a property, a relationship or a property of a neighbour"
-                            .to_owned()
-                    };
-                    button.tip(studio_ui::ds::tooltip(self.chip_tip("Group", &about)))
-                }),
+        let off = choices.is_empty().then(|| {
+            format!(
+                "No property or relationship of {} groups its rows",
+                self.type_name
             )
-            .menu(move |window, cx| {
-                let (table, current, choices, menus) = (
-                    table.clone(),
-                    current.clone(),
-                    choices.clone(),
-                    menus.clone(),
-                );
-                Some(ContextMenu::build(window, cx, move |mut menu, _, _| {
-                    let set = |property: Option<String>| {
-                        let table = table.clone();
-                        move |_: &mut Window, cx: &mut App| {
-                            table
-                                .update(cx, |table, cx| table.set_grouping(property.clone(), cx))
-                                .ok();
-                        }
-                    };
-                    menu = menu
-                        .toggleable_entry(
-                            "No grouping",
-                            current.is_none(),
-                            IconPosition::Start,
-                            None,
-                            set(None),
-                        )
-                        .separator();
-                    for (key, label) in choices.iter() {
-                        if !builder::parse_group_key(key).is_own_property() {
-                            break;
-                        }
-                        menu = menu.toggleable_entry(
-                            label.clone(),
-                            current.as_ref() == Some(key),
-                            IconPosition::Start,
-                            None,
-                            set(Some(key.clone())),
-                        );
-                    }
-                    if !menus.is_empty() {
-                        menu = menu.separator();
-                    }
-                    for group in menus.iter() {
-                        let holds_current = current.as_ref().is_some_and(|current| {
-                            group
-                                .neighbour
-                                .as_ref()
-                                .is_some_and(|(key, _)| key == current)
-                                || group.properties.iter().any(|(key, _)| key == current)
-                        });
-                        let (table, current, group) =
-                            (table.clone(), current.clone(), group.clone());
-                        // The arrow takes the place of the entries' check, and is the accent
-                        // colour while the submenu holds the grouping.
-                        menu = menu.submenu_with_colored_icon(
-                            group.label.clone(),
-                            group.icon,
-                            if holds_current {
-                                Color::Accent
-                            } else {
-                                Color::Muted
-                            },
-                            move |mut menu, _, _| {
-                                let set = |property: String| {
-                                    let table = table.clone();
-                                    move |_: &mut Window, cx: &mut App| {
-                                        table
-                                            .update(cx, |table, cx| {
-                                                table.set_grouping(Some(property.clone()), cx)
-                                            })
-                                            .ok();
-                                    }
-                                };
-                                if let Some((key, _)) = &group.neighbour {
-                                    menu = menu.toggleable_entry(
-                                        format!("Each {}", group.other_type),
-                                        current.as_ref() == Some(key),
-                                        IconPosition::Start,
-                                        None,
-                                        set(key.clone()),
-                                    );
-                                    if !group.properties.is_empty() {
-                                        menu = menu.separator();
-                                    }
-                                }
+        });
+        let own: Vec<(String, String)> = choices
+            .iter()
+            .take_while(|(key, _)| builder::parse_group_key(key).is_own_property())
+            .cloned()
+            .collect();
+        let set: studio_ui::ds::SetGroup = {
+            let table = table.clone();
+            Rc::new(move |property, cx| {
+                table
+                    .update(cx, |table, cx| table.set_grouping(property, cx))
+                    .ok();
+            })
+        };
+        studio_ui::ds::group_chip(
+            studio_ui::ds::GroupControl {
+                handle: self.toolbar_menus[2].clone(),
+                label: current_label.map(SharedString::from),
+                compact: self.compact_toolbar(),
+                off,
+                about: "Group the rows by a property, a relationship or a property of a neighbour"
+                    .to_owned(),
+                clear: "Stop grouping the rows",
+            },
+            Box::new(cx.listener(|this, _, _, cx| this.set_grouping(None, cx))),
+            Rc::new(move |menu| {
+                let mut menu =
+                    studio_ui::ds::group_menu_head(menu, &own, current.as_deref(), set.clone());
+                if !menus.is_empty() {
+                    menu = menu.separator();
+                }
+                for group in menus.iter() {
+                    let holds_current = current.as_ref().is_some_and(|current| {
+                        group
+                            .neighbour
+                            .as_ref()
+                            .is_some_and(|(key, _)| key == current)
+                            || group.properties.iter().any(|(key, _)| key == current)
+                    });
+                    let (set, current, group) = (set.clone(), current.clone(), group.clone());
+                    // The arrow takes the place of the entries' check, and is the accent
+                    // colour while the submenu holds the grouping.
+                    menu = menu.submenu_with_colored_icon(
+                        group.label.clone(),
+                        group.icon,
+                        if holds_current {
+                            Color::Accent
+                        } else {
+                            Color::Muted
+                        },
+                        move |mut menu, _, _| {
+                            let pick = |property: String| {
+                                let set = set.clone();
+                                move |_: &mut Window, cx: &mut App| set(Some(property.clone()), cx)
+                            };
+                            if let Some((key, _)) = &group.neighbour {
+                                menu = menu.toggleable_entry(
+                                    format!("Each {}", group.other_type),
+                                    current.as_ref() == Some(key),
+                                    IconPosition::Start,
+                                    None,
+                                    pick(key.clone()),
+                                );
                                 if !group.properties.is_empty() {
-                                    menu = menu.header(format!("{}'s property", group.other_type));
+                                    menu = menu.separator();
                                 }
-                                for (key, name) in &group.properties {
-                                    menu = menu.toggleable_entry(
-                                        name.clone(),
-                                        current.as_ref() == Some(key),
-                                        IconPosition::Start,
-                                        None,
-                                        set(key.clone()),
-                                    );
-                                }
-                                menu
-                            },
-                        );
-                    }
-                    menu
-                }))
-            });
-        studio_ui::ds::control_chip("group-chip", menu).when(grouped, |chip| {
-            chip.on_clear(
-                "Stop grouping the rows",
-                cx.listener(|this, _, _, cx| this.set_grouping(None, cx)),
-            )
-        })
+                            }
+                            if !group.properties.is_empty() {
+                                menu = menu.header(format!("{}'s property", group.other_type));
+                            }
+                            for (key, name) in &group.properties {
+                                menu = menu.toggleable_entry(
+                                    name.clone(),
+                                    current.as_ref() == Some(key),
+                                    IconPosition::Start,
+                                    None,
+                                    pick(key.clone()),
+                                );
+                            }
+                            menu
+                        },
+                    );
+                }
+                menu
+            }),
+        )
     }
 
     /// The toolbar's Sort menu: the properties the rows can be ordered by, then the direction.
@@ -8286,23 +8194,7 @@ impl TypeTable {
     /// Reads the toolbar's width as it is laid out; a new one draws the table again once this
     /// frame is done.
     fn measure_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let width = self.toolbar_width.clone();
-        let table = cx.entity_id();
-        gpui::canvas(
-            move |bounds, _, cx| {
-                let now = f32::from(bounds.size.width);
-                if (width.get() - now).abs() > 0.5 {
-                    width.set(now);
-                    cx.defer(move |cx| cx.notify(table));
-                }
-            },
-            |_, (), _, _| {},
-        )
-        .absolute()
-        .top_0()
-        .left_0()
-        .w_full()
-        .h(px(0.))
+        studio_ui::ds::measure_width(self.toolbar_width.clone(), cx.entity_id())
     }
 
     fn render_toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -8420,38 +8312,22 @@ impl TypeTable {
                     .child(self.render_columns_menu(cx))
                     .child(self.render_sort_menu(cx))
                     .child(self.render_group_menu(cx))
-                    .child(
-                        studio_ui::ds::control_chip(
-                            "filter-chip",
-                            studio_ui::ds::chip_button(
-                                "add-filter",
-                                IconName::Filter,
-                                "Filters",
-                                (!self.filters.is_empty()).then(|| {
-                                    studio_ui::group_count(self.filters.len() as i64).into()
-                                }),
-                            )
-                            .label_hidden(compact)
-                            .tip_fn(|_, cx| {
-                                studio_ui::ds::tooltip_for_action_view(
-                                    "Add a filter",
-                                    &AddFilter,
-                                    cx,
-                                )
-                            })
-                            .on_click(
-                                cx.listener(|this, _, window, cx| {
-                                    this.open_filter_draft(window, cx)
-                                }),
-                            ),
-                        )
-                        .when(!self.filters.is_empty(), |chip| {
-                            chip.on_clear(
-                                "Clear the filters",
-                                cx.listener(|this, _, _, cx| this.clear_filters(cx)),
-                            )
-                        }),
-                    )
+                    .child(studio_ui::ds::filters_chip(
+                        studio_ui::ds::FiltersControl {
+                            prefix: "",
+                            disabled: false,
+                            count: self.filters.len(),
+                            compact,
+                            clear: "Clear the filters",
+                        },
+                        |_, cx| {
+                            studio_ui::ds::tooltip_for_action_view("Add a filter", &AddFilter, cx)
+                        },
+                        Box::new(
+                            cx.listener(|this, _, window, cx| this.open_filter_draft(window, cx)),
+                        ),
+                        Box::new(cx.listener(|this, _, _, cx| this.clear_filters(cx))),
+                    ))
                     .child(studio_ui::ds::control_chip(
                         "insert-row-chip",
                         studio_ui::ds::chip_button("insert-row", IconName::Plus, "Row", None)
@@ -8586,8 +8462,6 @@ impl TypeTable {
 
     fn render_grid(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let selected_bg = studio_ui::ds::surface::selected_document(cx);
-        let hover_bg = studio_ui::ds::surface::hover(cx);
-        let drop_bg = studio_ui::ds::surface::selected_document(cx);
         let menu_open = self.header_menu.is_some();
         // The header and every line draw the same places: the columns in view and gaps.
         let drawn = Rc::new(self.drawn_columns(window, cx));
@@ -8656,8 +8530,6 @@ impl TypeTable {
                     .sort
                     .as_ref()
                     .filter(|sort| sortable.is_some_and(|p| p.name == sort.property));
-                let key = column.key.clone();
-                let menu_key = column.key.clone();
                 // The edge's two halves, last in the cell (`studio_ui::column_resize_handle`):
                 // this column's end, and the start of this one for the column drawn before it.
                 // The pinned key column is drawn against the first other column only while the
@@ -8681,117 +8553,49 @@ impl TypeTable {
                 });
                 let start =
                     before.map(|before| self.render_resize_handle(before, ColumnEdge::Start, cx));
-                let group = SharedString::from(format!("column-header-{index}"));
                 let kind = Some(self.column_icon(column));
                 // The key's header starts at the page's gutter, as its cells do.
-                let header =
-                    studio_ui::ds::header_cell(kind, column.title.clone(), sorted.is_some())
-                        .when(index == 0, |header| header.pl(px(KEY_TEXT_INSET)))
-                        .id(("column-header", index))
-                        .group(group.clone())
-                        .relative()
-                        .w_full()
-                        .when(index == 0, |header| header.child(self.render_all_check(cx)))
-                        .on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                                this.open_header_menu(key.clone(), event.position, window, cx)
-                            }),
-                        )
-                        .child(
-                            div().min_w_0().flex_shrink(1000.).child(
-                                studio_ui::ds::text::meta(match self.absent.get(&column.key) {
-                                    Some(then) => crate::peek::absence_text(then, false),
-                                    None => column.detail.clone(),
-                                })
-                                .color(Color::Disabled)
-                                .single_line()
-                                .truncate(),
-                            ),
-                        )
-                        .children(sorted.map(|sort| {
-                            studio_ui::ds::icon::meta(if sort.descending {
-                                IconName::ArrowDown
-                            } else {
-                                IconName::ArrowUp
+                let cell = studio_ui::ds::header_cell(kind, column.title.clone(), sorted.is_some())
+                    .when(index == 0, |header| header.pl(px(KEY_TEXT_INSET)))
+                    .w_full()
+                    .when(index == 0, |header| header.child(self.render_all_check(cx)))
+                    .child(
+                        div().min_w_0().flex_shrink(1000.).child(
+                            studio_ui::ds::text::meta(match self.absent.get(&column.key) {
+                                Some(then) => crate::peek::absence_text(then, false),
+                                None => column.detail.clone(),
                             })
-                            .color(Color::Accent)
-                        }))
-                        // A number's header sits at the cells' end, as its values do.
-                        .when(column.align_right, |header| header.justify_end())
-                        .children(studio_ui::ds::header_slot(
-                            group,
-                            studio_ui::ds::header_fill_opaque(sortable.is_some(), cx),
-                            studio_ui::ds::cell_action(("column-menu", index), IconName::Ellipsis)
-                                .tip(studio_ui::ds::tooltip("Column menu"))
-                                .on_click(cx.listener(
-                                    move |this, event: &ClickEvent, window, cx| {
-                                        this.open_header_menu(
-                                            menu_key.clone(),
-                                            event.position(),
-                                            window,
-                                            cx,
-                                        )
-                                    },
-                                )),
-                            px(self.layout.width(column)),
-                            // The key column's select-all check at its start.
-                            if index == 0 {
-                                px(KEY_INSET + studio_ui::ds::size::CHECK)
-                            } else {
-                                Pixels::ZERO
-                            },
-                        ))
-                        .child(end)
-                        .children(start);
-                // An unpinned header drags onto another to move its column there.
-                let header = if index == 0 {
-                    header
-                } else {
-                    let target = column.key.clone();
-                    header
-                        .on_drag(
-                            DraggedColumn {
-                                key: column.key.clone(),
-                                title: column.title.clone().into(),
-                            },
-                            |dragged, _, _, cx| {
-                                cx.stop_propagation();
-                                cx.new(|_| dragged.clone())
-                            },
-                        )
-                        .drag_over::<DraggedColumn>(move |style, _, _, _| style.bg(drop_bg))
-                        .on_drop(cx.listener(move |this, dragged: &DraggedColumn, _, cx| {
-                            let target = target.clone();
-                            this.arrange_columns(cx, |layout, all| {
-                                layout.move_onto(all, &dragged.key, &target)
-                            })
-                        }))
-                };
-                match sortable {
-                    Some(property) => {
-                        let property = property.name.clone();
-                        let next = match sorted {
-                            None => "Sort ascending",
-                            Some(sort) if !sort.descending => "Sort descending",
-                            Some(_) => "Back to key order",
-                        };
-                        header
-                            .cursor_pointer()
-                            .hover(move |style| style.bg(hover_bg))
-                            // Not over the header's own menu, which opens under the pointer.
-                            .when(!menu_open, |header| {
-                                header.tip(studio_ui::ds::tooltip(format!(
-                                    "{next} · rows without a value come last"
-                                )))
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.cycle_sort(property.clone(), cx)
-                            }))
-                            .into_any_element()
-                    }
-                    None => header.into_any_element(),
-                }
+                            .color(Color::Disabled)
+                            .single_line()
+                            .truncate(),
+                        ),
+                    )
+                    // A number's header sits at the cells' end, as its values do.
+                    .when(column.align_right, |header| header.justify_end());
+                // The sort, menu, drag and click every grid's header has, and the edge's two
+                // halves, last in the cell (`studio_ui::column_resize_handle`).
+                studio_ui::ds::column_header(
+                    cell,
+                    studio_ui::ds::ColumnHeader {
+                        index,
+                        key: column.key.clone(),
+                        title: column.title.clone().into(),
+                        sorted: sorted.map(|sort| sort.descending),
+                        sortable: sortable.is_some(),
+                        movable: index != 0,
+                        menu_open,
+                        width: px(self.layout.width(column)),
+                        // The key column's select-all check at its start.
+                        lead: if index == 0 {
+                            px(KEY_INSET + studio_ui::ds::size::CHECK)
+                        } else {
+                            Pixels::ZERO
+                        },
+                    },
+                    self.column_commands(&column.key, cx),
+                    std::iter::once(end).chain(start).collect(),
+                    cx,
+                )
             })
             .collect();
         // Grouped, the grid draws lines (headers, rows, read-more lines); otherwise one line
@@ -11007,22 +10811,6 @@ impl Render for TableGrid {
         self.table
             .update(cx, |table, cx| table.render_body(window, cx))
             .unwrap_or_else(|_| gpui::Empty.into_any_element())
-    }
-}
-
-/// What a header menu entry does to its table.
-type TableAction = dyn Fn(&mut TypeTable, &mut Window, &mut Context<TypeTable>);
-
-/// A column header being dragged onto another.
-#[derive(Clone)]
-struct DraggedColumn {
-    key: String,
-    title: SharedString,
-}
-
-impl Render for DraggedColumn {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        studio_ui::ds::drag_preview(cx).child(studio_ui::ds::text::body(self.title.clone()))
     }
 }
 

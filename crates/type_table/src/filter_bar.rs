@@ -25,8 +25,8 @@ use studio_ui::ds::Tipped;
 use studio_ui::ds::menu::{ContextMenu, ContextMenuEntry};
 use studio_ui::ds::space;
 use studio_workspace::property_icon;
+use ui::PopoverMenuHandle;
 use ui::prelude::*;
-use ui::{PopoverMenu, PopoverMenuHandle};
 
 use crate::model::{
     ColumnSpec, TableKind, edit_text, filter_parts, parse_filter_list, parse_filter_value,
@@ -66,22 +66,7 @@ pub(crate) struct FilterBar {
     _editor_events: Subscription,
 }
 
-/// Whether a toolbar `width` wide (0 until measured) leaves its chips' labels out: under
-/// `below`, where each host's toolbar with every label would not fit (the table's and a Cards
-/// tab's differ in what they hold). The sentence field gives way first; then the chips are their
-/// icons, what each is set to still showing, and their tooltips name them.
-pub(crate) fn compact_toolbar(width: f32, below: f32) -> bool {
-    width > 0. && width < below
-}
-
-/// A toolbar chip's tooltip: what the chip does, after its name while its label is left out.
-pub(crate) fn chip_tip(compact: bool, name: &str, about: &str) -> String {
-    if compact {
-        format!("{name} · {about}")
-    } else {
-        about.to_owned()
-    }
-}
+pub(crate) use studio_ui::ds::{chip_tip, compact_toolbar};
 
 /// What a host's Sort chip says (spec 004, spec 048), beside the order it holds: its element
 /// ids' prefix, its menu's handle, whether its label is left out, why it is off when it is, what
@@ -98,7 +83,8 @@ pub(crate) struct SortChip {
 
 /// A host's Sort chip: the properties its rows can be ordered by (`model::sort_choices`), then
 /// the direction, in `studio_ui::ds::sort_menu`; the chip says the order and its × takes it
-/// off. One chip for the table and a Cards tab, each passing its words and its setter.
+/// off. One chip for the table, a Cards tab and a query's answer, each passing its words and its
+/// setter (`studio_ui::ds::sort_chip`).
 pub(crate) fn sort_chip<H: FilterHost>(
     host: &H,
     chip: SortChip,
@@ -115,61 +101,36 @@ pub(crate) fn sort_chip<H: FilterHost>(
         about,
         clear,
     } = chip;
-    let current_label = current
+    let label = current
         .as_ref()
         .map(|sort| SharedString::from(crate::model::sort_label(&choices, sort)));
-    let sorted = current.is_some();
-    let entity = cx.entity().downgrade();
-    let open = handle.is_deployed();
     let type_name = host.type_name().to_owned();
-    let menu = PopoverMenu::new(SharedString::from(format!("{prefix}sort-menu")))
-        .anchor(gpui::Anchor::TopRight)
-        .with_handle(handle)
-        .trigger(
-            studio_ui::ds::chip_button(
-                SharedString::from(format!("{prefix}sort")),
-                IconName::ChevronUpDown,
-                "Sort",
-                current_label,
-            )
-            .label_hidden(compact)
-            .disabled(choices.is_empty() || off.is_some())
-            .when(!open, |button| {
-                // Off, it says why rather than what it would do (constitution VI).
-                let about = match off {
-                    Some(off) => off,
-                    None if choices.is_empty() => {
-                        format!("{type_name} has no property its rows can be ordered by")
-                    }
-                    None => about.to_owned(),
-                };
-                button.tip(studio_ui::ds::tooltip(chip_tip(compact, "Sort", &about)))
-            }),
-        )
-        .menu(move |window, cx| {
-            let (entity, current, choices) = (entity.clone(), current.clone(), choices.clone());
-            let set: studio_ui::ds::SetSort = Rc::new(move |sort, cx| {
-                let sort = sort.map(|(property, descending)| gq_language::Sort {
-                    property,
-                    descending,
-                });
-                entity.update(cx, |host, cx| set(host, sort, cx)).ok();
-            });
-            let current = current
-                .as_ref()
-                .map(|sort| (sort.property.clone(), sort.descending));
-            Some(ContextMenu::build(window, cx, move |menu, _, _| {
-                studio_ui::ds::sort_menu(menu, &choices, current.clone(), set.clone())
-            }))
+    let off = off.or_else(|| {
+        choices
+            .is_empty()
+            .then(|| format!("{type_name} has no property its rows can be ordered by"))
+    });
+    let entity = cx.entity().downgrade();
+    let set: studio_ui::ds::SetSort = Rc::new(move |sort, cx| {
+        let sort = sort.map(|(property, descending)| gq_language::Sort {
+            property,
+            descending,
         });
-    studio_ui::ds::control_chip(SharedString::from(format!("{prefix}sort-chip")), menu).when(
-        sorted,
-        |chip| {
-            chip.on_clear(
-                clear,
-                cx.listener(move |host, _, _, cx| set(host, None, cx)),
-            )
+        entity.update(cx, |host, cx| set(host, sort, cx)).ok();
+    });
+    studio_ui::ds::sort_chip(
+        studio_ui::ds::SortControl {
+            prefix,
+            handle,
+            choices,
+            current: current.map(|sort| (sort.property, sort.descending)),
+            label,
+            compact,
+            off,
+            about: about.to_owned(),
+            clear,
         },
+        set,
     )
 }
 
@@ -1841,154 +1802,145 @@ pub(crate) trait FilterHost: Sized + 'static {
             let chosen_icon = self.key_icon(&draft.property);
             // The filter being written is the pill it will become, outlined while it is open:
             // a ring outside it as the pill's own edge is, so its buttons keep a button's height.
-            let pill = studio_ui::ds::filter_draft("filter-draft", draft.error.is_some(), cx)
-                .child(
-                    PopoverMenu::new("filter-property")
-                        .with_handle(self.bar().menus[0].clone())
-                        .trigger(studio_ui::ds::filter_draft_choice(
-                            "filter-property-button",
-                            chosen,
-                            Some(chosen_icon),
-                        ))
-                        .menu(move |window, cx| {
-                            let table = property_table.clone();
-                            let choices = choices.clone();
-                            let entries = entries.clone();
-                            let (schema, rooted) = (schema.clone(), rooted.clone());
-                            Some(ContextMenu::build(window, cx, move |mut menu, _, _| {
-                                if let Some((schema, root)) = schema.clone().zip(rooted.clone()) {
-                                    return path_menu(
-                                        menu,
-                                        &pick_for(&table),
-                                        &schema,
-                                        &root.key,
-                                        &root.type_name,
-                                        &root.edge,
-                                        root.depth,
-                                        root.icon,
-                                        root.offer,
-                                    );
-                                }
-                                let mut relationships = false;
-                                for entry in entries.iter() {
-                                    let at = match entry {
-                                        FilterMenuEntry::Key(at)
-                                        | FilterMenuEntry::Relationship { key: at, .. } => *at,
-                                    };
-                                    let (key, label, icon) = &choices[at];
-                                    if !relationships
-                                        && builder::parse_relationship_key(key).is_some()
-                                    {
-                                        relationships = true;
-                                        menu = menu.separator().header("Relationships");
-                                    }
-                                    match entry {
-                                        FilterMenuEntry::Key(_) => {
-                                            menu = menu.item(filter_key_entry(
+            let property_menu: studio_ui::ds::MakeMenu = Rc::new(move |window, cx| {
+                let table = property_table.clone();
+                let choices = choices.clone();
+                let entries = entries.clone();
+                let (schema, rooted) = (schema.clone(), rooted.clone());
+                Some(ContextMenu::build(window, cx, move |mut menu, _, _| {
+                    if let Some((schema, root)) = schema.clone().zip(rooted.clone()) {
+                        return path_menu(
+                            menu,
+                            &pick_for(&table),
+                            &schema,
+                            &root.key,
+                            &root.type_name,
+                            &root.edge,
+                            root.depth,
+                            root.icon,
+                            root.offer,
+                        );
+                    }
+                    let mut relationships = false;
+                    for entry in entries.iter() {
+                        let at = match entry {
+                            FilterMenuEntry::Key(at)
+                            | FilterMenuEntry::Relationship { key: at, .. } => *at,
+                        };
+                        let (key, label, icon) = &choices[at];
+                        if !relationships && builder::parse_relationship_key(key).is_some() {
+                            relationships = true;
+                            menu = menu.separator().header("Relationships");
+                        }
+                        match entry {
+                            FilterMenuEntry::Key(_) => {
+                                menu = menu.item(filter_key_entry(
+                                    &table,
+                                    key.clone(),
+                                    label.clone(),
+                                    *icon,
+                                ));
+                            }
+                            // The neighbours' properties open beside it, as the
+                            // Group menu's do; the relationship itself comes first.
+                            FilterMenuEntry::Relationship { other_type, .. } => {
+                                let Some(schema) = schema.clone() else {
+                                    continue;
+                                };
+                                let edge = builder::parse_relationship_key(key)
+                                    .map(|(_, edge)| edge.to_owned())
+                                    .unwrap_or_default();
+                                let table = table.clone();
+                                let (key, label, icon) = (key.clone(), label.clone(), *icon);
+                                let other_type = other_type.clone();
+                                menu = menu.submenu_with_colored_icon(
+                                    label.clone(),
+                                    icon,
+                                    Color::Muted,
+                                    move |menu, _, _| {
+                                        let menu = menu
+                                            .item(filter_key_entry(
                                                 &table,
                                                 key.clone(),
                                                 label.clone(),
-                                                *icon,
-                                            ));
-                                        }
-                                        // The neighbours' properties open beside it, as the
-                                        // Group menu's do; the relationship itself comes first.
-                                        FilterMenuEntry::Relationship { other_type, .. } => {
-                                            let Some(schema) = schema.clone() else {
-                                                continue;
-                                            };
-                                            let edge = builder::parse_relationship_key(key)
-                                                .map(|(_, edge)| edge.to_owned())
-                                                .unwrap_or_default();
-                                            let table = table.clone();
-                                            let (key, label, icon) =
-                                                (key.clone(), label.clone(), *icon);
-                                            let other_type = other_type.clone();
-                                            menu = menu.submenu_with_colored_icon(
-                                                label.clone(),
                                                 icon,
-                                                Color::Muted,
-                                                move |menu, _, _| {
-                                                    let menu = menu
-                                                        .item(filter_key_entry(
-                                                            &table,
-                                                            key.clone(),
-                                                            label.clone(),
-                                                            icon,
-                                                        ))
-                                                        .separator();
-                                                    path_menu(
-                                                        menu,
-                                                        &pick_for(&table),
-                                                        &schema,
-                                                        &key,
-                                                        &other_type,
-                                                        &edge,
-                                                        1,
-                                                        icon,
-                                                        PathOffer::Tests,
-                                                    )
-                                                },
-                                            );
-                                        }
-                                    }
-                                }
-                                menu
-                            }))
-                        }),
-                )
-                .child(studio_ui::ds::pill_rule(cx))
-                .child(
-                    PopoverMenu::new("filter-op")
-                        .with_handle(self.bar().menus[1].clone())
-                        .trigger(studio_ui::ds::filter_draft_choice(
-                            "filter-op-button",
-                            draft.op.label(),
-                            None,
-                        ))
-                        .menu(move |window, cx| {
-                            let table = table.clone();
-                            let ops = ops.clone();
-                            Some(ContextMenu::build(window, cx, move |mut menu, _, _| {
-                                for op in ops {
-                                    let table = table.clone();
-                                    menu = menu.entry(op.label(), None, move |window, cx| {
-                                        table
-                                            .update(cx, |this, cx| {
-                                                this.set_draft_op(op, window, cx)
-                                            })
-                                            .ok();
-                                    });
-                                }
-                                menu
-                            }))
-                        }),
-                )
-                .when(draft.op.takes_value(), |pill| {
-                    let menu_open = self.bar().menus.iter().any(PopoverMenuHandle::is_deployed);
-                    let offers = (self.bar().editor.focus_handle(cx).is_focused(window)
-                        && !menu_open
-                        && !draft.offers.is_empty())
-                    .then(|| self.render_suggestions(draft, cx));
-                    pill.child(studio_ui::ds::pill_rule(cx)).child(
-                        studio_ui::ds::filter_draft_value()
-                            .key_context("FilterValue")
-                            .on_action(cx.listener(|this, _: &SelectNextSuggestion, _, cx| {
-                                this.move_suggestion(1, cx)
-                            }))
-                            .on_action(cx.listener(|this, _: &SelectPreviousSuggestion, _, cx| {
-                                this.move_suggestion(-1, cx)
-                            }))
-                            .child(self.bar().editor.clone())
-                            .children(offers),
-                    )
-                })
-                .child(studio_ui::ds::pill_rule(cx))
-                .child(studio_ui::ds::filter_draft_end(
-                    cx.listener(|this, _, window, cx| this.apply_filter_draft(window, cx)),
-                    cx.listener(|this, _, window, cx| this.cancel_filter_draft(window, cx)),
-                    cx,
-                ));
+                                            ))
+                                            .separator();
+                                        path_menu(
+                                            menu,
+                                            &pick_for(&table),
+                                            &schema,
+                                            &key,
+                                            &other_type,
+                                            &edge,
+                                            1,
+                                            icon,
+                                            PathOffer::Tests,
+                                        )
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    menu
+                }))
+            });
+            let op_menu: studio_ui::ds::MakeMenu = Rc::new(move |window, cx| {
+                let table = table.clone();
+                let ops = ops.clone();
+                Some(ContextMenu::build(window, cx, move |mut menu, _, _| {
+                    for op in ops {
+                        let table = table.clone();
+                        menu = menu.entry(op.label(), None, move |window, cx| {
+                            table
+                                .update(cx, |this, cx| this.set_draft_op(op, window, cx))
+                                .ok();
+                        });
+                    }
+                    menu
+                }))
+            });
+            // The value's segment, with the keys that go with its field.
+            let value = draft.op.takes_value().then(|| {
+                let menu_open = self.bar().menus.iter().any(PopoverMenuHandle::is_deployed);
+                let offers = (self.bar().editor.focus_handle(cx).is_focused(window)
+                    && !menu_open
+                    && !draft.offers.is_empty())
+                .then(|| self.render_suggestions(draft, cx));
+                studio_ui::ds::filter_draft_value()
+                    .key_context("FilterValue")
+                    .on_action(cx.listener(|this, _: &SelectNextSuggestion, _, cx| {
+                        this.move_suggestion(1, cx)
+                    }))
+                    .on_action(cx.listener(|this, _: &SelectPreviousSuggestion, _, cx| {
+                        this.move_suggestion(-1, cx)
+                    }))
+                    .child(self.bar().editor.clone())
+                    .children(offers)
+            });
+            // The filter being written is the pill it will become, outlined while it is open:
+            // a ring outside it as the pill's own edge is, so its buttons keep a button's height.
+            let pill = studio_ui::ds::filter_draft_pill(
+                draft.error.is_some(),
+                studio_ui::ds::DraftChoice {
+                    id: "filter-property",
+                    label: chosen.into(),
+                    icon: Some(chosen_icon),
+                    handle: self.bar().menus[0].clone(),
+                    menu: property_menu,
+                },
+                studio_ui::ds::DraftChoice {
+                    id: "filter-op",
+                    label: draft.op.label().into(),
+                    icon: None,
+                    handle: self.bar().menus[1].clone(),
+                    menu: op_menu,
+                },
+                value,
+                cx.listener(|this, _, window, cx| this.apply_filter_draft(window, cx)),
+                cx.listener(|this, _, window, cx| this.cancel_filter_draft(window, cx)),
+                cx,
+            );
             bar = bar
                 .child(pill)
                 .children(draft.error.clone().map(studio_ui::ds::text::error));

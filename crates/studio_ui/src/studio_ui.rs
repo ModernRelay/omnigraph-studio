@@ -10,6 +10,7 @@ use ui::prelude::*;
 pub use studio_theme::TypeTints;
 
 mod changes;
+pub mod column_order;
 pub mod ds;
 mod grid_places;
 pub mod motion;
@@ -93,7 +94,15 @@ pub const HEADER_HEIGHT: f32 = ds::size::HEADER;
 /// fill under a hairline, each column's kind icon, name and type from the same
 /// [`ds::header_cell`], and a rule between columns (spec 062).
 pub fn grid_header(columns: &[GridColumn], leading: Pixels, cx: &App) -> Div {
-    resizable_grid_header(columns, None, leading, Pixels::ZERO, |_, _| None, cx)
+    resizable_grid_header(
+        columns,
+        None,
+        leading,
+        Pixels::ZERO,
+        |_, _| None,
+        |_| None,
+        cx,
+    )
 }
 
 /// [`grid_header`] at a frame's `places` (every column when `None`; see [`grid_places`]),
@@ -102,13 +111,15 @@ pub fn grid_header(columns: &[GridColumn], leading: Pixels, cx: &App) -> Div {
 /// the next, where that column is drawn against it and its start is in view: the header is
 /// `scrolled` that far sideways, and a start at or left of the view's edge has the column
 /// before it out of view. The handle draws the rule after every column but the last
-/// ([`ColumnEdge::End`]), as in the type table.
+/// ([`ColumnEdge::End`]), as in the type table. `behavior` gives a column the header every
+/// arranged grid has ([`ds::column_header`]: its order, its menu, its drag), or none.
 pub fn resizable_grid_header(
     columns: &[GridColumn],
     places: Option<&[GridPlace]>,
     leading: Pixels,
     scrolled: Pixels,
     mut handle: impl FnMut(usize, ColumnEdge) -> Option<AnyElement>,
+    mut behavior: impl FnMut(usize) -> Option<(ds::ColumnHeader, ds::OnColumn)>,
     cx: &App,
 ) -> Div {
     let every: Vec<GridPlace>;
@@ -146,7 +157,7 @@ pub fn resizable_grid_header(
                 at > 0 && places[at - 1] == GridPlace::Column(*before) && start > scrolled
             });
             let column = &columns[index];
-            ds::header_cell(column.icon, column.title.clone(), false)
+            let cell = ds::header_cell(column.icon, column.title.clone(), false)
                 .relative()
                 .w(column.width)
                 .flex_none()
@@ -158,15 +169,20 @@ pub fn resizable_grid_header(
                             .single_line()
                             .truncate(),
                     )
-                }))
-                .children(handle(
-                    index,
-                    ColumnEdge::End {
-                        ruled: index < last,
-                    },
-                ))
-                .children(after.and_then(|before| handle(before, ColumnEdge::Start)))
-                .into_any_element()
+                }));
+            let edges: Vec<AnyElement> = handle(
+                index,
+                ColumnEdge::End {
+                    ruled: index < last,
+                },
+            )
+            .into_iter()
+            .chain(after.and_then(|before| handle(before, ColumnEdge::Start)))
+            .collect();
+            match behavior(index) {
+                Some((header, act)) => ds::column_header(cell, header, act, edges, cx),
+                None => cell.children(edges).into_any_element(),
+            }
         }))
 }
 

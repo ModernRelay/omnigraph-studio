@@ -416,7 +416,6 @@
       "f6": "studio_query::ToggleResultsFocus",
       "ctrl-alt-l": "studio_query::LinkNodes",
       "ctrl-alt-e": "studio_query::ToggleReviewView",
-      "ctrl-alt-a": "studio_query::ArrangeRows",
       "ctrl-alt-shift-a": "studio_query::ResetArrangement",
       "ctrl-alt-n": "studio_query::NextPage"
     }
@@ -444,11 +443,20 @@
   {
     "context": "QueryResults",
     "bindings": {
+      "ctrl-f": "studio_table::AddFilter",
+      "ctrl-alt-backspace": "studio_table::ClearFilters",
       "ctrl-c": "studio_query::CopyCell",
       "ctrl-shift-c": "studio_query::CopyRow",
       "enter": "studio_query::OpenRowNode",
       "left": "studio_query::SelectPreviousColumn",
       "right": "studio_query::SelectNextColumn"
+    }
+  },
+  {
+    "context": "QueryResults && editing",
+    "bindings": {
+      "enter": "studio_table::ConfirmEdit",
+      "escape": "studio_table::Cancel"
     }
   },
   {

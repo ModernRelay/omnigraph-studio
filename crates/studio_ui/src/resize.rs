@@ -206,6 +206,7 @@ mod tests {
                             .into_any_element(),
                         )
                     },
+                    |_| None,
                     cx,
                 )
             }

@@ -31,7 +31,7 @@ pub struct ResultTable {
     /// Whether each column's first value is a number: its cells are right-aligned.
     pub numeric: Vec<bool>,
     /// What each column holds over every cell, worked out once with the table (off the main
-    /// thread) so the arrange dialog and a saved filter's check never scan rows to draw.
+    /// thread) so the arrange controls and a saved filter's check never scan rows to draw.
     pub kinds: Vec<studio_ui::projection::Kind>,
     pub rows: Vec<Vec<Value>>,
 }

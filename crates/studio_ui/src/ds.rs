@@ -20,12 +20,20 @@ use studio_settings::{StudioSettings, WindowStyle};
 use ui::prelude::*;
 use ui::rems_from_px;
 
+mod arrange;
 mod button;
 pub(crate) mod cell_text;
 pub mod menu;
 mod modal;
 mod tooltip;
 
+pub use arrange::{
+    ColumnChoice, ColumnCommand, ColumnHeader, ColumnMenu, ColumnsControl, ColumnsState,
+    DraftChoice, DraggedColumn, FiltersControl, GroupControl, MakeMenu, MenuChip, OnClick,
+    OnColumn, SetGroup, SortControl, chip_tip, column_header, column_menu, columns_chip,
+    compact_toolbar, filter_draft_pill, filters_chip, group_chip, group_menu_head, measure_width,
+    menu_chip, sort_chip, sort_label,
+};
 pub use button::{Button, IconButton, Shape, Variant};
 pub use menu::{MenuRow, menu_header, menu_separator, menu_surface};
 pub use modal::{

@@ -32,9 +32,9 @@ use graph_store::{GraphSession, SessionEvent};
 use serde_json::{Map, Value};
 use studio_actions::NodeId;
 use studio_actions::query::{
-    ApplyFix, ArrangeRows, CopyCell, CopyRow, Explain, LinkNodes, NextPage, NextProblem,
-    OpenRowNode, PreviousProblem, ResetArrangement, Run, Save, SaveAs, SelectNextColumn,
-    SelectPreviousColumn, ToggleResultsFocus, ToggleReviewView,
+    ApplyFix, CopyCell, CopyRow, Explain, LinkNodes, NextPage, NextProblem, OpenRowNode,
+    PreviousProblem, ResetArrangement, Run, Save, SaveAs, SelectNextColumn, SelectPreviousColumn,
+    ToggleResultsFocus, ToggleReviewView,
 };
 use studio_actions::table::RevertView;
 use studio_actions::workspace::Refresh;
@@ -50,6 +50,8 @@ use studio_ui::{
 use studio_workspace::{Inspected, InspectedNode, Item, ItemEvent, ItemStatus, KeyHint, SavedItem};
 use ui::prelude::*;
 use ui::{KeyBinding, PopoverMenu, PopoverMenuHandle};
+
+mod arrange;
 
 use crate::analysis::Analysis;
 use crate::completion::GqCompletionProvider;
@@ -685,8 +687,10 @@ pub struct QueryEditor {
     /// The toolbar's "Link nodes" menu (spec 060).
     link_menu: PopoverMenuHandle<ContextMenu>,
     /// How this stored question's answer is arranged now (spec 063): the working copy of the
-    /// view's own, changed from the Arrange dialog, saved with Save, and kept by nothing else.
+    /// view's own, changed with the table's controls, saved with Save, and kept by nothing else.
     arrangement: studio_settings::Arrangement,
+    /// The filter being written, the controls' menus and the bar's width (spec 063).
+    arrange_ui: arrange::ArrangeUi,
     writing: bool,
     selected: Option<(usize, usize)>,
     /// What the selected cell shows in the inspector, as the workspace was last told of it
@@ -1221,6 +1225,7 @@ impl QueryEditor {
             pending_write: None,
             link_menu: PopoverMenuHandle::default(),
             arrangement: Default::default(),
+            arrange_ui: Default::default(),
             writing: false,
             selected: None,
             inspected: None,
@@ -4681,48 +4686,6 @@ impl QueryEditor {
         self.note_view_changed(cx);
     }
 
-    /// Opens the dialog that arranges the answer: its filters, order, groups and columns.
-    fn arrange_rows(&mut self, _: &ArrangeRows, window: &mut Window, cx: &mut Context<Self>) {
-        let Output::Rows(rows) = &self.output else {
-            return self.say(
-                studio_workspace::ToastKind::Info,
-                "Run the question first: rows are arranged once it has answered.".into(),
-                window,
-                cx,
-            );
-        };
-        if !self.can_arrange() {
-            return;
-        }
-        let Some(workspace) = studio_workspace::workspace_for(window) else {
-            return;
-        };
-        let answer = crate::arrange::Answer {
-            columns: rows.table.columns.clone(),
-            rows: rows.table.rows.len(),
-            whole: matches!(rows.whole, Whole::Yes),
-            kinds: rows.table.kinds.clone(),
-        };
-        let title = self.arranged_name(cx);
-        let arrangement = self.arrangement.clone();
-        let tab = cx.entity().downgrade();
-        workspace.update(cx, |workspace, cx| {
-            workspace.toggle_modal(window, cx, |window, cx| {
-                crate::arrange::ArrangeModal::new(
-                    title,
-                    answer,
-                    &arrangement,
-                    move |arrangement, cx| {
-                        tab.update(cx, |tab, cx| tab.set_arrangement(arrangement, cx))
-                            .ok();
-                    },
-                    window,
-                    cx,
-                )
-            });
-        });
-    }
-
     /// Shows every row and column as the question returns them. A saved view keeps what it
     /// saved until Save: the tab is changed, and Revert brings it back.
     fn reset_arrangement(&mut self, _: &ResetArrangement, _: &mut Window, cx: &mut Context<Self>) {
@@ -4733,17 +4696,6 @@ impl QueryEditor {
     fn can_arrange(&self) -> bool {
         matches!(&self.stored, Some(stored) if !stored.entry.mutation)
             && matches!(self.output, Output::Rows(_))
-    }
-
-    /// The name the arrangement dialog and bar use: the view's, else the question's.
-    fn arranged_name(&self, cx: &App) -> String {
-        match &self.stored {
-            Some(stored) => self
-                .saved_self(cx)
-                .map(|view| view.name)
-                .unwrap_or_else(|| stored.entry.title()),
-            None => String::new(),
-        }
     }
 
     fn copy_cell(&mut self, _: &CopyCell, _: &mut Window, cx: &mut Context<Self>) {
@@ -5787,6 +5739,10 @@ impl QueryEditor {
                     let at = projection.columns[index];
                     Some(self.render_resize_handle(at, edge, rows.widths[at], cx))
                 },
+                |place| {
+                    let at = projection.columns[place];
+                    self.column_header(rows, place, rows.widths[at], cx)
+                },
                 cx,
             )
         };
@@ -5844,9 +5800,20 @@ impl QueryEditor {
                 )
                 .into_any_element()
         };
+        // Keys typed into the filter's value field are text, not the results': while a filter
+        // is being written (`editing`) ↵ adds it and Esc drops it, as in the Data table.
+        let mut context = gpui::KeyContext::default();
+        context.add("QueryResults");
+        if self.draft_takes_keys(window, cx) {
+            context.add("editing");
+        }
         v_flex()
-            .key_context("QueryResults")
+            .key_context(context)
             .track_focus(&self.results_focus)
+            .on_action(cx.listener(Self::add_filter))
+            .on_action(cx.listener(Self::clear_filters))
+            .on_action(cx.listener(Self::confirm_draft))
+            .on_action(cx.listener(Self::cancel_draft))
             .on_action(cx.listener(Self::copy_cell))
             .on_action(cx.listener(Self::copy_row))
             .on_action(cx.listener(Self::open_row_node))
@@ -5884,8 +5851,9 @@ impl QueryEditor {
             )
             .flex_1()
             .min_h_0()
-            .children(self.render_arrange_bar(rows, cx))
+            .children(self.render_arrange_bar(rows, window, cx))
             .child(body)
+            .children(self.arrange_ui.header_menu())
             .into_any_element()
     }
 
@@ -5906,169 +5874,6 @@ impl QueryEditor {
             .on_click(cx.listener(|this, _, window, cx| {
                 this.reset_arrangement(&ResetArrangement, window, cx)
             }))
-    }
-
-    /// The bar over a stored question's rows (spec 063): how many rows of how many are shown and
-    /// why, what is not applied and why, Arrange and Reset. It stands whenever the answer has
-    /// rows, so the way into the arrangement does not depend on one already being made.
-    fn render_arrange_bar(&self, rows: &RowsOutput, cx: &mut Context<Self>) -> Option<AnyElement> {
-        use studio_ui::ds;
-        if !self.can_arrange() {
-            return None;
-        }
-        let projection = &rows.projection;
-        let arrangement = self.arrangement_in_use();
-        let names = &rows.table.columns;
-        let plain = arrangement.is_plain();
-        // What it says: the rows, then the arrangement, each in a few words.
-        let scope = if projection.narrowed() {
-            format!(
-                "{} of {}",
-                studio_ui::group_digits(projection.shown()),
-                studio_ui::plural(projection.total, "row", "rows")
-            )
-        } else {
-            studio_ui::plural(projection.total, "row", "rows")
-        };
-        let mut facts: Vec<String> = Vec::new();
-        if projection.filtered {
-            facts.push(studio_ui::plural(
-                arrangement.filters.len(),
-                "filter",
-                "filters",
-            ));
-        }
-        if let (true, Some(sort)) = (projection.sorted, &arrangement.sort) {
-            facts.push(format!(
-                "by {} {}",
-                sort.property,
-                if sort.descending { "↓" } else { "↑" }
-            ));
-        }
-        if let Some(column) = projection.grouped {
-            facts.push(format!("grouped by {}", names[column]));
-        }
-        if projection.columns.len() != names.len() {
-            facts.push(format!(
-                "{} of {} columns",
-                projection.columns.len(),
-                names.len()
-            ));
-        } else if !arrangement.order.is_empty()
-            && projection.columns != (0..names.len()).collect::<Vec<_>>()
-        {
-            facts.push("columns reordered".to_owned());
-        }
-        let issues: Vec<String> = projection
-            .issues
-            .iter()
-            .map(|issue| issue.words())
-            .collect();
-        // Narrow windows draw the bar's buttons as icons; a view with changes only narrows the
-        // toolbar above, not this bar.
-        let compact = self.compact.get() && !self.view_changed(cx);
-        let focus = self.results_focus.clone();
-        let arrange_focus = focus.clone();
-        let saved_as_view = self.saved_self(cx).is_some();
-        let unsaved = !plain
-            && self
-                .stored
-                .as_ref()
-                .is_some_and(|stored| stored.view.is_none());
-        Some(
-            h_flex()
-                .id("arrange-bar")
-                .flex_none()
-                .flex_wrap()
-                .min_h(px(ds::size::ROW))
-                .px(px(space::EDGE))
-                .py(px(space::XS))
-                .gap_x(px(space::MD))
-                .gap_y(px(space::XS))
-                .items_center()
-                .border_b_1()
-                .border_color(ds::surface::rule(cx))
-                .child(ds::text::body(scope).single_line())
-                .children(
-                    (!facts.is_empty()).then(|| ds::text::meta(facts.join(" · ")).single_line()),
-                )
-                .children((!issues.is_empty()).then(|| {
-                    let more = if issues.len() > 1 {
-                        format!(" (+{} more)", issues.len() - 1)
-                    } else {
-                        String::new()
-                    };
-                    h_flex()
-                        .id("arrange-issues")
-                        .gap(px(space::XS))
-                        .items_center()
-                        .min_w_0()
-                        .tip(ds::tooltip(issues.join(" ")))
-                        .child(ds::icon::meta(IconName::Warning).color(Color::Warning))
-                        .child(
-                            ds::text::meta(format!("{}{more}", issues[0]))
-                                .color(Color::Warning)
-                                .truncate(),
-                        )
-                }))
-                .children(unsaved.then(|| {
-                    ds::text::meta("Not saved: Save as view… keeps it".to_owned()).single_line()
-                }))
-                .child(div().flex_1())
-                .when(!plain, |bar| {
-                    bar.child(
-                        ds::button("arrange-reset", if compact { "" } else { "Reset" })
-                            .style(ButtonStyle::Subtle)
-                            .start_icon(Icon::new(IconName::RotateCcw))
-                            .tip_fn({
-                                let focus = focus.clone();
-                                move |_window, cx| {
-                                    ds::tooltip_for_action_in_view(
-                                        if saved_as_view {
-                                            "Show every row and column; the view keeps what it saved until you save"
-                                        } else {
-                                            "Show every row and column, as the question returns them"
-                                        },
-                                        &ResetArrangement,
-                                        &focus,
-                                        cx,
-                                    )
-                                }
-                            })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.reset_arrangement(&ResetArrangement, window, cx)
-                            })),
-                    )
-                })
-                .child(
-                    ds::button("arrange", if compact { "" } else { "Arrange" })
-                        .style(if plain {
-                            ButtonStyle::Subtle
-                        } else {
-                            ButtonStyle::Tinted(ui::TintColor::Accent)
-                        })
-                        .start_icon(Icon::new(IconName::Filter))
-                        .when(!compact, |button| {
-                            button.key_binding(KeyBinding::for_action_in(
-                                &ArrangeRows,
-                                &arrange_focus,
-                                cx,
-                            ))
-                        })
-                        .tip_fn(move |_window, cx| {
-                            ds::tooltip_for_action_in_view(
-                                "Filter, sort, group and choose columns, over the rows already read",
-                                &ArrangeRows,
-                                &arrange_focus,
-                                cx,
-                            )
-                        })
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.arrange_rows(&ArrangeRows, window, cx)
-                        })),
-                )
-                .into_any_element(),
-        )
     }
 
     /// The right edge of result column `index`'s header: drag to make the column wider or
@@ -6716,7 +6521,6 @@ impl Render for QueryEditor {
             .on_action(cx.listener(Self::run))
             .on_action(cx.listener(Self::link_nodes))
             .on_action(cx.listener(Self::toggle_review_view))
-            .on_action(cx.listener(Self::arrange_rows))
             .on_action(cx.listener(Self::reset_arrangement))
             .on_action(cx.listener(Self::explain))
             .on_action(cx.listener(Self::save))
@@ -10628,6 +10432,337 @@ mod tests {
                     rows.projection.issues.as_slice(),
                     [studio_ui::projection::Issue::Partial { .. }]
                 ));
+            });
+        }
+
+        // ---- spec 063, inline: the Data table's controls over the held answer ----
+
+        use studio_actions::table::{AddFilter, Cancel, ClearFilters, ConfirmEdit};
+        use studio_ui::ds::ColumnCommand;
+        use studio_ui::projection::Op;
+
+        /// A stored question's tab, run, with nothing arranged.
+        fn plain_tab(
+            cx: &mut TestAppContext,
+            counted: usize,
+        ) -> (
+            Entity<QueryEditor>,
+            Arc<std::sync::Mutex<Vec<String>>>,
+            &mut gpui::VisualTestContext,
+        ) {
+            init(cx);
+            cx.update(|cx| {
+                studio_settings::init_test(cx);
+                studio_settings::keep_changes_in_memory(cx);
+            });
+            let (session, asked) = pointed(cx, counted);
+            let entry = session.read_with(cx, |s, _| s.stored_query("outstanding_tasks").unwrap());
+            let (editor, cx) = cx.add_window_view(move |window, cx| {
+                QueryEditor::new_stored(1, session, entry, None, window, cx)
+            });
+            editor.update_in(cx, |editor, window, cx| editor.run(&Run, window, cx));
+            cx.run_until_parked();
+            (editor, asked, cx)
+        }
+
+        /// Writes `text` into the draft's value field.
+        fn type_value(
+            editor: &Entity<QueryEditor>,
+            text: &'static str,
+            cx: &mut gpui::VisualTestContext,
+        ) {
+            editor.update_in(cx, |editor, window, cx| {
+                let field = editor.arrange_ui.value.clone().expect("a draft's field");
+                field.update(cx, |field, cx| field.set_text(text, window, cx));
+            });
+        }
+
+        /// The Data table's way of writing a filter, over a stored question's rows: the draft is
+        /// a pill on the selected column, a typed operator and value add it, a pill edits in
+        /// place, Esc leaves it as it was, and nothing is read again.
+        #[gpui::test]
+        async fn a_filter_is_written_added_edited_and_dropped_as_in_the_data_table(
+            cx: &mut TestAppContext,
+        ) {
+            let (editor, asked, cx) = plain_tab(cx, 5);
+            editor.update_in(cx, |editor, window, cx| {
+                // On the selected column; none selected, the first shown.
+                editor.add_filter(&AddFilter, window, cx);
+                assert_eq!(editor.arrange_ui.draft.as_ref().unwrap().column, "t.slug");
+                editor.close_draft(window, cx);
+                editor.selected = Some((0, 2));
+                editor.add_filter(&AddFilter, window, cx);
+                let draft = editor.arrange_ui.draft.as_ref().unwrap();
+                assert_eq!((draft.column.as_str(), draft.op), ("t.points", Op::Eq));
+                editor.set_draft_op(Op::Ge, window, cx);
+            });
+            type_value(&editor, "5", cx);
+            editor.update_in(cx, |editor, window, cx| {
+                editor.confirm_draft(&ConfirmEdit, window, cx);
+                assert!(editor.arrange_ui.draft.is_none(), "added, so closed");
+                assert_eq!(
+                    editor.arrangement.filters,
+                    [filter("t.points", "ge", json!("5"))]
+                );
+                assert_eq!(rows_shown(editor), ["t-1", "t-2", "t-4", "t-5"]);
+                // Editing puts the pill's filter back in the draft, and ↵ replaces it where it
+                // stood, not after.
+                editor.edit_filter(0, window, cx);
+                let draft = editor.arrange_ui.draft.as_ref().unwrap();
+                assert_eq!(draft.replacing, Some(0));
+            });
+            type_value(&editor, "8", cx);
+            editor.update_in(cx, |editor, window, cx| {
+                assert_eq!(
+                    editor
+                        .arrange_ui
+                        .value
+                        .as_ref()
+                        .map(|f| f.read(cx).text(cx)),
+                    Some("8".into())
+                );
+                // Esc drops the draft and the filter it edited is as it was.
+                editor.cancel_draft(&Cancel, window, cx);
+                assert!(editor.arrange_ui.draft.is_none());
+                assert_eq!(
+                    editor.arrangement.filters,
+                    [filter("t.points", "ge", json!("5"))]
+                );
+                editor.edit_filter(0, window, cx);
+            });
+            type_value(&editor, "8", cx);
+            editor.update_in(cx, |editor, window, cx| {
+                editor.confirm_draft(&ConfirmEdit, window, cx);
+                assert_eq!(
+                    editor.arrangement.filters,
+                    [filter("t.points", "ge", json!("8"))],
+                    "replaced in place"
+                );
+                assert_eq!(rows_shown(editor), ["t-2", "t-5"]);
+                // Clear all, as the table's ⌘⌥⌫.
+                editor.clear_filters(&ClearFilters, window, cx);
+                assert!(editor.arrangement.filters.is_empty());
+                assert_eq!(rows_shown(editor).len(), 5);
+            });
+            assert_eq!(invoked(&asked, "outstanding_tasks"), 1, "never read again");
+        }
+
+        /// A filter is checked as the tab will apply it before it is added: a value that does
+        /// not read as the column's kind, an empty one, and an operator the column cannot be
+        /// tested with are said in the draft, which stays, and add nothing.
+        #[gpui::test]
+        async fn a_draft_the_answer_cannot_test_says_why_and_stays(cx: &mut TestAppContext) {
+            let (editor, _, cx) = plain_tab(cx, 5);
+            editor.update_in(cx, |editor, window, cx| {
+                editor.selected = Some((0, 2));
+                editor.add_filter(&AddFilter, window, cx);
+                // Nothing typed.
+                editor.confirm_draft(&ConfirmEdit, window, cx);
+                let error = editor.arrange_ui.draft.as_ref().unwrap().error.clone();
+                assert!(error.unwrap().contains("Give a value"));
+            });
+            type_value(&editor, "lots", cx);
+            editor.update_in(cx, |editor, window, cx| {
+                editor.confirm_draft(&ConfirmEdit, window, cx);
+                let draft = editor.arrange_ui.draft.as_ref().expect("stays");
+                assert_eq!(draft.error.as_deref(), Some("The value is not a number."));
+                // Typing again takes the complaint back.
+            });
+            type_value(&editor, "1", cx);
+            editor.update_in(cx, |editor, window, cx| {
+                assert!(editor.arrange_ui.draft.as_ref().unwrap().error.is_none());
+                // "contains" cannot test numbers.
+                editor.set_draft_op(Op::Contains, window, cx);
+                editor.confirm_draft(&ConfirmEdit, window, cx);
+                let error = editor.arrange_ui.draft.as_ref().unwrap().error.clone();
+                assert!(error.unwrap().contains("holds numbers"));
+                assert!(editor.arrangement.filters.is_empty(), "nothing was added");
+                // A test with no value needs none.
+                editor.set_draft_op(Op::IsNotEmpty, window, cx);
+                assert!(
+                    editor.draft_takes_keys(window, cx),
+                    "no field: the results take ↵"
+                );
+                editor.confirm_draft(&ConfirmEdit, window, cx);
+                assert_eq!(editor.arrangement.filters.len(), 1);
+                assert_eq!(rows_shown(editor).len(), 5);
+            });
+        }
+
+        /// The keys are the table's: ⌘F opens a draft, the value field takes what is typed, ↵
+        /// adds the filter and Esc drops a draft, and the results' own keys wait meanwhile.
+        #[gpui::test]
+        async fn the_tables_filter_keys_work_in_the_results(cx: &mut TestAppContext) {
+            let (editor, _, cx) = plain_tab(cx, 5);
+            cx.update(|_, cx| {
+                cx.bind_keys([
+                    // As the keymap lists them: the more specific context last.
+                    gpui::KeyBinding::new("enter", OpenRowNode, Some("QueryResults")),
+                    gpui::KeyBinding::new("enter", ConfirmEdit, Some("QueryResults && editing")),
+                    gpui::KeyBinding::new("escape", Cancel, Some("QueryResults && editing")),
+                ]);
+            });
+            editor.update_in(cx, |editor, window, cx| {
+                editor.selected = Some((0, 3));
+                window.focus(&editor.results_focus, cx);
+                editor.add_filter(&AddFilter, window, cx);
+            });
+            cx.run_until_parked();
+            editor.update_in(cx, |editor, window, cx| {
+                assert!(
+                    editor.draft_takes_keys(window, cx),
+                    "the field has the keyboard"
+                );
+            });
+            cx.simulate_input("done");
+            cx.simulate_keystrokes("enter");
+            cx.run_until_parked();
+            editor.update_in(cx, |editor, window, cx| {
+                let text = editor
+                    .arrange_ui
+                    .value
+                    .as_ref()
+                    .map(|f| f.read(cx).text(cx));
+                let error = editor.arrange_ui.draft.as_ref().map(|d| d.error.clone());
+                assert!(editor.arrange_ui.draft.is_none(), "{text:?} {error:?}");
+                assert_eq!(
+                    editor.arrangement.filters,
+                    [filter("t.status", "eq", json!("done"))]
+                );
+                assert_eq!(rows_shown(editor), ["t-2"]);
+                assert!(!editor.draft_takes_keys(window, cx));
+                editor.add_filter(&AddFilter, window, cx);
+            });
+            cx.simulate_keystrokes("escape");
+            editor.read_with(cx, |editor, _| {
+                assert!(editor.arrange_ui.draft.is_none(), "Esc dropped it");
+                assert_eq!(editor.arrangement.filters.len(), 1, "and left the filter");
+            });
+        }
+
+        /// A header orders, as the table's: a click cycles ascending, descending, none; the
+        /// column menu's entries set it; rows with no value come last; selection and copying
+        /// keep the answer's own cells.
+        #[gpui::test]
+        async fn a_headers_click_and_menu_order_group_and_filter_by_its_column(
+            cx: &mut TestAppContext,
+        ) {
+            let (editor, asked, cx) = plain_tab(cx, 5);
+            editor.update_in(cx, |editor, window, cx| {
+                let order = |editor: &QueryEditor| rows_shown(editor);
+                editor.run_column_command("t.points", ColumnCommand::CycleSort, window, cx);
+                assert_eq!(order(editor), ["t-3", "t-1", "t-4", "t-5", "t-2"]);
+                editor.run_column_command("t.points", ColumnCommand::CycleSort, window, cx);
+                assert_eq!(order(editor), ["t-2", "t-5", "t-1", "t-4", "t-3"]);
+                editor.run_column_command("t.points", ColumnCommand::CycleSort, window, cx);
+                assert_eq!(order(editor), ["t-1", "t-2", "t-3", "t-4", "t-5"]);
+                assert!(editor.arrangement.sort.is_none());
+                // Another column's click starts at ascending; the menu sets a direction.
+                editor.run_column_command("t.title", ColumnCommand::CycleSort, window, cx);
+                assert_eq!(order(editor), ["t-5", "t-2", "t-3", "t-1", "t-4"]);
+                editor.run_column_command("t.title", ColumnCommand::Sort(true), window, cx);
+                assert_eq!(order(editor), ["t-4", "t-1", "t-3", "t-2", "t-5"]);
+                // Group by the column, and stop.
+                editor.run_column_command("t.status", ColumnCommand::Group(true), window, cx);
+                assert_eq!(editor.arrangement.group_by.as_deref(), Some("t.status"));
+                editor.run_column_command("t.status", ColumnCommand::Group(false), window, cx);
+                assert_eq!(editor.arrangement.group_by, None);
+                // "Filter…" writes a draft on the column.
+                editor.run_column_command("t.status", ColumnCommand::Filter, window, cx);
+                assert_eq!(editor.arrange_ui.draft.as_ref().unwrap().column, "t.status");
+            });
+            assert_eq!(invoked(&asked, "outstanding_tasks"), 1, "never read again");
+        }
+
+        /// Columns move, hide and come back as in the table, with the same two lists: a menu step
+        /// walks the shown ones, a drop puts a column in another's place, the last shown column
+        /// stays, "Show all" undoes it, and a name the answer lacks is kept as saved.
+        #[gpui::test]
+        async fn columns_move_hide_and_show_all_as_in_the_data_table(cx: &mut TestAppContext) {
+            let (editor, _, cx) = plain_tab(cx, 5);
+            editor.update_in(cx, |editor, window, cx| {
+                editor.arrangement.order = vec!["gone".into()];
+                editor.run_column_command("t.title", ColumnCommand::Hide, window, cx);
+                assert_eq!(columns_shown(editor), ["t.slug", "t.points", "t.status"]);
+                editor.run_column_command("t.slug", ColumnCommand::Move(1), window, cx);
+                assert_eq!(columns_shown(editor), ["t.points", "t.slug", "t.status"]);
+                assert!(
+                    editor.arrangement.order.contains(&"gone".to_owned()),
+                    "a name the answer lacks stays where it was saved"
+                );
+                editor.run_column_command(
+                    "t.status",
+                    ColumnCommand::MoveOnto {
+                        dragged: "t.points".into(),
+                    },
+                    window,
+                    cx,
+                );
+                assert_eq!(columns_shown(editor), ["t.slug", "t.status", "t.points"]);
+                // Hide all but one: the last stays.
+                for name in ["t.slug", "t.status"] {
+                    editor.run_column_command(name, ColumnCommand::Hide, window, cx);
+                }
+                editor.run_column_command("t.points", ColumnCommand::Hide, window, cx);
+                assert_eq!(
+                    columns_shown(editor),
+                    ["t.points"],
+                    "the last one shown stays"
+                );
+                editor.run_column_command("t.points", ColumnCommand::ShowAll, window, cx);
+                assert_eq!(
+                    columns_shown(editor),
+                    ["t.slug", "t.title", "t.points", "t.status"]
+                );
+                assert!(
+                    editor.arrangement.hidden.is_empty() && editor.arrangement.order.is_empty()
+                );
+            });
+        }
+
+        /// On an answer that is only a page, a filter can be written and says it does not apply:
+        /// the rows are all held, and the bar says so, as for a saved filter.
+        #[gpui::test]
+        async fn a_filter_written_on_a_partial_answer_is_added_and_said_not_applied(
+            cx: &mut TestAppContext,
+        ) {
+            let (editor, _, cx) = plain_tab(cx, 12);
+            editor.update_in(cx, |editor, window, cx| {
+                editor.selected = Some((0, 3));
+                editor.add_filter(&AddFilter, window, cx);
+            });
+            type_value(&editor, "open", cx);
+            editor.update_in(cx, |editor, window, cx| {
+                editor.confirm_draft(&ConfirmEdit, window, cx);
+                assert_eq!(rows_shown(editor).len(), 5, "no row is filtered");
+                let Output::Rows(rows) = &editor.output else {
+                    panic!()
+                };
+                assert!(matches!(
+                    rows.projection.issues.as_slice(),
+                    [studio_ui::projection::Issue::Partial {
+                        held: 5,
+                        of: Some(12)
+                    }]
+                ));
+            });
+        }
+
+        /// The chips leave their labels out in a narrow bar, as the table's do, and keep them
+        /// until the bar has been measured.
+        #[gpui::test]
+        async fn the_chips_are_icons_in_a_narrow_bar(cx: &mut TestAppContext) {
+            let (editor, _, cx) = plain_tab(cx, 5);
+            editor.read_with(cx, |editor, _| {
+                assert!(!editor.arrange_compact() || editor.arrange_ui.width.get() > 0.);
+            });
+            editor.update(cx, |editor, _| {
+                editor.arrange_ui.width.set(0.);
+                assert!(!editor.arrange_compact(), "not before it is measured");
+                editor.arrange_ui.width.set(500.);
+                assert!(editor.arrange_compact());
+                editor.arrange_ui.width.set(1100.);
+                assert!(!editor.arrange_compact());
             });
         }
     }
