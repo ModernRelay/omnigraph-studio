@@ -394,19 +394,11 @@ impl NodePage {
             return vec![StoredChoice::Note("Reading the stored queries…".into())];
         }
         let queries = session.node_queries(&self.type_name, cx);
-        // A declaration of the graph that names this type and cannot be used is told, not
-        // offered and not replaced by another link (spec 064).
-        let refused = session
-            .node_query_refusals(&self.type_name, cx)
-            .into_iter()
-            .map(|line| StoredChoice::Note(format!("Not offered, {line}")));
         if queries.is_empty() {
-            let mut choices = vec![
+            return vec![
                 StoredChoice::Note(format!("No stored query is linked to {}", self.type_name)),
                 StoredChoice::Note("Link one from its tab: Link nodes".into()),
             ];
-            choices.extend(refused);
-            return choices;
         }
         // Two parameters of one query linked to this type are two choices, each said by the
         // parameter it fills.
@@ -434,7 +426,6 @@ impl NodePage {
                 run: true,
                 node: Some(StoredNode {
                     param: query.param.clone(),
-                    type_name: self.type_name.clone(),
                     key: self.id.clone(),
                 }),
                 at_commit,
@@ -475,7 +466,6 @@ impl NodePage {
                 }
             });
         }
-        choices.extend(refused);
         choices
     }
 
@@ -710,7 +700,6 @@ mod tests {
             instruction: None,
             mutation,
             params: params.iter().map(|p| param(p)).collect(),
-            ..QueryCatalogEntry::default()
         };
         let graph = session.read_with(cx, |session, _| session.overrides_key());
         let (page, cx) = cx.add_window_view({
@@ -774,7 +763,6 @@ mod tests {
             action.node,
             Some(StoredNode {
                 param: "person".into(),
-                type_name: "Person".into(),
                 key: "p1".into()
             }),
             "this node's key fills the linked parameter only"
@@ -806,175 +794,6 @@ mod tests {
                 title: "Close account".into()
             }
         );
-    }
-
-    /// Spec 064: the catalog's declarations make a page's menu with no link of the person's; a
-    /// declaration wins over the person's link for its parameter and leaves others as they were;
-    /// one that cannot hold is told, never offered and never replaced; a catalog read again
-    /// changes the menu and what a menu held open may still do; the settings are never written.
-    #[gpui::test]
-    async fn the_graphs_declarations_make_a_pages_menu(cx: &mut TestAppContext) {
-        use graph_client::api::{DeclaredNode, ParamDescriptor, ParamKind, QueryCatalogEntry};
-        cx.update(|cx| {
-            studio_theme::init_test(cx);
-            editor::init(cx);
-            studio_settings::init_test(cx);
-            studio_settings::keep_changes_in_memory(cx);
-        });
-        let schema = "node Person {\n  slug: String @key\n  name: String\n}\n\
-                      node Note {\n  title: String\n}\n";
-        let rows = json!([{"n": {"@id": "p1", "slug": "p1", "name": "One"}}]);
-        let session = crate::test_support::session_reading(schema, rows, cx);
-        let param = |name: &str, kind: ParamKind| ParamDescriptor {
-            name: name.into(),
-            kind,
-            item_kind: None,
-            vector_dim: None,
-            nullable: false,
-        };
-        let entry = |name: &str, mutation: bool, params: &[(&str, ParamKind)]| QueryCatalogEntry {
-            name: name.into(),
-            mutation,
-            params: params.iter().map(|(n, k)| param(n, *k)).collect(),
-            ..QueryCatalogEntry::default()
-        };
-        let declare = |entry: &mut QueryCatalogEntry, param: &str, node: DeclaredNode| {
-            entry.param_nodes.insert(param.into(), node);
-        };
-        let graph = session.read_with(cx, |session, _| session.overrides_key());
-        let (page, cx) = cx.add_window_view({
-            let session = session.clone();
-            move |_, cx| NodePage::new(session, "Person".into(), "p1".into(), None, None, cx)
-        });
-        cx.run_until_parked();
-        let publish = |catalog: Vec<QueryCatalogEntry>, cx: &mut gpui::VisualTestContext| {
-            session.update(cx, |session, cx| {
-                session.stored_queries =
-                    graph_store::Loadable::Loaded(std::sync::Arc::new(catalog));
-                cx.emit(graph_store::SessionEvent::StoredQueriesChanged);
-            });
-        };
-        let titles = |cx: &mut gpui::VisualTestContext| -> Vec<String> {
-            page.read_with(cx, |page, cx| page.stored_choices(cx))
-                .iter()
-                .map(|choice| match choice {
-                    StoredChoice::Header(title) => format!("# {title}"),
-                    StoredChoice::Open { title, .. } => title.clone(),
-                    StoredChoice::Note(note) => format!("note: {note}"),
-                    other => format!("{other:?}"),
-                })
-                .collect()
-        };
-        use ParamKind::{Int, List, String as Text};
-        let mut close = entry("close_account", true, &[("slug", Text)]);
-        declare(&mut close, "slug", DeclaredNode::Type("Person".into()));
-        let mut friends = entry("friends_of", false, &[("person", Text)]);
-        declare(&mut friends, "person", DeclaredNode::Type("Person".into()));
-        // The graph says Person; the person linked it to Note, which has no key.
-        let mut between = entry("between", false, &[("from", Text), ("to", Text)]);
-        declare(&mut between, "from", DeclaredNode::Type("Person".into()));
-        publish(vec![close.clone(), friends.clone(), between.clone()], cx);
-        cx.update(|_, cx| {
-            studio_settings::update(cx, |settings| {
-                settings.set_node_param(&graph, "between", "from", Some("Note".into()));
-                // An undeclared parameter keeps the person's link.
-                settings.set_node_param(&graph, "between", "to", Some("Person".into()));
-            });
-        });
-        assert_eq!(
-            titles(cx),
-            [
-                "# Questions",
-                "Friends of",
-                "Between · From",
-                "Between · To",
-                "# Actions · change data, asking which branch first",
-                "Close account"
-            ],
-            "declared with no link of the person's, and the graph wins over a link to Note"
-        );
-        let shown = page.read_with(cx, |page, cx| page.stored_choices(cx));
-        let StoredChoice::Open { action, .. } = &shown[1] else {
-            panic!("a question");
-        };
-        let node = action.node.clone().expect("a node");
-        assert_eq!(
-            (node.param.as_str(), node.type_name.as_str()),
-            ("person", "Person")
-        );
-        // A menu held open checks again what it may do.
-        let takes =
-            |query: &str, param: &str, type_name: &str, cx: &mut gpui::VisualTestContext| {
-                session.read_with(cx, |session, cx| {
-                    session.takes_key_of(query, param, type_name, cx)
-                })
-            };
-        assert!(takes("friends_of", "person", "Person", cx));
-        assert!(!takes("friends_of", "person", "Note", cx));
-        assert!(!takes("friends_of", "nobody", "Person", cx));
-        assert!(!takes("gone", "person", "Person", cx));
-
-        // Read again: a declaration that is stale (a type the schema lacks), one for a number,
-        // a list and a type with no key, and one Studio cannot read. None is offered; the page
-        // says so for the type it names; the person's link for the same parameter does not stand
-        // in for it.
-        let mut stale = entry("stale", false, &[("slug", Text)]);
-        declare(&mut stale, "slug", DeclaredNode::Type("Person".into()));
-        stale.params[0].kind = Int;
-        let mut keyless = entry("keyless", false, &[("title", Text)]);
-        declare(&mut keyless, "title", DeclaredNode::Type("Note".into()));
-        let mut listed = entry("listed", false, &[("slugs", List)]);
-        declare(&mut listed, "slugs", DeclaredNode::Type("Person".into()));
-        let mut unreadable = entry("unreadable", false, &[("slug", Text)]);
-        declare(&mut unreadable, "slug", DeclaredNode::Unreadable);
-        publish(vec![close.clone(), stale, keyless, listed, unreadable], cx);
-        cx.update(|_, cx| {
-            studio_settings::update(cx, |settings| {
-                settings.set_node_param(&graph, "stale", "slug", Some("Person".into()));
-                settings.set_node_param(&graph, "unreadable", "slug", Some("Person".into()));
-            });
-        });
-        let shown = titles(cx);
-        assert_eq!(
-            &shown[..2],
-            [
-                "# Actions · change data, asking which branch first",
-                "Close account"
-            ],
-            "{shown:?}"
-        );
-        let notes: Vec<_> = shown[2..].iter().collect();
-        assert_eq!(notes.len(), 2, "stale and listed name Person: {shown:?}");
-        assert!(
-            notes[0].starts_with("note: Not offered, Stale · Slug:"),
-            "{notes:?}"
-        );
-        assert!(
-            notes[1].starts_with("note: Not offered, Listed · Slugs:"),
-            "{notes:?}"
-        );
-        assert!(
-            !takes("friends_of", "person", "Person", cx),
-            "no longer in the catalog"
-        );
-        assert!(takes("close_account", "slug", "Person", cx));
-
-        // Nothing the person linked was written or lost by any of it.
-        cx.update(|_, cx| {
-            let settings = studio_settings::StudioSettings::get(cx);
-            assert_eq!(settings.node_params(&graph)["stale"]["slug"], "Person");
-            assert_eq!(settings.node_params(&graph)["between"]["from"], "Note");
-        });
-
-        // An old server's catalog declares nothing: the person's links are all there is.
-        publish(
-            vec![
-                entry("close_account", true, &[("slug", Text)]),
-                entry("stale", false, &[("slug", Text)]),
-            ],
-            cx,
-        );
-        assert_eq!(titles(cx), ["# Questions", "Stale"]);
     }
 
     fn page_list(ids: &[&str], more: bool) -> PageList {

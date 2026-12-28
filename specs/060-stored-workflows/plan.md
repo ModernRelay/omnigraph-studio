@@ -157,7 +157,3 @@ wait on E43. Sharing links and review marks between people waits on E42.
 - **A result's Tree and Graph buttons are the view strip's modes** (2026-12-27,
   [061](../061-views-and-result-modes/plan.md)): the linked key columns this plan introduced name a
   result's nodes too, and the result's tree and canvas share one walk and go back to the table.
-- **A graph can declare the links** (2026-12-27, [064](../064-graph-node-bindings/plan.md)): where the
-  catalog names a parameter's or column's node type (E68) it wins per field and the settings below
-  it stay as the fallback for what a graph leaves out and for servers that never declare. Nothing
-  here changed for a server that does not.

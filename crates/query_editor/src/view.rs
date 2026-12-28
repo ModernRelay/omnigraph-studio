@@ -28,7 +28,6 @@ use graph_client::api::{
 };
 use graph_client::api::{ErrorCode, RankingOutput};
 use graph_client::{ReadError, Unauthorized, WriteOutcome};
-use graph_store::stored_links::{Binding, Bound, Origin};
 use graph_store::{GraphSession, SessionEvent};
 use serde_json::{Map, Value};
 use studio_actions::NodeId;
@@ -1516,52 +1515,33 @@ impl QueryEditor {
         let query = stored.entry.name.clone();
         let graph = session.overrides_key();
         if !stored.entry.mutation {
+            let links = session.row_nodes(&query, cx);
             menu = menu.header("A result column opens a node");
-            // The columns that can hold a key: text, never a whole node, which already is one.
-            // A column the graph declares is listed whatever it holds, to say why it is unusable.
-            let ColumnLinks {
-                columns,
-                text: text_columns,
-                bindings,
-            } = match &self.output {
-                Output::Rows(rows) => {
-                    let bindings = session.row_bindings(&query, rows.table.text_columns(), cx);
-                    let text: Vec<String> = rows
-                        .table
-                        .text_columns()
-                        .filter(|(_, text)| *text)
-                        .map(|(column, _)| column.to_owned())
-                        .collect();
-                    let columns = rows
-                        .table
-                        .text_columns()
-                        .filter_map(|(column, text)| {
-                            let candidates = if text {
-                                session.link_candidates(graph_store::stored_links::column_property(
-                                    column,
-                                ))
-                            } else {
-                                Vec::new()
-                            };
-                            let declared = matches!(
-                                bindings.get(column),
-                                Some(Binding::Refused(_))
-                                    | Some(Binding::Bound(Bound {
-                                        origin: Origin::Graph,
-                                        ..
-                                    }))
-                            );
-                            (!candidates.is_empty() || declared)
-                                .then(|| (column.to_owned(), candidates))
-                        })
-                        .collect();
-                    ColumnLinks {
-                        columns,
-                        text,
-                        bindings,
-                    }
-                }
-                _ => Default::default(),
+            let columns: Vec<(String, Vec<String>)> = match &self.output {
+                Output::Rows(rows) => rows
+                    .table
+                    .columns
+                    .iter()
+                    .enumerate()
+                    .filter(|(at, _)| {
+                        // Text, never a whole node, which already is one.
+                        rows.table.node_types[*at].is_none()
+                            && rows
+                                .table
+                                .rows
+                                .iter()
+                                .filter_map(|row| row.get(*at))
+                                .filter(|value| !value.is_null())
+                                .all(Value::is_string)
+                    })
+                    .map(|(_, column)| {
+                        let candidates = session
+                            .link_candidates(graph_store::stored_links::column_property(column));
+                        (column.clone(), candidates)
+                    })
+                    .filter(|(_, candidates)| !candidates.is_empty())
+                    .collect(),
+                _ => Vec::new(),
             };
             if columns.is_empty() {
                 menu = menu.item(
@@ -1574,16 +1554,31 @@ impl QueryEditor {
                 );
             }
             // The text columns that could name the nodes of a linked one (spec 061), and what
-            // each linked column is shown as now. That is the person's choice, for a key the
-            // graph binds as for one they linked.
+            // each linked column is shown as now.
+            let text_columns: Vec<String> = match &self.output {
+                Output::Rows(rows) => rows
+                    .table
+                    .columns
+                    .iter()
+                    .enumerate()
+                    .filter(|(at, _)| {
+                        rows.table.node_types[*at].is_none()
+                            && rows
+                                .table
+                                .rows
+                                .iter()
+                                .filter_map(|row| row.get(*at))
+                                .filter(|value| !value.is_null())
+                                .all(Value::is_string)
+                    })
+                    .map(|(_, column)| column.clone())
+                    .collect(),
+                _ => Vec::new(),
+            };
             let labels = session.row_label_choices(&query, cx);
             for (column, candidates) in columns {
-                let binding = bindings.get(&column).cloned();
-                let bound = binding
-                    .as_ref()
-                    .and_then(Binding::type_name)
-                    .map(str::to_owned);
-                let names = bound.is_some().then(|| {
+                let linked = links.get(&column).cloned();
+                let names = linked.is_some().then(|| {
                     (
                         text_columns
                             .iter()
@@ -1593,56 +1588,66 @@ impl QueryEditor {
                         labels.get(&column).cloned(),
                     )
                 });
-                let link = Link {
-                    editor: editor.clone(),
-                    graph: graph.clone(),
-                    query: query.clone(),
-                    name: column.clone(),
-                    kind: LinkKind::Column,
+                let label = match &linked {
+                    Some(type_name) => format!("{column} · {type_name}"),
+                    None => column.clone(),
                 };
-                menu = with_field_link(menu, &column, binding, candidates, link, names);
+                let (editor, graph, query) = (editor.clone(), graph.clone(), query.clone());
+                menu = menu.submenu(label, move |menu, _, _| {
+                    type_choices(
+                        menu,
+                        &candidates,
+                        linked.clone(),
+                        Link {
+                            editor: editor.clone(),
+                            graph: graph.clone(),
+                            query: query.clone(),
+                            name: column.clone(),
+                            kind: LinkKind::Column,
+                        },
+                        names.clone(),
+                    )
+                });
             }
             menu = menu.separator();
         }
         menu = menu.header("A parameter takes a node's key");
-        let bindings = session.param_bindings(&query, cx);
+        let links = session.node_params(&query, cx);
         let candidates = session.link_candidates(None);
         let params: Vec<&ParamDescriptor> = stored
             .entry
             .params
             .iter()
-            .filter(|param| {
-                // A text parameter, or one the graph declares, which says why it is unusable.
-                (graph_store::stored_links::can_take_key(param) && !candidates.is_empty())
-                    || matches!(
-                        bindings.get(&param.name),
-                        Some(Binding::Refused(_))
-                            | Some(Binding::Bound(Bound {
-                                origin: Origin::Graph,
-                                ..
-                            }))
-                    )
-            })
+            .filter(|param| graph_store::stored_links::can_take_key(param))
             .collect();
-        if params.is_empty() {
+        if params.is_empty() || candidates.is_empty() {
             menu = menu.item(ContextMenuEntry::new("No text parameter to link").disabled(true));
         }
-        for param in params {
-            let link = Link {
-                editor: editor.clone(),
-                graph: graph.clone(),
-                query: query.clone(),
-                name: param.name.clone(),
-                kind: LinkKind::Param,
-            };
-            menu = with_field_link(
-                menu,
-                &param.label(),
-                bindings.get(&param.name).cloned(),
-                candidates.clone(),
-                link,
-                None,
-            );
+        if !candidates.is_empty() {
+            for param in params {
+                let linked = links.get(&param.name).cloned();
+                let label = match &linked {
+                    Some(type_name) => format!("{} · {type_name}", param.label()),
+                    None => param.label(),
+                };
+                let (editor, graph, query) = (editor.clone(), graph.clone(), query.clone());
+                let (name, candidates) = (param.name.clone(), candidates.clone());
+                menu = menu.submenu(label, move |menu, _, _| {
+                    type_choices(
+                        menu,
+                        &candidates,
+                        linked.clone(),
+                        Link {
+                            editor: editor.clone(),
+                            graph: graph.clone(),
+                            query: query.clone(),
+                            name: name.clone(),
+                            kind: LinkKind::Param,
+                        },
+                        None,
+                    )
+                });
+            }
         }
         menu
     }
@@ -3105,9 +3110,6 @@ impl QueryEditor {
             }
         }
         self.sync_stored_params(window, cx);
-        // The catalog says which nodes the columns and parameters hold (spec 064): what the
-        // table links, and what the tree and canvas seed from, is worked out again from it.
-        self.redraw_results(cx);
         // Before a run, the result area says whether the query writes.
         self.redraw_expected(cx);
         self.show_pending_answer(window, cx);
@@ -4346,10 +4348,7 @@ impl QueryEditor {
         let Some(stored) = self.stored.as_ref().filter(|stored| !stored.entry.mutation) else {
             return BTreeMap::new();
         };
-        let links = self
-            .session
-            .read(cx)
-            .row_nodes(&stored.entry.name, table.text_columns(), cx);
+        let links = self.session.read(cx).row_nodes(&stored.entry.name, cx);
         table
             .columns
             .iter()
@@ -6773,16 +6772,6 @@ fn file_name(path: &std::path::Path) -> String {
 }
 
 /// A parameter's input: one line, its text at the size of the labels beside it.
-/// What the Link nodes menu lists of an answer's columns: those it lists with the types each
-/// could be linked to, the text columns that could name a key's nodes, and what each column is
-/// bound to now.
-#[derive(Default)]
-struct ColumnLinks {
-    columns: Vec<(String, Vec<String>)>,
-    text: Vec<String>,
-    bindings: BTreeMap<String, Binding>,
-}
-
 /// Whether a link is for a result column or a parameter.
 #[derive(Clone, Copy)]
 enum LinkKind {
@@ -6836,71 +6825,6 @@ impl Link {
     }
 }
 
-/// One column's or parameter's line in the Link nodes menu, by whose word it is (spec 064): the
-/// graph's declaration is shown as such, apart from the person's, and offers nothing to change;
-/// one Studio cannot honour says why; the person's own link or none lists the types to pick.
-fn with_field_link(
-    menu: ContextMenu,
-    label: &str,
-    binding: Option<Binding>,
-    candidates: Vec<String>,
-    link: Link,
-    names: Option<(Vec<String>, Option<String>)>,
-) -> ContextMenu {
-    match binding {
-        Some(Binding::Bound(Bound {
-            type_name,
-            origin: Origin::Graph,
-        })) => menu.submenu_with_colored_icon(
-            format!("{label} · {type_name}"),
-            IconName::Server,
-            Color::Accent,
-            move |menu, _, _| {
-                let menu = menu
-                    .header("Declared by the graph")
-                    .item(
-                        ContextMenuEntry::new(type_name.clone())
-                            .toggleable(IconPosition::Start, true)
-                            .disabled(true),
-                    )
-                    .item(ContextMenuEntry::new("Change it in the graph, not here").disabled(true));
-                names_choices(menu, link.clone(), names.clone())
-            },
-        ),
-        Some(Binding::Refused(refused)) => menu.submenu_with_colored_icon(
-            format!("{label} · not linked"),
-            IconName::Warning,
-            Color::Warning,
-            move |menu, _, _| {
-                menu.header("The graph's declaration cannot be used")
-                    .item(ContextMenuEntry::new(refused.say()).disabled(true))
-                    .item(
-                        ContextMenuEntry::new("Nothing else is linked in its place").disabled(true),
-                    )
-            },
-        ),
-        binding => {
-            let linked = binding
-                .as_ref()
-                .and_then(Binding::type_name)
-                .map(str::to_owned);
-            let label = match &linked {
-                Some(type_name) => format!("{label} · {type_name}"),
-                None => label.to_owned(),
-            };
-            menu.submenu(label, move |menu, _, _| {
-                type_choices(
-                    menu,
-                    &candidates,
-                    linked.clone(),
-                    link.clone(),
-                    names.clone(),
-                )
-            })
-        }
-    }
-}
-
 /// A submenu's entries: each node type that can hold the key, the linked one checked, and a way
 /// to take the link back.
 fn type_choices(
@@ -6920,22 +6844,8 @@ fn type_choices(
             move |_, cx| link.set(Some(pick.clone()), cx),
         );
     }
-    menu = names_choices(menu, link.clone(), names);
-    if linked.is_some() {
-        menu = menu
-            .separator()
-            .entry("Not linked", None, move |_, cx| link.set(None, cx));
-    }
-    menu
-}
-
-/// Which column names the nodes in a tree and on a canvas: any other text column of the
-/// result, or the key alone. Optional, and the person's: no column is chosen by its name.
-fn names_choices(
-    mut menu: ContextMenu,
-    link: Link,
-    names: Option<(Vec<String>, Option<String>)>,
-) -> ContextMenu {
+    // Which column names the nodes in a tree and on a canvas: any other text column of the
+    // result, or the key alone. Optional, and the person's: no column is chosen by its name.
     if let Some((columns, shown)) = names.filter(|(columns, _)| !columns.is_empty()) {
         menu = menu.separator().header("Show nodes as");
         menu = menu.toggleable_entry("Key only", shown.is_none(), IconPosition::Start, None, {
@@ -6952,6 +6862,11 @@ fn names_choices(
                 move |_, cx| link.set_label(Some(pick.clone()), cx),
             );
         }
+    }
+    if linked.is_some() {
+        menu = menu
+            .separator()
+            .entry("Not linked", None, move |_, cx| link.set(None, cx));
     }
     menu
 }
@@ -8952,7 +8867,6 @@ mod tests {
                 instruction: None,
                 mutation: false,
                 params: Vec::new(),
-                ..QueryCatalogEntry::default()
             };
             let (editor, cx) = cx.add_window_view(|window, cx| {
                 QueryEditor::new_stored(1, session, entry, None, window, cx)
@@ -9015,7 +8929,6 @@ mod tests {
                     name: "title".into(),
                     ..param(ParamKind::String)
                 }],
-                ..QueryCatalogEntry::default()
             };
             let view_id = id.clone();
             let (editor, cx) = cx.add_window_view(move |window, cx| {
@@ -9868,7 +9781,6 @@ mod tests {
                 instruction: None,
                 mutation: false,
                 params: Vec::new(),
-                ..QueryCatalogEntry::default()
             };
             let (editor, cx) = cx.add_window_view({
                 let session = session.clone();
@@ -10011,254 +9923,6 @@ mod tests {
                 *opened.lock().unwrap(),
                 [("Task".to_owned(), "t-2".to_owned(), None)]
             );
-        }
-
-        /// Spec 064: the graph's catalog says which node a column holds the key of, aliases
-        /// included. Its word wins over the person's link, per column; one Studio cannot honour
-        /// links nothing and does not fall back to the person's; a catalog read again changes
-        /// what is linked at once; an old server's catalog leaves the person's link as it was.
-        /// The person's settings are never written by any of it.
-        #[gpui::test]
-        async fn the_graphs_declaration_binds_columns_over_the_persons_link(
-            cx: &mut TestAppContext,
-        ) {
-            use graph_client::api::DeclaredNode;
-            use studio_actions::ViewKind;
-            init(cx);
-            cx.update(|cx| {
-                studio_settings::init_test(cx);
-                studio_settings::keep_changes_in_memory(cx);
-            });
-            let answer = json!({
-                "query_name": "open_refs",
-                "target": {"branch": "main", "snapshot": null},
-                "row_count": 2,
-                "columns": ["ref", "t.title", "n"],
-                "rows": [
-                    {"ref": "t-1", "t.title": "One", "n": 1},
-                    {"ref": "t-2", "t.title": "Two", "n": 2},
-                ],
-                "graph_commit_id": "c1",
-            })
-            .to_string();
-            let (session, _) = served(
-                cx,
-                vec![
-                    schema_route(TASKS),
-                    (
-                        "/queries",
-                        json!({"queries": [{"name": "open_refs"}]}).to_string(),
-                    ),
-                    ("/queries/open_refs", answer),
-                ],
-            );
-            session.update(cx, |session, cx| session.want_stored_queries(cx));
-            cx.run_until_parked();
-            let graph = session.read_with(cx, |s, _| s.overrides_key());
-            let entry = session.read_with(cx, |s, _| s.stored_query("open_refs").unwrap());
-            let opened: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
-            cx.update(|cx| {
-                let opened = opened.clone();
-                cx.on_action(move |open: &studio_actions::graph::OpenNodePage, _| {
-                    opened
-                        .lock()
-                        .unwrap()
-                        .push(format!("{}:{}", open.type_name, open.id));
-                });
-            });
-            let (editor, cx) = cx.add_window_view({
-                let session = session.clone();
-                move |window, cx| QueryEditor::new_stored(1, session, entry, None, window, cx)
-            });
-            editor.update_in(cx, |editor, window, cx| editor.run(&Run, window, cx));
-            cx.run_until_parked();
-            let declare = |declared: Option<(&str, DeclaredNode)>,
-                           cx: &mut gpui::VisualTestContext| {
-                let declared = declared.map(|(column, node)| (column.to_owned(), node));
-                session.update(cx, |session, cx| {
-                    let mut catalog = (**session.stored_queries.loaded().unwrap()).clone();
-                    catalog[0].row_nodes = declared.into_iter().collect();
-                    session.stored_queries = graph_store::Loadable::Loaded(Arc::new(catalog));
-                    cx.emit(SessionEvent::StoredQueriesChanged);
-                });
-                cx.run_until_parked();
-            };
-            let linked = |cx: &mut gpui::VisualTestContext| -> BTreeMap<usize, String> {
-                editor.read_with(cx, |editor, cx| {
-                    let Output::Rows(rows) = &editor.output else {
-                        panic!("rows");
-                    };
-                    editor.linked_columns(&rows.table, cx)
-                })
-            };
-            let tree_offered = |cx: &mut gpui::VisualTestContext| {
-                editor.read_with(cx, |editor, cx| {
-                    Item::views(editor, cx)
-                        .iter()
-                        .any(|link| link.kind == ViewKind::Tree && link.disabled.is_none())
-                })
-            };
-            let open_first_row = |cx: &mut gpui::VisualTestContext| {
-                opened.lock().unwrap().clear();
-                editor.update_in(cx, |editor, window, cx| {
-                    editor.select_cell(0, 0, window, cx);
-                    editor.open_row_node(&OpenRowNode, window, cx);
-                });
-                cx.run_until_parked();
-                opened.lock().unwrap().clone()
-            };
-
-            // Nothing declared, nothing linked: an alias is not read into a node, whatever it is
-            // called, and the strip says so.
-            assert!(linked(cx).is_empty());
-            assert!(!tree_offered(cx));
-            assert!(open_first_row(cx).is_empty());
-
-            // The graph declares the alias: its cells are links, the tree and canvas are offered
-            // from them, ↵ opens the node, and the person's settings are untouched.
-            declare(Some(("ref", DeclaredNode::Type("Task".into()))), cx);
-            assert_eq!(linked(cx), BTreeMap::from([(0, "Task".to_owned())]));
-            assert!(tree_offered(cx));
-            assert_eq!(open_first_row(cx), ["Task:t-1"]);
-            cx.update(|_, cx| {
-                assert!(
-                    studio_settings::StudioSettings::get(cx)
-                        .row_node_links(&graph, "open_refs")
-                        .is_none()
-                );
-            });
-
-            // The person linked the same column to another type: the graph's word wins, and
-            // the person's link is kept as it was.
-            cx.update(|_, cx| {
-                studio_settings::update(cx, |settings| {
-                    settings.set_row_node(&graph, "open_refs", "ref", Some("Person".into()))
-                })
-            });
-            assert_eq!(linked(cx), BTreeMap::from([(0, "Task".to_owned())]));
-            cx.update(|_, cx| {
-                assert_eq!(
-                    studio_settings::StudioSettings::get(cx).row_nodes(&graph, "open_refs")["ref"],
-                    "Person"
-                );
-            });
-
-            // The person's choice of display column names the nodes of a key the graph binds.
-            cx.update(|_, cx| {
-                studio_settings::update(cx, |settings| {
-                    settings.set_row_label(&graph, "open_refs", "ref", Some("t.title".into()))
-                })
-            });
-            editor.read_with(cx, |editor, cx| {
-                let tree = Item::view_action(editor, ViewKind::Tree, cx).expect("a tree");
-                let tree = tree
-                    .as_any()
-                    .downcast_ref::<studio_actions::graph::ShowSetInTree>()
-                    .unwrap();
-                let labels: Vec<_> = tree
-                    .nodes
-                    .iter()
-                    .flatten()
-                    .map(|node| node.label.clone())
-                    .collect();
-                assert_eq!(labels, [Some("One".into()), Some("Two".into())]);
-            });
-
-            // The catalog read again names a type the schema lacks: nothing is linked and the
-            // person's link does not stand in for it. A column that is not all text is refused
-            // too, and a declaration Studio cannot read.
-            for refused in [
-                ("ref", DeclaredNode::Type("Gone".into())),
-                ("n", DeclaredNode::Type("Task".into())),
-                ("ref", DeclaredNode::Unreadable),
-            ] {
-                declare(Some(refused), cx);
-                assert!(linked(cx).is_empty());
-                assert!(!tree_offered(cx));
-                assert!(open_first_row(cx).is_empty());
-            }
-
-            // An old server's catalog declares nothing: the person's link applies again.
-            declare(None, cx);
-            cx.update(|_, cx| {
-                studio_settings::update(cx, |settings| {
-                    settings.set_row_node(&graph, "open_refs", "ref", Some("Task".into()))
-                })
-            });
-            assert_eq!(linked(cx), BTreeMap::from([(0, "Task".to_owned())]));
-            assert_eq!(open_first_row(cx), ["Task:t-1"]);
-        }
-
-        /// Spec 064: a node's key fills a parameter only while the catalog and the settings
-        /// still bind that parameter to the node's type. A menu opened before the catalog was
-        /// read again that offers a binding which is gone opens no tab and fills nothing; one
-        /// that holds opens the tab with the key in the right parameter.
-        #[gpui::test]
-        async fn a_stale_menu_choice_opens_nothing(cx: &mut TestAppContext) {
-            use graph_client::api::DeclaredNode;
-            use studio_actions::graph::StoredNode;
-            init(cx);
-            cx.update(|cx| {
-                studio_settings::init_test(cx);
-                studio_settings::keep_changes_in_memory(cx);
-            });
-            let (session, _) = workflow(cx);
-            session.update(cx, |session, cx| {
-                let mut catalog = (**session.stored_queries.loaded().unwrap()).clone();
-                let owned_by = catalog.iter_mut().find(|q| q.name == "owned_by").unwrap();
-                owned_by
-                    .param_nodes
-                    .insert("owner".into(), DeclaredNode::Type("Task".into()));
-                session.stored_queries = graph_store::Loadable::Loaded(Arc::new(catalog));
-                cx.emit(SessionEvent::StoredQueriesChanged);
-            });
-            let (workspace, cx) = cx.add_window_view(studio_workspace::Workspace::new);
-            workspace.update_in(cx, |workspace, window, cx| {
-                workspace.set_session(session.clone(), window, cx)
-            });
-            let open = |param: &str, type_name: &str, cx: &mut gpui::VisualTestContext| {
-                workspace.update_in(cx, |workspace, window, cx| {
-                    crate::open_stored(
-                        workspace,
-                        crate::StoredOpen {
-                            name: "owned_by".into(),
-                            node: Some(StoredNode {
-                                param: param.into(),
-                                type_name: type_name.into(),
-                                key: "t-9".into(),
-                            }),
-                            ..Default::default()
-                        },
-                        window,
-                        cx,
-                    )
-                })
-            };
-            // The wrong parameter, the wrong type: nothing opens, and it is said.
-            assert!(open("note", "Task", cx).is_none());
-            assert!(open("owner", "Person", cx).is_none());
-            workspace.read_with(cx, |workspace, _| {
-                assert!(
-                    workspace
-                        .toast_messages()
-                        .iter()
-                        .any(|toast| toast.contains("no longer takes a Person key in owner"))
-                );
-            });
-            // Bound by the graph: the tab opens with the key in that parameter alone.
-            let opened = open("owner", "Task", cx).expect("the binding holds");
-            opened.read_with(cx, |editor, cx| {
-                assert_eq!(editor.params["owner"].read(cx).text(cx), "t-9");
-                assert_eq!(editor.params["note"].read(cx).text(cx), "");
-            });
-            // The catalog stopped declaring it: nothing is bound any more.
-            session.update(cx, |session, cx| {
-                let mut catalog = (**session.stored_queries.loaded().unwrap()).clone();
-                catalog.iter_mut().for_each(|q| q.param_nodes.clear());
-                session.stored_queries = graph_store::Loadable::Loaded(Arc::new(catalog));
-                cx.emit(SessionEvent::StoredQueriesChanged);
-            });
-            assert!(open("owner", "Task", cx).is_none());
         }
 
         /// Spec 061: a linked key is shown by the display column the person chose for it, from the
