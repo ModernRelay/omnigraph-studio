@@ -9102,7 +9102,9 @@ mod tests {
                 QueryEditor::reading(1, session, tab_path, None, window, cx)
             });
             editor.update_in(cx, |editor, window, cx| {
-                editor.show_view(id.clone(), "named".into(), params, true, window, cx);
+                editor
+                    .show_view(id.clone(), "named".into(), params, true, window, cx)
+                    .unwrap();
                 assert!(editor.file_read(Some(text.into()), window, cx));
             });
             cx.executor().advance_clock(CHECK_DELAY * 2);
@@ -11445,7 +11447,9 @@ mod tests {
                     QueryEditor::with_text(1, session, text, window, cx)
                 });
                 editor.update_in(vcx, |editor, window, cx| {
-                    editor.show_view(id.clone(), "all".into(), Map::new(), true, window, cx);
+                    editor
+                        .show_view(id.clone(), "all".into(), Map::new(), true, window, cx)
+                        .unwrap();
                     assert_eq!(
                         editor.arrangement.hidden,
                         ["p.slug"],
@@ -11675,7 +11679,7 @@ mod tests {
             let (editor, cx) = scratch_with_answer(cx);
             editor.read_with(cx, |editor, cx| {
                 let links = Item::views(editor, cx);
-                let hint = links[1].disabled.clone().expect("no nodes here");
+                let hint = links[1].disabled.expect("no nodes here");
                 assert!(hint.contains("return whole nodes"), "{hint}");
                 assert!(!hint.contains("Link nodes"), "{hint}");
             });

@@ -222,7 +222,7 @@ fn view_of_file(
     let view = saved_view(session, id, cx)?;
     let key = view.key();
     let query = view.query?;
-    (query.file_path().map(std::path::Path::new) == Some(path)).then(|| (key, query))
+    (query.file_path().map(std::path::Path::new) == Some(path)).then_some((key, query))
 }
 
 /// Opens the saved view `id`, which holds the query it runs itself (spec 065), in a scratch tab
@@ -246,9 +246,7 @@ fn open_scratch_view(
         workspace.show_toast(ToastKind::Error, "That view was deleted.", cx);
         return None;
     };
-    let Some(query) = view.query.clone() else {
-        return None;
-    };
+    let query = view.query.clone()?;
     let studio_settings::ViewSource::Inline(text) = query.source.clone() else {
         workspace.show_toast(
             ToastKind::Error,
