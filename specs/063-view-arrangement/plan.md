@@ -60,10 +60,19 @@ answer and changes nothing in it, so:
 
 ### Honest limits (never silent)
 
-- **Partial answers.** Filters, order and groups need the whole answer. A page (a next-page token,
-  a paged diff), a cut answer or one where the server counted more rows than it sent is not
-  filtered, sorted or grouped, and says so ("This answer holds 5 of 12 rows, so rows cannot be filtered…"). Columns
-  still apply: they show no row.
+- **Partial answers.** Filters, order and groups need the whole answer. A page (a next-page
+  token, a paged diff), a cut answer or one where the server counted more rows than it sent holds
+  only some of its rows, so on it nothing can **put on** a filter, an order or a grouping, by any
+  path: the Sort, Group and Filters chips are off (their tooltips say why), ⌘F says why instead of
+  opening a draft, a header does not order on a click and its menu leaves out order, group and
+  filter, a filter pill does not edit, and a draft left open as the answer turned partial adds
+  nothing and says why. The reason is said up front, in the bar under the row count, which reads
+  "5 of 12 rows read" (or "5 rows read, a page"), never as if the rows read were the rows there
+  are: "This answer holds 5 of 12 rows, so its rows cannot be filtered, sorted or grouped. Columns
+  can still be hidden and moved." Columns still apply: they show no row. What a view saved before
+  is **kept as saved, shown unapplied** (its pills dimmed) and can be taken off, one piece at a
+  time (a pill's ×, a chip's ×, taking a grouping off), all at once (Clear all, Reset), or
+  brought back with Revert; the arrangement is never rewritten by the answer being partial.
 - **Drift.** A filter whose column left the answer, whose operator only a server can test (full
   text, date presets, relationships, conditions) or whose value does not read as the column's kind
   is never dropped quietly and never half-applied (a type that changed under a saved filter
@@ -85,7 +94,8 @@ differ only in what they act on.
 - **The bar** over the rows is the table's toolbar: the row count ("3 of 5 rows"), and the chips
   Columns, Sort, Group and Filters. A set chip says what it is set to and clears with its ×.
   Under 760 px (measured, as the table's toolbar is) the chips are their icons, with tooltips that
-  name them. Under the bar, while a filter stands, is written or something is not applied, is the
+  name them, and the bar wraps rather than clip (`ds::toolbar_wrapping`); "Unsaved" is a word,
+  with the full hint in its tooltip. Under the bar, while a filter stands, is written or something is not applied, is the
   table's filter bar: filter pills (a click edits one in place), the filter being written as a
   pill (column menu with kind icons, test menu offering exactly `Op::for_kind`, value field),
   what is not applied and why, and Clear all. ↵ adds the filter, Esc drops it; a value the column
@@ -108,6 +118,15 @@ differ only in what they act on.
 - Selection steps (↑ ↓ ← →) walk the rows and columns shown; a selection the new arrangement
   does not show is let go. The inspector, copy cell and copy row keep working on the answer's own
   cells. A result is never edited.
+
+### The tab's own toolbar at narrow widths (2026-12-28)
+
+The toolbar above the answer (modes, Link nodes, Save as view…, branch picker, Run, and a changed
+view's Save, Save as new view… and Revert) is measured, not read off the window: under 800 px of
+tab (beside both docks an 860 px window leaves about 360) its text buttons are their icons with
+tooltips, and what still does not fit wraps to a line of its own (`ds::toolbar_wrapping`), so no
+action is clipped off the edge. A changed view keeps the words of Save, Save as new view… and
+Revert until the tab is narrow.
 
 ### What is shared with the Data table
 
@@ -171,3 +190,10 @@ change a count and are not part of it.
   and show all; a filter on a partial answer; narrow chips), `type_table` (437 tests unchanged
   through the shared chips, headers, menu and draft pill). Frames: `b7/arrange/` on the
   screenshots branch (synthetic `dev/workflows`, Omnigraph 0.18.1).
+- 2026-12-28 (follow-up): the tab's toolbar and arrange bar wrap and compact by measured width;
+  a partial answer refuses to take on a filter, order or grouping by every path and keeps, shows
+  unapplied and lets be cleared what a view saved (`query_editor` tests
+  `a_partial_answer_refuses_filters_order_and_groups_by_every_path`,
+  `saved_filters_on_a_partial_answer_stay_unapplied_and_can_be_cleared`,
+  `a_draft_open_as_the_answer_turns_partial_adds_nothing`). Frames: `b7/arrange/` narrow 860 px
+  (plain, filtered, dirty) and normal.

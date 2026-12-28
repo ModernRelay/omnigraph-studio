@@ -109,6 +109,41 @@ impl QueryEditor {
         }
     }
 
+    /// Why this answer's rows cannot be filtered, ordered or grouped, when it is not every row
+    /// its question has (a page, a cut, or fewer than the server counted): doing so would only
+    /// look at the rows read and pass for the whole answer. Columns still apply.
+    pub(super) fn rows_limit(&self) -> Option<String> {
+        let rows = self.answer()?;
+        match rows.whole {
+            Whole::Yes => None,
+            Whole::No { of } => Some(
+                format!(
+                    "{} Columns can still be hidden and moved.",
+                    studio_ui::projection::Issue::Partial {
+                        held: rows.table.rows.len(),
+                        of,
+                    }
+                    .words()
+                )
+                .replace(
+                    "so rows cannot be filtered, sorted or grouped.",
+                    "so its rows cannot be filtered, sorted or grouped.",
+                ),
+            ),
+        }
+    }
+
+    /// Says why rows cannot be arranged, when they cannot; true when it did.
+    fn refuse_rows(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        match self.rows_limit() {
+            Some(why) => {
+                self.say(studio_workspace::ToastKind::Info, why, window, cx);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Whether the chips leave their labels out: the bar is narrow.
     pub(super) fn arrange_compact(&self) -> bool {
         studio_ui::ds::compact_toolbar(self.arrange_ui.width.get(), COMPACT_ARRANGE_BELOW)
@@ -140,7 +175,11 @@ impl QueryEditor {
         self.set_arrangement(arrangement, cx);
     }
 
-    fn set_sort(&mut self, sort: Option<(String, bool)>, cx: &mut Context<Self>) {
+    pub(super) fn set_sort(&mut self, sort: Option<(String, bool)>, cx: &mut Context<Self>) {
+        // Taking an order off is always allowed; putting one on needs every row.
+        if sort.is_some() && self.rows_limit().is_some() {
+            return;
+        }
         self.arranged(cx, |arrangement, _| {
             arrangement.sort = sort.map(|(property, descending)| SavedSort {
                 property,
@@ -149,7 +188,10 @@ impl QueryEditor {
         });
     }
 
-    fn cycle_sort(&mut self, property: String, cx: &mut Context<Self>) {
+    pub(super) fn cycle_sort(&mut self, property: String, cx: &mut Context<Self>) {
+        if self.rows_limit().is_some() {
+            return;
+        }
         let next = match &self.arrangement.sort {
             Some(sort) if sort.property == property && !sort.descending => Some((property, true)),
             Some(sort) if sort.property == property => None,
@@ -158,7 +200,10 @@ impl QueryEditor {
         self.set_sort(next, cx);
     }
 
-    fn set_group(&mut self, column: Option<String>, cx: &mut Context<Self>) {
+    pub(super) fn set_group(&mut self, column: Option<String>, cx: &mut Context<Self>) {
+        if column.is_some() && self.rows_limit().is_some() {
+            return;
+        }
         self.arranged(cx, |arrangement, _| arrangement.group_by = column);
     }
 
@@ -208,7 +253,7 @@ impl QueryEditor {
         });
     }
 
-    fn remove_filter(&mut self, index: usize, cx: &mut Context<Self>) {
+    pub(super) fn remove_filter(&mut self, index: usize, cx: &mut Context<Self>) {
         self.arranged(cx, |arrangement, _| {
             if index < arrangement.filters.len() {
                 arrangement.filters.remove(index);
@@ -258,6 +303,18 @@ impl QueryEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Order, grouping and filters need every row; a partial answer says so and keeps what
+        // it holds. Taking a grouping off, columns and the menu itself stay.
+        if matches!(
+            command,
+            ColumnCommand::Sort(_)
+                | ColumnCommand::CycleSort
+                | ColumnCommand::Group(true)
+                | ColumnCommand::Filter
+        ) && self.refuse_rows(window, cx)
+        {
+            return;
+        }
         match command {
             ColumnCommand::Sort(descending) => {
                 self.set_sort(Some((name.to_owned(), descending)), cx)
@@ -273,6 +330,36 @@ impl QueryEditor {
         }
     }
 
+    /// What column `name`'s menu offers, by what the answer and the arrangement allow. On a
+    /// partial answer it keeps what can still be done: taking a grouping off, moving, hiding and
+    /// showing columns.
+    pub(super) fn header_spec(&self, name: &str) -> Option<studio_ui::ds::ColumnMenu> {
+        let rows = self.answer()?;
+        let place = rows
+            .projection
+            .columns
+            .iter()
+            .position(|at| rows.table.columns[*at] == name)?;
+        let shown = rows.projection.columns.len();
+        let arrangement = &self.arrangement;
+        let whole = self.rows_limit().is_none();
+        let grouped = arrangement.group_by.as_deref() == Some(name);
+        Some(studio_ui::ds::ColumnMenu {
+            sort: whole.then(|| {
+                arrangement
+                    .sort
+                    .as_ref()
+                    .filter(|sort| sort.property == name)
+                    .map(|sort| sort.descending)
+            }),
+            group: (whole || grouped).then_some(grouped),
+            filter: whole,
+            moves: Some([place == 0, place + 1 == shown]),
+            hide: Some(shown <= 1),
+            arranged: !arrangement.hidden.is_empty() || !arrangement.order.is_empty(),
+        })
+    }
+
     /// A column header's menu: order, group and filter by the column, move it, or hide it
     /// (`studio_ui::ds::column_menu`).
     fn open_header_menu(
@@ -282,30 +369,8 @@ impl QueryEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(rows) = self.answer() else { return };
-        let Some(place) = rows
-            .projection
-            .columns
-            .iter()
-            .position(|at| rows.table.columns[*at] == name)
-        else {
+        let Some(spec) = self.header_spec(name) else {
             return;
-        };
-        let shown = rows.projection.columns.len();
-        let arrangement = &self.arrangement;
-        let spec = studio_ui::ds::ColumnMenu {
-            sort: Some(
-                arrangement
-                    .sort
-                    .as_ref()
-                    .filter(|sort| sort.property == name)
-                    .map(|sort| sort.descending),
-            ),
-            group: Some(arrangement.group_by.as_deref() == Some(name)),
-            filter: true,
-            moves: Some([place == 0, place + 1 == shown]),
-            hide: Some(shown <= 1),
-            arranged: !arrangement.hidden.is_empty() || !arrangement.order.is_empty(),
         };
         let act = self.column_commands(name, cx);
         let menu = ContextMenu::build(window, cx, move |menu, _, _| {
@@ -350,7 +415,7 @@ impl QueryEditor {
                 key: name.clone(),
                 title: name.clone().into(),
                 sorted,
-                sortable: true,
+                sortable: self.rows_limit().is_none(),
                 movable: true,
                 menu_open: self.arrange_ui.has_menu_open(),
                 width: px(width),
@@ -368,7 +433,10 @@ impl QueryEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(rows) = self.answer().filter(|_| self.can_arrange()) else {
+        if !self.can_arrange() || self.refuse_rows(window, cx) {
+            return;
+        }
+        let Some(rows) = self.answer() else {
             return;
         };
         // On the selected column when it is shown, else the first one shown.
@@ -425,7 +493,15 @@ impl QueryEditor {
 
     /// Starts a filter on column `name`: a new one, which a filter being edited is left as it
     /// was by.
-    fn start_filter_on(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn start_filter_on(
+        &mut self,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.rows_limit().is_some() {
+            return;
+        }
         let op = default_op(self.kind_of(&name));
         let field = self.value_field(window, cx);
         field.update(cx, |field, cx| {
@@ -477,6 +553,11 @@ impl QueryEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A filter kept on a partial answer is shown unapplied: it can be removed, and edited
+        // once the answer holds every row.
+        if self.refuse_rows(window, cx) {
+            return;
+        }
         let Some(filter) = self.arrangement.filters.get(index).cloned() else {
             return;
         };
@@ -552,6 +633,17 @@ impl QueryEditor {
     }
 
     fn apply_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.arrange_ui.draft.is_none() {
+            return false;
+        }
+        // The answer became partial under a draft: nothing is added, and the draft says why.
+        if let Some(why) = self.rows_limit() {
+            if let Some(draft) = &mut self.arrange_ui.draft {
+                draft.error = Some(why);
+            }
+            self.redraw_results(cx);
+            return false;
+        }
         let Some(draft) = &self.arrange_ui.draft else {
             return false;
         };
@@ -680,7 +772,7 @@ impl QueryEditor {
                 current,
                 label,
                 compact: self.arrange_compact(),
-                off: None,
+                off: self.rows_limit(),
                 about: "Order the rows by a column · a column's header orders by it too".to_owned(),
                 clear: "Stop ordering the rows: they come as the question returns them",
             },
@@ -707,9 +799,10 @@ impl QueryEditor {
                 handle: self.arrange_ui.chips[2].clone(),
                 label: current.clone().map(SharedString::from),
                 compact: self.arrange_compact(),
-                off: own
-                    .is_empty()
-                    .then(|| "This answer has no column to group by".to_owned()),
+                off: self.rows_limit().or_else(|| {
+                    own.is_empty()
+                        .then(|| "This answer has no column to group by".to_owned())
+                }),
                 about: "Group the rows by a column's value".to_owned(),
                 clear: "Stop grouping the rows",
             },
@@ -722,16 +815,23 @@ impl QueryEditor {
 
     fn filters_chip(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let focus = self.results_focus.clone();
+        let limit = self.rows_limit();
         studio_ui::ds::filters_chip(
             studio_ui::ds::FiltersControl {
                 prefix: "",
-                disabled: false,
+                disabled: limit.is_some(),
                 count: self.arrangement.filters.len(),
                 compact: self.arrange_compact(),
                 clear: "Clear the filters",
             },
-            move |_, cx| {
-                studio_ui::ds::tooltip_for_action_in_view("Add a filter", &AddFilter, &focus, cx)
+            move |_, cx| match &limit {
+                Some(why) => studio_ui::ds::tooltip_view(why.clone(), cx),
+                None => studio_ui::ds::tooltip_for_action_in_view(
+                    "Add a filter",
+                    &AddFilter,
+                    &focus,
+                    cx,
+                ),
             },
             Box::new(cx.listener(|this, _, window, cx| this.add_filter(&AddFilter, window, cx))),
             Box::new(
@@ -773,7 +873,18 @@ impl QueryEditor {
             cx.listener(move |this, _, _, cx| this.remove_filter(index, cx)),
             cx,
         );
+        // A filter the answer cannot be tested with yet is shown as it was kept, dimmed, and
+        // goes with its ×.
+        let pill = pill.when(!rows.projection.filtered, |pill| {
+            pill.opacity(studio_ui::ds::opacity::DIMMED)
+        });
         match op {
+            Some(_) if rows.whole != Whole::Yes => pill
+                .tip(studio_ui::ds::tooltip(
+                    "Not applied: this answer holds only some of its rows. Remove it, or edit it \
+                     once every row is read",
+                ))
+                .into_any_element(),
             Some(_) => pill
                 .cursor_pointer()
                 .tip(studio_ui::ds::tooltip("Edit this filter"))
@@ -902,7 +1013,20 @@ impl QueryEditor {
         }
         let projection = &rows.projection;
         // What it says: how many rows of how many are shown, as the table's count does.
-        let scope = if projection.narrowed() {
+        // A partial answer says it is one: the rows read, never the rows there are.
+        let scope = if let Whole::No { of } = rows.whole {
+            match of {
+                Some(of) => format!(
+                    "{} of {} read",
+                    studio_ui::group_digits(projection.total),
+                    studio_ui::plural(of, "row", "rows")
+                ),
+                None => format!(
+                    "{} read, a page",
+                    studio_ui::plural(projection.total, "row", "rows")
+                ),
+            }
+        } else if projection.narrowed() {
             format!(
                 "{} of {}",
                 studio_ui::group_digits(projection.shown()),
@@ -916,13 +1040,17 @@ impl QueryEditor {
                 .stored
                 .as_ref()
                 .is_some_and(|stored| stored.view.is_none());
-        let toolbar = ds::toolbar(cx)
+        let toolbar = ds::toolbar_wrapping(cx)
             .id("arrange-bar")
             .relative()
             .child(self.measure_arrange_bar())
             .child(ds::text::muted(scope).single_line())
             .children(unsaved.then(|| {
-                ds::text::meta("Not saved: Save as view… keeps it".to_owned()).single_line()
+                div()
+                    .id("arrangement-unsaved")
+                    .flex_none()
+                    .tip(ds::tooltip("Not saved: Save as view… keeps it"))
+                    .child(ds::text::meta("Unsaved".to_owned()).single_line())
             }))
             .child(div().flex_1())
             .child(

@@ -1640,6 +1640,23 @@ pub fn toolbar(cx: &App) -> Div {
         .border_color(surface::rule(cx))
 }
 
+/// A [`toolbar`] that wraps: at least its height, and what does not fit a narrow pane goes on a
+/// line of its own, so no control is clipped off the edge. Where room is short its host leaves
+/// labels out first (`compact_toolbar`).
+pub fn toolbar_wrapping(cx: &App) -> Div {
+    h_flex()
+        .min_h(px(size::TOOLBAR))
+        .flex_none()
+        .flex_wrap()
+        .px(px(space::EDGE))
+        .py(px(space::XS))
+        .gap_x(px(space::CONTROLS))
+        .gap_y(px(space::XS))
+        .items_center()
+        .border_b_1()
+        .border_color(surface::rule(cx))
+}
+
 /// A switch: a pill track and a round knob. On, the track is the primary button's ink; off,
 /// the [`surface::divider`]'s grey; the knob is the solid surface with interfaces.dev's shadow
 /// in both, so it reads on either. Studio draws it rather than Zed's `Switch`, whose knob takes

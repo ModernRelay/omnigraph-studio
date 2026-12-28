@@ -706,6 +706,8 @@ pub struct QueryEditor {
     present: Option<(studio_settings::ViewShape, gpui::AnyWindowHandle)>,
     /// The window is narrow: set as the tab is drawn, and read by the toolbar it draws.
     compact: std::cell::Cell<bool>,
+    /// How wide the toolbar was laid out, which decides `compact`.
+    toolbar_width: std::rc::Rc<std::cell::Cell<f32>>,
     /// Result columns dragged to a width, by name: they keep it in later results and come back
     /// with the tab.
     column_widths: BTreeMap<String, f32>,
@@ -773,8 +775,10 @@ impl Render for Part {
     }
 }
 
-/// A window narrower than this (in pixels) shows the toolbar's text buttons as icons.
-const COMPACT_BELOW: f32 = 1200.;
+/// A toolbar narrower than this (in pixels, as laid out: beside a sidebar and the inspector it is
+/// far less than the window) shows its text buttons as icons. What still does not fit goes on a
+/// line of its own, never off the edge.
+const COMPACT_BELOW: f32 = 800.;
 
 /// The most nodes a result hands to its tree and its canvas (spec 061): the rest stay in its
 /// table, and the mode's tooltip says how many were left out.
@@ -1232,6 +1236,7 @@ impl QueryEditor {
             row_note: None,
             present: None,
             compact: Default::default(),
+            toolbar_width: Default::default(),
             column_widths: BTreeMap::new(),
             resizing: None,
             filled_example: false,
@@ -2969,6 +2974,9 @@ impl QueryEditor {
         if !self.view_changed(cx) {
             return None;
         }
+        // Save, Save as new view… and Revert keep their words until the tab is narrow: it is the
+        // other buttons that make room for them (`compact`), not these that make room.
+        let narrow = studio_ui::ds::compact_toolbar(self.toolbar_width.get(), COMPACT_BELOW);
         let focus = self.main_focus(cx);
         // In a file's tab ⌘S saves the file: the view's buttons name no key there.
         let keys = self.stored.is_some();
@@ -2992,19 +3000,22 @@ impl QueryEditor {
                         .on_click(cx.listener(|this, _, _, cx| this.save_into_view(cx))),
                 )
                 .child(
-                    studio_ui::ds::button("save-view-as", "Save as new view…")
-                        .style(ButtonStyle::Subtle)
-                        .tip_fn(tip(
-                            "Keep the view as it was and save these values as another",
-                            Box::new(SaveAs),
-                        ))
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.open_name_view(window, cx)),
-                        ),
+                    studio_ui::ds::button(
+                        "save-view-as",
+                        if narrow { "" } else { "Save as new view…" },
+                    )
+                    .style(ButtonStyle::Subtle)
+                    .start_icon(Icon::new(IconName::Copy))
+                    .tip_fn(tip(
+                        "Keep the view as it was and save these values as another",
+                        Box::new(SaveAs),
+                    ))
+                    .on_click(cx.listener(|this, _, window, cx| this.open_name_view(window, cx))),
                 )
                 .child(
-                    studio_ui::ds::button("revert-view", "Revert")
+                    studio_ui::ds::button("revert-view", if narrow { "" } else { "Revert" })
                         .style(ButtonStyle::Subtle)
+                        .start_icon(Icon::new(IconName::RotateCcw))
                         .tip_fn(tip(
                             "Show the view's values as they were saved",
                             Box::new(RevertView),
@@ -4986,7 +4997,12 @@ impl QueryEditor {
             Some(stored) => format!("Run {} with the values below", stored.entry.name),
             None => "Run the query under the cursor".to_owned(),
         };
-        studio_ui::ds::toolbar(cx)
+        studio_ui::ds::toolbar_wrapping(cx)
+            .relative()
+            .child(studio_ui::ds::measure_width(
+                self.toolbar_width.clone(),
+                cx.entity_id(),
+            ))
             .children(studio_workspace::view_strip(Item::views(self, cx), cx))
             // What the tab is, in a word; with no room for it, the strip and the buttons keep
             // theirs, and the tab's title and the tooltips say the rest.
@@ -6471,10 +6487,12 @@ impl QueryEditor {
 }
 
 impl Render for QueryEditor {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // A narrow window shows the toolbar's buttons as their icons, each with its tooltip.
-        self.compact
-            .set(window.viewport_size().width < px(COMPACT_BELOW));
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // A narrow tab shows the toolbar's buttons as their icons, each with its tooltip.
+        self.compact.set(studio_ui::ds::compact_toolbar(
+            self.toolbar_width.get(),
+            COMPACT_BELOW,
+        ));
         // Recolours the language when the theme has changed since it last coloured it.
         if self.parsed {
             crate::syntax::language(crate::syntax::Syntax::Gq, cx);
@@ -10720,31 +10738,143 @@ mod tests {
             });
         }
 
-        /// On an answer that is only a page, a filter can be written and says it does not apply:
-        /// the rows are all held, and the bar says so, as for a saved filter.
+        /// A partial answer (a page, a cut, fewer rows than the server counted) keeps its columns
+        /// but takes no filter, order or grouping, by any path: the chips, the key, the headers
+        /// and their menu, the draft. Each says why, and what it holds is left as it was.
         #[gpui::test]
-        async fn a_filter_written_on_a_partial_answer_is_added_and_said_not_applied(
+        async fn a_partial_answer_refuses_filters_order_and_groups_by_every_path(
             cx: &mut TestAppContext,
         ) {
-            let (editor, _, cx) = plain_tab(cx, 12);
+            let (editor, asked, cx) = plain_tab(cx, 12);
+            editor.update_in(cx, |editor, window, cx| {
+                let why = editor.rows_limit().expect("a partial answer says why");
+                assert!(why.contains("5 of 12 rows"), "{why}");
+                assert!(
+                    why.contains("cannot be filtered, sorted or grouped"),
+                    "{why}"
+                );
+                assert!(why.contains("Columns can still"), "{why}");
+                // The key, the chip's own call, a column's menu and its header.
+                editor.selected = Some((0, 2));
+                editor.add_filter(&AddFilter, window, cx);
+                for command in [
+                    ColumnCommand::Filter,
+                    ColumnCommand::CycleSort,
+                    ColumnCommand::Sort(false),
+                    ColumnCommand::Sort(true),
+                    ColumnCommand::Group(true),
+                ] {
+                    editor.run_column_command("t.points", command, window, cx);
+                }
+                editor.set_sort(Some(("t.points".into(), false)), cx);
+                editor.cycle_sort("t.points".into(), cx);
+                editor.set_group(Some("t.status".into()), cx);
+                editor.start_filter_on("t.points".into(), window, cx);
+                assert!(editor.arrange_ui.draft.is_none(), "no draft opens");
+                assert!(editor.arrangement.is_plain(), "nothing was set");
+                assert_eq!(rows_shown(editor).len(), 5);
+                // The menu leaves out what it cannot do, and the header does not order.
+                let menu = editor.header_spec("t.points").unwrap();
+                assert_eq!((menu.sort, menu.group, menu.filter), (None, None, false));
+                assert!(menu.moves.is_some() && menu.hide.is_some());
+                let Output::Rows(rows) = &editor.output else {
+                    panic!()
+                };
+                let (header, _) = editor.column_header(rows, 0, 100., cx).unwrap();
+                assert!(!header.sortable);
+                // Columns still apply.
+                editor.run_column_command("t.title", ColumnCommand::Hide, window, cx);
+                editor.run_column_command("t.slug", ColumnCommand::Move(1), window, cx);
+                assert_eq!(columns_shown(editor), ["t.points", "t.slug", "t.status"]);
+            });
+            assert_eq!(invoked(&asked, "outstanding_tasks"), 1, "never read again");
+        }
+
+        /// What a view saved before the answer turned partial is kept as saved, shown unapplied
+        /// and said so; it can be taken off one piece at a time or all at once, which no
+        /// control on a partial answer can put back until every row is read.
+        #[gpui::test]
+        async fn saved_filters_on_a_partial_answer_stay_unapplied_and_can_be_cleared(
+            cx: &mut TestAppContext,
+        ) {
+            init(cx);
+            cx.update(|cx| {
+                studio_settings::init_test(cx);
+                studio_settings::keep_changes_in_memory(cx);
+            });
+            let (session, asked) = pointed(cx, 12);
+            let saved = studio_settings::Arrangement {
+                filters: vec![
+                    filter("t.status", "eq", json!("open")),
+                    filter("t.points", "ge", json!("5")),
+                ],
+                sort: Some(studio_settings::SavedSort {
+                    property: "t.points".into(),
+                    descending: true,
+                }),
+                group_by: Some("t.status".into()),
+                hidden: vec!["t.title".into()],
+                ..Default::default()
+            };
+            let (_, editor, cx) = open_arranged(&session, "Open", saved.clone(), cx);
+            editor.update_in(cx, |editor, window, cx| editor.run(&Run, window, cx));
+            cx.run_until_parked();
+            editor.update_in(cx, |editor, window, cx| {
+                // Not applied, and nothing lost: the rows as read, the columns as arranged, the
+                // view as saved (not changed), the reason up front.
+                assert_eq!(rows_shown(editor), ["t-1", "t-2", "t-3", "t-4", "t-5"]);
+                assert_eq!(columns_shown(editor), ["t.slug", "t.points", "t.status"]);
+                assert!(editor.arrangement.same_as(&saved));
+                assert!(!editor.is_dirty(cx));
+                assert!(editor.rows_limit().is_some());
+                // A saved filter cannot be edited, but goes with its ×.
+                editor.edit_filter(0, window, cx);
+                assert!(editor.arrange_ui.draft.is_none());
+                editor.remove_filter(0, cx);
+                assert_eq!(editor.arrangement.filters.len(), 1);
+                assert!(
+                    editor.is_dirty(cx),
+                    "taking one off is a change to the view"
+                );
+                // The order and the grouping come off, and cannot go back on.
+                editor.set_sort(None, cx);
+                editor.set_group(None, cx);
+                assert!(editor.arrangement.sort.is_none() && editor.arrangement.group_by.is_none());
+                editor.set_sort(Some(("t.points".into(), true)), cx);
+                assert!(editor.arrangement.sort.is_none(), "not put back");
+                editor.clear_filters(&ClearFilters, window, cx);
+                assert!(editor.arrangement.filters.is_empty());
+                // Reset shows everything, and Revert brings the view back as saved.
+                editor.reset_arrangement(&ResetArrangement, window, cx);
+                assert!(editor.arrangement.is_plain());
+                editor.revert_view(window, cx);
+                assert!(editor.arrangement.same_as(&saved));
+            });
+            assert_eq!(invoked(&asked, "outstanding_tasks"), 1, "never read again");
+        }
+
+        /// A draft left open while the answer turns partial (the question read again as a page)
+        /// adds nothing: it says why and stays to be dropped.
+        #[gpui::test]
+        async fn a_draft_open_as_the_answer_turns_partial_adds_nothing(cx: &mut TestAppContext) {
+            let (editor, _, cx) = plain_tab(cx, 5);
             editor.update_in(cx, |editor, window, cx| {
                 editor.selected = Some((0, 3));
                 editor.add_filter(&AddFilter, window, cx);
+                assert!(editor.arrange_ui.draft.is_some());
+                let Output::Rows(rows) = &mut editor.output else {
+                    panic!()
+                };
+                rows.whole = Whole::No { of: Some(12) };
             });
             type_value(&editor, "open", cx);
             editor.update_in(cx, |editor, window, cx| {
                 editor.confirm_draft(&ConfirmEdit, window, cx);
-                assert_eq!(rows_shown(editor).len(), 5, "no row is filtered");
-                let Output::Rows(rows) = &editor.output else {
-                    panic!()
-                };
-                assert!(matches!(
-                    rows.projection.issues.as_slice(),
-                    [studio_ui::projection::Issue::Partial {
-                        held: 5,
-                        of: Some(12)
-                    }]
-                ));
+                assert!(editor.arrangement.filters.is_empty());
+                let error = editor.arrange_ui.draft.as_ref().unwrap().error.clone();
+                assert!(error.unwrap().contains("5 of 12 rows"));
+                editor.cancel_draft(&Cancel, window, cx);
+                assert!(editor.arrange_ui.draft.is_none());
             });
         }
 

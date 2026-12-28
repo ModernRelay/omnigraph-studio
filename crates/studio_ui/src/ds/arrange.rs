@@ -468,6 +468,7 @@ pub enum ColumnCommand {
 pub type OnColumn = Rc<dyn Fn(ColumnCommand, &mut Window, &mut App)>;
 
 /// What a column's menu offers; an entry the column cannot have is left out.
+#[derive(Debug, Clone, PartialEq)]
 pub struct ColumnMenu {
     /// Order by it, with the direction now held on it (`Some(descending)`), if it can be.
     pub sort: Option<Option<bool>>,
