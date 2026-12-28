@@ -1,0 +1,3 @@
+Video order: all of before/ in filename order, then all of after/ in filename order (17 is the narrow 860x700 frame).
+Synthetic fixtures only (dev/workflows, Omnigraph 0.18.1). before = 502885ad, after = d370398a.
+after/ walkthroughs: 01-08 scratch query -> arrange -> save as view (no file) -> reopen; 09-12 node read in Tree and Canvas, the view reopens in Canvas; 13 aggregate stays a table; 14-16 file query arranged -> saved -> reopened.
