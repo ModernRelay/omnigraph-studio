@@ -574,6 +574,34 @@ pub fn looks_like_mutation(source: &str) -> bool {
     })
 }
 
+/// Why a source cannot be the one read a saved view runs (spec 065), or `Ok` when it is exactly
+/// the query `name`: no statement, no other declaration, not wrapped in `explain`, and nothing
+/// in it that changes data. Judged from the text alone, so it holds before any schema is read;
+/// a tab that has the schema checks again with the compiler.
+pub fn single_read(source: &str, name: &str) -> Result<(), String> {
+    let outline = outline(source);
+    if outline.statement.is_some() {
+        return Err("it is a statement, not a query".into());
+    }
+    let mut found = outline.declarations.iter().filter(|d| d.name == name);
+    let Some(declaration) = found.next() else {
+        return Err(format!("it does not declare the query {name}"));
+    };
+    if found.next().is_some() {
+        return Err(format!("it declares {name} more than once"));
+    }
+    if outline.declarations.len() != 1 {
+        return Err("it holds more than the one query".into());
+    }
+    if declaration.explained {
+        return Err("it asks for a plan, not for rows".into());
+    }
+    if looks_like_mutation(&source[declaration.range.clone()]) {
+        return Err(format!("{name} changes data, and a view only reads"));
+    }
+    Ok(())
+}
+
 /// The byte range to underline for a problem reported at `byte`: the token there among
 /// `tokens` (`source`'s, [`tokenize`]d once for all its problems), or one character when no
 /// token starts or covers it.
@@ -604,6 +632,49 @@ pub fn problem_range(source: &str, tokens: &[Token], byte: usize) -> Range<usize
 
 #[cfg(test)]
 mod tests {
+    /// A saved view runs exactly one read (spec 065): a statement, a second query, an explain,
+    /// a missing name and anything that changes data are each said, not run.
+    #[test]
+    fn a_view_source_is_exactly_one_read() {
+        let read = "query all() { match { $p: Person } return { $p.name } }";
+        assert_eq!(single_read(read, "all"), Ok(()));
+        assert_eq!(
+            single_read(
+                "// all of them\nquery all() { match { $p: Person } return { $p.name } }",
+                "all"
+            ),
+            Ok(())
+        );
+        assert!(
+            single_read(read, "other")
+                .unwrap_err()
+                .contains("does not declare")
+        );
+        let two = format!("{read}\nquery b() {{ match {{ $p: Person }} return {{ $p.name }} }}");
+        assert!(
+            single_read(&two, "all")
+                .unwrap_err()
+                .contains("more than the one")
+        );
+        assert!(single_read("insert_it", "all").is_err());
+        let write = "query all() { insert Person { name: \"x\" } }";
+        assert!(
+            single_read(write, "all")
+                .unwrap_err()
+                .contains("only reads")
+        );
+        let update = "query all() { update Person set { name: \"x\" } }";
+        assert!(single_read(update, "all").is_err());
+        assert!(
+            single_read("branch delete topic", "all")
+                .unwrap_err()
+                .contains("statement")
+        );
+        assert!(single_read("load csv \"x.csv\" into Person", "all").is_err());
+        assert!(single_read(&format!("explain {read}"), "all").is_err());
+        assert!(single_read("", "all").is_err());
+    }
+
     use super::*;
 
     fn kinds(source: &str) -> Vec<(TokenKind, &str)> {

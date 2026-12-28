@@ -23,7 +23,8 @@ use gpui::{App, AppContext as _, Context, Entity, Global, PathPromptOptions, Win
 use graph_client::api::QueryCatalogEntry;
 use serde_json::{Map, Value};
 use studio_actions::graph::{
-    NewQuery, NewQueryWithText, OpenQueryAt, OpenQueryFile, OpenSource, OpenStoredQuery,
+    NewQuery, NewQueryWithText, OpenQueryAt, OpenQueryFile, OpenScratchView, OpenSource,
+    OpenStoredQuery,
 };
 use studio_workspace::{ItemEvent, PanelPosition, ToastKind, Workspace};
 use ui::IconName;
@@ -197,6 +198,63 @@ pub(crate) fn open_stored(
     Some(editor)
 }
 
+/// Opens the saved view `id`, which holds the query it runs itself (spec 065), in a scratch tab
+/// named by the view, or shows the one open. The query is read before the tab is made: it must be
+/// the one read the view names and nothing else, so a view edited by hand into a statement, a
+/// write or other text opens nothing. It runs only when the person asked for the answer.
+fn open_scratch_view(
+    workspace: &mut Workspace,
+    id: &str,
+    preview: bool,
+    run: bool,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> Option<Entity<QueryEditor>> {
+    let session = workspace.session().cloned()?;
+    let graph = session.read(cx).overrides_key();
+    let Some(view) = studio_settings::StudioSettings::get(cx)
+        .view(&graph, id)
+        .cloned()
+    else {
+        workspace.show_toast(ToastKind::Error, "That view was deleted.", cx);
+        return None;
+    };
+    let query = view.query.clone().filter(|query| query.is_inline())?;
+    if let Err(why) = gq_language::single_read(&query.text, &query.name) {
+        workspace.show_toast(
+            ToastKind::Error,
+            format!(
+                "“{}” was not opened: its query is not one read ({why}).",
+                view.name
+            ),
+            cx,
+        );
+        return None;
+    }
+    let number = view::next_number();
+    let mut made = false;
+    let editor = workspace.open_item_with(
+        view::view_key(&view.key(), None),
+        preview,
+        window,
+        cx,
+        |window, cx| {
+            made = true;
+            QueryEditor::with_text(number, session, &query.text, window, cx)
+        },
+    )?;
+    // A tab already open keeps what it shows, saved or not; one only looked at (a preview, with
+    // no answer) takes the answer when it is asked for.
+    editor.update(cx, |editor, cx| {
+        if made {
+            editor.show_view(view.key(), query.name, query.params, run, window, cx)
+        } else if run {
+            editor.show_answer_of_view(window, cx)
+        }
+    });
+    Some(editor)
+}
+
 /// The result columns' dragged widths a remembered tab had.
 fn saved_widths(data: &Value) -> BTreeMap<String, f32> {
     data.get("widths")
@@ -290,7 +348,20 @@ pub fn init(cx: &mut App) {
         }
         let number = view::next_number();
         let text = text.unwrap_or_default();
-        workspace.open_item(format!("query:{number}"), window, cx, |window, cx| {
+        // A scratch tab that was a saved view comes back as it, with its text as it was left:
+        // not run until asked (spec 065). A view deleted since leaves a plain scratch tab.
+        let view = data.get("view").and_then(Value::as_str).and_then(|id| {
+            let graph = session.read(cx).overrides_key();
+            let view = cx
+                .try_global::<studio_settings::StudioSettings>()?
+                .view(&graph, id)?;
+            Some((id.to_owned(), view.query.clone().filter(|q| q.is_inline())?))
+        });
+        let key = match &view {
+            Some((id, _)) => view::view_key(id, at_commit.as_deref()),
+            None => format!("query:{number}"),
+        };
+        let editor = workspace.open_item(key, window, cx, |window, cx| {
             // Its text, even emptied, is the tab's: the example does not fill it again.
             let mut editor = QueryEditor::with_text(number, session, &text, window, cx);
             editor.set_column_widths(widths);
@@ -299,6 +370,11 @@ pub fn init(cx: &mut App) {
             }
             editor
         });
+        if let (Some(editor), Some((id, query))) = (editor, view) {
+            editor.update(cx, |editor, cx| {
+                editor.show_view(id, query.name, query.params, false, window, cx)
+            });
+        }
     });
     studio_workspace::register_item_kind(cx, "stored_query", |data, workspace, window, cx| {
         let Some(name) = data.get("name").and_then(Value::as_str) else {
@@ -378,7 +454,7 @@ pub fn init(cx: &mut App) {
                                     id.clone(),
                                     query.name,
                                     query.params,
-                                    true,
+                                    action.run,
                                     window,
                                     cx,
                                 )
@@ -409,6 +485,16 @@ pub fn init(cx: &mut App) {
                     .detach();
                 }
             }
+        });
+        workspace.register_action(|workspace, action: &OpenScratchView, window, cx| {
+            open_scratch_view(
+                workspace,
+                &action.id,
+                action.preview,
+                action.run,
+                window,
+                cx,
+            );
         });
         workspace.register_action(|workspace, action: &OpenQueryAt, window, cx| {
             let Some(session) = workspace.session().cloned() else {

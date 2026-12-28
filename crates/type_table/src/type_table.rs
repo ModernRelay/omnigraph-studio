@@ -584,13 +584,26 @@ fn open_saved_view(
         workspace.show_toast(ToastKind::Error, "That view was deleted.", cx);
         return None;
     };
-    // A view of a file's query opens in the file's tab, which runs it (spec 024).
+    // A view of a file's query opens in the file's tab (spec 024), and one that holds its own
+    // query in a scratch tab (spec 065); each runs only when the person asked for the answer.
     if let Some(query) = view.query.as_ref().filter(|query| query.is_file()) {
         window.dispatch_action(
             Box::new(studio_actions::graph::OpenQueryFile {
                 path: Some(query.file.clone()),
                 view: Some(view.key()),
-                preview: false,
+                preview: action.preview,
+                run: action.run,
+            }),
+            cx,
+        );
+        return None;
+    }
+    if view.query.as_ref().is_some_and(|query| query.is_inline()) {
+        window.dispatch_action(
+            Box::new(studio_actions::graph::OpenScratchView {
+                id: view.key(),
+                preview: action.preview,
+                run: action.run,
             }),
             cx,
         );

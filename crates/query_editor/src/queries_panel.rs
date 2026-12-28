@@ -113,6 +113,7 @@ impl PanelRow {
                 path: Some(path.to_string_lossy().into_owned()),
                 view: None,
                 preview,
+                run: false,
             })),
             PanelRow::Stored { name, mutation, .. } => Some(Box::new(OpenStoredQuery {
                 name: name.clone(),

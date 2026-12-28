@@ -163,7 +163,7 @@ change a count and are not part of it.
 ## Deferred
 
 - Collapsible groups; aggregates per group.
-- A view of a `.gq` file's query keeps no arrangement (ad hoc `.gq` behaviour is unchanged).
+- ~~A view of a `.gq` file's query keeps no arrangement~~: built in [065](../065-universal-read-views/plan.md); a file's and a scratch query's answer arrange and keep it as a stored question's does.
 - Operators that need the engine (full text, relationships) wait on a server answer shape that
   says what it filtered (E-ids in [spec 012](../012-omnigraph-engine-changes/plan.md) when needed).
 

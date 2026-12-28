@@ -1077,8 +1077,29 @@ pub mod graph {
         /// Open as the pane's preview tab, which the next preview replaces.
         #[serde(default)]
         pub preview: bool,
+        /// The person asked for the view's answer: it runs once the file is read and its query
+        /// is checked to be a read. A browsing click and a restored tab never do.
+        #[serde(default)]
+        pub run: bool,
     }
     entry!(OpenQueryFile: person(Window));
+
+    /// Open a saved view that holds the query it runs itself (spec 065) in a scratch tab with
+    /// no file. The query is read before it runs: it must be the one read it names.
+    #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
+    #[action(namespace = studio_graph)]
+    pub struct OpenScratchView {
+        /// The saved view, by its id.
+        pub id: String,
+        /// Open as the pane's preview tab, which the next preview replaces.
+        #[serde(default)]
+        pub preview: bool,
+        /// The person asked for the answer: a read that passes the check runs as it opens. A
+        /// browsing click and a restored tab never do.
+        #[serde(default)]
+        pub run: bool,
+    }
+    entry!(OpenScratchView: person(Window).unbound());
 
     /// Open a query editor that reads one commit, read-only.
     #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]

@@ -1794,7 +1794,24 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((pane, index)) = self.find_key(&SharedString::from(key.to_owned()), cx) else {
+        let key = SharedString::from(key.to_owned());
+        // The result of a saved view is named by the view (spec 065), which a file's tab shows
+        // under its file's key: the open table of that view is the tab that is its table.
+        let found = self.find_key(&key, cx).or_else(|| {
+            self.panes.iter().find_map(|pane| {
+                pane.items
+                    .iter()
+                    .position(|item| {
+                        item.view_family(cx).as_ref() == Some(&key)
+                            && item
+                                .views(cx)
+                                .iter()
+                                .any(|link| link.current && link.kind == ViewKind::Table)
+                    })
+                    .map(|index| (pane.id, index))
+            })
+        });
+        let Some((pane, index)) = found else {
             self.show_toast(
                 ToastKind::Info,
                 "That table was closed. Open it again to see it; nothing is read until you ask.",

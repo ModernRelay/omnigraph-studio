@@ -39,6 +39,8 @@ struct ViewEntry {
     gone: bool,
     /// It runs a query of a `.gq` file, which opens in the file's own tab.
     file: bool,
+    /// It holds the query it runs itself, written in a scratch tab (spec 065).
+    inline: bool,
 }
 
 /// One row of the sidebar's list.
@@ -368,9 +370,18 @@ impl Render for TypesList {
                     id: view.key(),
                     name: view.name.clone(),
                     file: view.query.as_ref().is_some_and(|query| query.is_file()),
-                    gone: query.as_ref().is_some_and(|name| {
-                        catalog.is_some_and(|queries| !queries.iter().any(|q| &q.name == name))
-                    }),
+                    inline: view.query.as_ref().is_some_and(|query| query.is_inline()),
+                    // Only a stored query can have left the catalog: a file's or a scratch
+                    // query is not in it.
+                    gone: view
+                        .query
+                        .as_ref()
+                        .filter(|query| query.is_stored())
+                        .is_some_and(|query| {
+                            catalog.is_some_and(|queries| {
+                                !queries.iter().any(|q| q.name == query.stored)
+                            })
+                        }),
                     query,
                 }
             })
@@ -554,6 +565,20 @@ impl TypesList {
             run: false,
         };
         let (icon, tip) = match (&view.query, view.gone) {
+            (Some(query), _) if view.inline => (
+                IconName::FileCode,
+                format!(
+                    "A saved view of the scratch query {query}: right-click to rename, duplicate \
+                     or delete it"
+                ),
+            ),
+            (Some(query), _) if view.file => (
+                IconName::FileCode,
+                format!(
+                    "A saved view of the file query {query}: right-click to rename, duplicate \
+                     or delete it"
+                ),
+            ),
             (Some(query), true) => (
                 IconName::Warning,
                 format!("Stored query {query} is gone: this graph no longer serves it"),
@@ -572,7 +597,6 @@ impl TypesList {
         };
         let gone = view.gone;
         let is_query = view.query.is_some();
-        let is_file = view.file;
         let row = {
             let (name, open) = (name.to_owned(), open.clone());
             move |_: &mut Window, _: &mut App| {
@@ -613,11 +637,9 @@ impl TypesList {
                         };
                     use studio_settings::ViewShape;
                     // What the view is shown as is the view's: it opens so next time (spec 061).
-                    // A file's query opens in its file's tab, which has the one table.
+                    // Every query view has the modes of its answer (spec 065); a type's table
+                    // has two.
                     let shapes = |menu: ContextMenu| {
-                        if is_file {
-                            return menu;
-                        }
                         let mut menu = menu.separator();
                         for (label, shape) in [
                             ("Open as Table", ViewShape::Table),
@@ -676,6 +698,49 @@ impl TypesList {
 mod tests {
     use super::*;
 
+    /// A view that holds its own query, or runs a file's, is never "gone" for a catalog that
+    /// does not list it: only a stored query can leave one (spec 065).
+    #[test]
+    fn only_a_stored_query_can_be_gone_from_the_catalog() {
+        let entry = |view: studio_settings::SavedView, listed: &[&str]| {
+            let query = view.query.as_ref().map(|query| query.label());
+            ViewEntry {
+                id: view.key(),
+                name: view.name.clone(),
+                file: view.query.as_ref().is_some_and(|query| query.is_file()),
+                inline: view.query.as_ref().is_some_and(|query| query.is_inline()),
+                gone: view
+                    .query
+                    .as_ref()
+                    .filter(|query| query.is_stored())
+                    .is_some_and(|query| !listed.contains(&query.stored.as_str())),
+                query,
+            }
+        };
+        let with = |query: studio_settings::ViewQuery| studio_settings::SavedView {
+            name: "V".into(),
+            query: Some(query),
+            ..Default::default()
+        };
+        let scratch = entry(
+            with(studio_settings::ViewQuery {
+                text: "query q() { match { $p: Person } return { $p.name } }".into(),
+                name: "q".into(),
+                ..Default::default()
+            }),
+            &[],
+        );
+        assert!(scratch.inline && !scratch.file && !scratch.gone);
+        let stored = entry(
+            with(studio_settings::ViewQuery {
+                stored: "gone_q".into(),
+                ..Default::default()
+            }),
+            &["other"],
+        );
+        assert!(stored.gone && !stored.inline);
+    }
+
     /// A graph's saved views list first, under their own label, which is always there: with none
     /// it says how to make one (spec 061).
     #[test]
@@ -688,6 +753,7 @@ mod tests {
             query: None,
             gone: false,
             file: false,
+            inline: false,
         }];
         assert_eq!(
             rows_of(&schema, &views),

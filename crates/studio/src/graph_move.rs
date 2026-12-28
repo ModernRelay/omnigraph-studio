@@ -1909,13 +1909,14 @@ targets:
         assert!(tabs.is_empty(), "the tab closed: {tabs:?}");
         ran.lock().unwrap().clear();
 
-        // The sidebar's row of the view opens it.
+        // The sidebar's row of the view opens it; a double click, which asks for the answer, runs
+        // it (a single click only looks, spec 065).
         window
             .update(cx, |_, window, cx| {
                 let open = studio_actions::graph::OpenSavedView {
                     id: EVERYONE.to_owned(),
-                    preview: true,
-                    run: false,
+                    preview: false,
+                    run: true,
                 };
                 window.dispatch_action(Box::new(open), cx);
             })
@@ -1932,5 +1933,132 @@ targets:
             ran.iter().any(|name| name == "everyone"),
             "the view ran its query: {ran:?}"
         );
+    }
+
+    /// A view that holds its own query (spec 065), opened as the sidebar opens it: a click only
+    /// looks, a double click runs it; a restart brings the tab back as the view without a run; a
+    /// view whose query is not one read opens nothing and says so.
+    #[gpui::test]
+    async fn a_scratch_view_opens_checked_and_comes_back_in_a_window(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            studio_settings::init_test(cx);
+            studio_settings::keep_changes_in_memory(cx);
+            editor::init(cx);
+            type_table::init(cx);
+            query_editor::init(cx);
+        });
+        let ran = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (session, _served) = graph_store::test_server::followed_session(
+            "node Person {\n  slug: String @key\n  name: String\n}\n",
+            {
+                let ran = ran.clone();
+                move |asked| {
+                    let name = asked["name"].as_str().unwrap_or_default();
+                    ran.lock().unwrap().push(name.to_owned());
+                    serde_json::json!([{"p.slug": "a", "p.name": "Ada"}])
+                }
+            },
+            cx,
+        );
+        cx.run_until_parked();
+        let graph = session.read_with(cx, |session, _| session.overrides_key());
+        let read = "query all() { match { $p: Person } return { $p.slug, $p.name } }\n";
+        let save = |name: &str, text: &str, cx: &mut gpui::TestAppContext| -> String {
+            let query = studio_settings::ViewQuery {
+                text: text.into(),
+                name: "all".into(),
+                ..Default::default()
+            };
+            let arrangement = studio_settings::Arrangement {
+                hidden: vec!["p.slug".into()],
+                ..Default::default()
+            };
+            let graph = graph.clone();
+            cx.update(|cx| {
+                let mut id = None;
+                studio_settings::update(cx, |settings| {
+                    id = settings.save_arranged_view(&graph, name, query, arrangement)
+                });
+                id.expect("saved")
+            })
+        };
+        let good = save("Names", read, cx);
+        let bad = save(
+            "Write",
+            "query all() { insert Person { slug: \"z\", name: \"Z\" } }\n",
+            cx,
+        );
+        let window = cx.add_window(|window, cx| {
+            let mut workspace = studio_workspace::Workspace::new(window, cx);
+            workspace.start_with_no_saved_tabs();
+            workspace.set_session(session, window, cx);
+            workspace
+        });
+        let open = |id: &str, preview: bool, run: bool, cx: &mut gpui::TestAppContext| {
+            let open = studio_actions::graph::OpenSavedView {
+                id: id.to_owned(),
+                preview,
+                run,
+            };
+            window
+                .update(cx, |_, window, cx| {
+                    window.dispatch_action(Box::new(open), cx)
+                })
+                .unwrap();
+        };
+
+        // A click opens it to look at: the query is there, nothing ran.
+        open(&good, true, false, cx);
+        let (tabs, toasts) = tabs_and_toasts(window, cx);
+        assert_eq!(toasts, Vec::<String>::new());
+        assert_eq!(tabs.len(), 1, "{tabs:?}");
+        assert_eq!(tabs[0]["view"], good.as_str());
+        assert_eq!(tabs[0]["text"], read);
+        assert!(tabs[0]["path"].is_null(), "no file");
+        assert!(ran.lock().unwrap().is_empty(), "a click reads nothing");
+
+        // A double click asks for the answer, and the view is arranged as saved.
+        open(&good, false, true, cx);
+        let (tabs, _) = tabs_and_toasts(window, cx);
+        assert_eq!(tabs.len(), 1, "the same tab: {tabs:?}");
+        let saved: studio_workspace::SavedItem = window
+            .update(cx, |workspace, _, cx| {
+                workspace.items()[0].serialize(cx).expect("kept")
+            })
+            .unwrap();
+        // A restart brings it back as the view, not run until asked.
+        window
+            .update(cx, |workspace, window, cx| {
+                workspace.close_item(0, window, cx);
+            })
+            .unwrap();
+        ran.lock().unwrap().clear();
+        window
+            .update(cx, |workspace, window, cx| {
+                assert!(workspace.reopen_saved(&saved, window, cx));
+            })
+            .unwrap();
+        let (tabs, toasts) = tabs_and_toasts(window, cx);
+        assert_eq!(toasts, Vec::<String>::new());
+        assert_eq!(tabs[0]["view"], good.as_str(), "{tabs:?}");
+        assert!(ran.lock().unwrap().is_empty(), "a restored tab never runs");
+        window
+            .update(cx, |workspace, window, cx| {
+                workspace.close_item(0, window, cx);
+            })
+            .unwrap();
+
+        // A view edited into a write opens nothing, runs nothing, and says so.
+        open(&bad, false, true, cx);
+        let (tabs, toasts) = tabs_and_toasts(window, cx);
+        assert!(tabs.is_empty(), "{tabs:?}");
+        assert!(
+            toasts.iter().any(|toast| toast.contains("not one read")),
+            "{toasts:?}"
+        );
+        assert!(ran.lock().unwrap().is_empty());
     }
 }
