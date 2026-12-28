@@ -1,0 +1,61 @@
+Studio #259, head 536035dc (previous d370398a). Synthetic fixtures only; no real graph touched.
+CI on d370398a: all checks pass (macos-15, ubuntu-24.04, windows-2025, wasm, deny, snapshots, releases, structure, changes).
+
+== cargo fmt --all --check
+ok
+== python3 script/check-layers.py
+layers ok: 24 crates
+exit ok
+== python3 script/check-design-tokens.py
+design tokens ok
+exit ok
+== python3 script/check-brand.py
+brand ok: 594 files
+exit ok
+== python3 script/check-pins.py
+exit ok
+== python3 script/check-zed-pin.py
+zed pin ok: v1.33.0 (3b41dc26161f), one gpui, from https://github.com/zed-industries/gpui at 72729192efec (checked against Zed's Cargo.toml at 3b41dc26161f)
+exit ok
+== python3 script/check-compat-docs.py
+exit ok
+== python3 script/check-direct-writes.py
+exit ok
+== (final run at 536035dc)
+fmt ok
+== clippy
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 4.14s
+== tests
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 70 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.32s
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+test result: ok. 100 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.36s
+test result: ok. 81 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.46s
+test result: ok. 66 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.27s
+test result: ok. 342 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 12.95s
+test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 72 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.31s
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.36s
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 107 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.57s
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s
+test result: ok. 101 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 2.88s
+test result: ok. 95 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.90s
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+test result: ok. 53 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.22s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+test result: ok. 105 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.43s
+test install::tests::a_bundle_in_a_folder_the_person_cannot_write_is_not_replaced ... FAILED
+thread 'install::tests::a_bundle_in_a_folder_the_person_cannot_write_is_not_replaced' (49963) panicked at crates/studio_update/src/install.rs:369:9:
+test result: FAILED. 62 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
+test persistence::tests::a_state_write_that_failed_is_remembered_until_one_lands ... FAILED
+thread 'persistence::tests::a_state_write_that_failed_is_remembered_until_one_lands' (50056) panicked at crates/studio_workspace/src/persistence.rs:570:9:
+test result: FAILED. 107 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.09s
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 438 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.51s
+
+Two local failures, both from the sandbox running as root (uid 0), which can write the folders those tests make unwritable: studio_update install::tests::a_bundle_in_a_folder_the_person_cannot_write_is_not_replaced and studio_workspace persistence::tests::a_state_write_that_failed_is_remembered_until_one_lands. Both fail identically on d370398a with the working tree stashed, and pass in CI. Everything else passes.
