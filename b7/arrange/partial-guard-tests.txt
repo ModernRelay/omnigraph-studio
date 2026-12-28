@@ -1,0 +1,6 @@
+running 4 tests
+test view::tests::views::a_draft_open_as_the_answer_turns_partial_adds_nothing ... ok
+test view::tests::views::a_partial_answer_and_a_drifted_filter_are_said_not_applied ... ok
+test view::tests::views::a_partial_answer_refuses_filters_order_and_groups_by_every_path ... ok
+test view::tests::views::saved_filters_on_a_partial_answer_stay_unapplied_and_can_be_cleared ... ok
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 94 filtered out; finished in 0.36s

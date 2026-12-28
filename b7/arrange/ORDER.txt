@@ -1,5 +1,5 @@
-Video order: all of before/ in filename order, then all of after/ in filename order.
-Synthetic fixtures only (dev/workflows, Omnigraph 0.18.1). before = d118ae0d, after = 2f70a9aa.
+Video order: all of before/ in filename order, then all of after/ in filename order (21, 25 and 26 are the narrow 860x700 frames; 06 and 19 re-shot after the follow-up).
+Synthetic fixtures only (dev/workflows, Omnigraph 0.18.1). before = d118ae0d, after = 502885ad.
 before/01-manual-reference-data-table.png
 before/02-manual-inline-filter-draft.png
 before/03-query-stored-read.png
@@ -25,6 +25,9 @@ after/17-save-as-view-name.png
 after/18-saved-as-its-own-view.png
 after/19-header-sort-changes-the-view-save-revert.png
 after/20-zero-matches-with-a-way-back.png
-after/21-narrow-chips-are-icons.png
+after/21-narrow-860-toolbar-wraps-nothing-clipped.png
 after/22-manual-reference-data-table-unchanged.png
 after/23-manual-inline-filter-draft-same-pill.png
+after/25-narrow-860-active-filter.png
+after/26-narrow-860-dirty-saved-view-save-as-new-revert.png
+partial-guard-tests.txt
