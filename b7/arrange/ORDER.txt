@@ -1,5 +1,10 @@
-Video order (b7/arrange/): before/01..05, then after/01..23 in filename order.
+Video order: all of before/ in filename order, then all of after/ in filename order.
 Synthetic fixtures only (dev/workflows, Omnigraph 0.18.1). before = d118ae0d, after = 2f70a9aa.
+before/01-manual-reference-data-table.png
+before/02-manual-inline-filter-draft.png
+before/03-query-stored-read.png
+before/04-query-arrange-dialog.png
+before/05-narrow-query-stored-read.png
 after/01-query-chips-like-the-data-table.png
 after/02-inline-filter-draft.png
 after/03-column-menu-with-kind-icons.png
