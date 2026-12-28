@@ -1,0 +1,42 @@
+     Running unittests src/graph_client.rs (target/debug/build/graph_client/71ffd52568ef6245/out/graph_client-71ffd52568ef6245)
+test result: ok. 66 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.63s
+     Running unittests src/graph_store.rs (target/debug/build/graph_store/d803387aed295387/out/graph_store-d803387aed295387)
+test result: ok. 342 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 10.07s
+     Running tests/live_compat.rs (target/debug/build/graph_store/2345f1bd2b56c91e/out/live_compat-2345f1bd2b56c91e)
+test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running unittests src/query_editor.rs (target/debug/build/query_editor/d2b0d60d40932b76/out/query_editor-d2b0d60d40932b76)
+test results::tests::a_header_reserves_the_room_of_its_icon ... ok
+test results::tests::a_diff_continues_at_its_next_page ... ok
+test results::tests::a_known_type_gives_the_icon_before_the_values_do ... ok
+test results::tests::a_chosen_column_names_a_linked_key_and_the_key_is_the_fallback ... ok
+test results::tests::a_ranked_read_says_how_it_ranked ... ok
+test results::tests::a_result_columns_icon_is_its_propertys_icon ... ok
+test results::tests::column_widths_follow_content_within_bounds ... ok
+test results::tests::copied_cells_are_plain_text ... ok
+test results::tests::a_column_without_a_type_is_iconed_by_its_first_value ... ok
+test results::tests::a_suggested_edit_lands_in_the_editors_text ... ok
+test results::tests::a_whole_node_column_and_a_linked_key_are_one_node ... ok
+test results::tests::icons_and_alignment_are_observed_once_with_the_table ... ok
+test results::tests::details_read_as_facts ... ok
+test results::tests::plans_become_an_indented_list_under_tree_headers ... ok
+test results::tests::small_formats ... ok
+test results::tests::tables_fill_missing_cells_and_take_types_by_name ... ok
+test results::tests::linked_key_columns_name_the_nodes_of_a_result ... ok
+test results::tests::node_columns_become_a_graph_of_distinct_nodes_linked_by_row ... ok
+test results::tests::server_positions_map_back_into_the_editor ... ok
+test results::tests::write_effects_say_what_moved ... ok
+test result: ok. 89 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.39s
+     Running unittests src/studio_settings.rs (target/debug/build/studio_settings/33f32646c1a80440/out/studio_settings-33f32646c1a80440)
+test result: ok. 51 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.22s
+     Running unittests src/type_table.rs (target/debug/build/type_table/fddb57966a86bab2/out/type_table-fddb57966a86bab2)
+test result: ok. 437 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.79s
+   Doc-tests graph_client
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+   Doc-tests graph_store
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+   Doc-tests query_editor
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+   Doc-tests studio_settings
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+   Doc-tests type_table
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s

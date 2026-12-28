@@ -1,0 +1,4 @@
+error[vulnerability]: A message with an unknown header field can cut a program off from D-Bus
+1064 │ zbus 5.19.1 registry+https://github.com/rust-lang/crates.io-index
+       `zbus::Connection::closed()` (available since zbus 5.18) returns, so that systemd restarts it.
+advisories FAILED
