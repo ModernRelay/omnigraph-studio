@@ -1,0 +1,25 @@
+Video order (b7/arrange/): before/01..05, then after/01..23 in filename order.
+Synthetic fixtures only (dev/workflows, Omnigraph 0.18.1). before = d118ae0d, after = 2f70a9aa.
+after/01-query-chips-like-the-data-table.png
+after/02-inline-filter-draft.png
+after/03-column-menu-with-kind-icons.png
+after/04-typed-operators-for-a-number-column.png
+after/05-value-typed.png
+after/06-active-filter-pill-3-of-5-rows.png
+after/07-sort-chip-menu.png
+after/08-header-click-sorts-ascending.png
+after/09-header-click-again-descending.png
+after/10-columns-menu.png
+after/11-group-menu.png
+after/12-column-header-menu.png
+after/13-grouped-by-priority-from-the-header-menu.png
+after/14-title-hidden-group-and-filter-still-on.png
+after/15-sort-menu-over-group-and-hidden-columns.png
+after/16-columns-menu-one-hidden.png
+after/17-save-as-view-name.png
+after/18-saved-as-its-own-view.png
+after/19-header-sort-changes-the-view-save-revert.png
+after/20-zero-matches-with-a-way-back.png
+after/21-narrow-chips-are-icons.png
+after/22-manual-reference-data-table-unchanged.png
+after/23-manual-inline-filter-draft-same-pill.png
