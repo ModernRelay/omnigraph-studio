@@ -333,7 +333,7 @@ each parameter and each result column, the node type whose key it holds (a colum
 query's own `$t.slug` of a `Task`), so every client offers the query on those nodes and opens a
 row's node, as one graph declaration. Engine rule: no query text is exposed; the descriptor is
 the compiler's, and a parameter names a type only where the query binds it to that type's key.
-Extends E43's descriptor. *Waits:* 060. *Today:* the person links each once per graph in
+Extends E43's descriptor. *Not pursued (2026-12-28):* stored queries are shared through the catalog, the CLI and MCP, and how a result links to nodes stays Studio's local presentation. *Today:* the person links each once per graph in
 Studio's settings (`row_nodes`, `node_params`), and nothing is read into a name.
 
 **E67. An insert that never replaces.** A GQ `insert` of a node or an edge whose `@key` an

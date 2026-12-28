@@ -16,7 +16,7 @@ query code, and keeps the editor and `.gq` files exactly as they were.
 ## Principles
 
 - I, X: only the catalog, `/query`-style stored invoke and the settings are used; nothing the engine
-  lacks is assumed. The links wait on E68 (extends E43).
+  lacks is assumed. The links are Studio's own, local presentation (see Corrections).
 - II: a node opened from a held tab or page is read at that commit; a review reads its two commits.
 - III, IV: a stored action only ever opens its confirm bar, which names the branch; nothing is
   written until ↵, and never by a link, a restore or a preview.
@@ -120,7 +120,7 @@ query code, and keeps the editor and `.gq` files exactly as they were.
 
 | Decision | Rejected | Why |
 |---|---|---|
-| Links are explicit, per graph, query and column or parameter | Guess from a `slug` name or a type's spelling (#152 ranked candidates) | A wrong guess opens or writes the wrong node; E68 makes it a declaration |
+| Links are explicit, per graph, query and column or parameter | Guess from a `slug` name or a type's spelling (#152 ranked candidates) | A wrong guess opens or writes the wrong node; the person's word is the only source |
 | Key is a `String` parameter only | List parameters (#152) | One node's key, one value; a list is a different action |
 | `run` on the action, resolved in the tab | Run in the palette or panel | The tab owns the catalog, the parameters and the confirm bar |
 | Review section is its own entity | Fold into the review's header state | The review view is 9,000 lines; the section reads two commits and nothing else |
@@ -128,7 +128,7 @@ query code, and keeps the editor and `.gq` files exactly as they were.
 
 ## Deferred
 
-E68 (this plan) and E43: nodes and columns declared by the graph. Row-level changes of an answer
+E43. Row-level changes of an answer
 wait on E43. Sharing links and review marks between people waits on E42.
 
 ## Validation log
@@ -157,3 +157,10 @@ wait on E43. Sharing links and review marks between people waits on E42.
 - **A result's Tree and Graph buttons are the view strip's modes** (2026-12-27,
   [061](../061-views-and-result-modes/plan.md)): the linked key columns this plan introduced name a
   result's nodes too, and the result's tree and canvas share one walk and go back to the table.
+- **Stored queries are shared; presentation stays local** (2026-12-28): a graph's stored queries
+  (their names, parameters, descriptions and results) are the contract shared through the catalog
+  with every surface, the CLI and MCP included, and Studio adds nothing to it. Which parameter or
+  column is a link to which node type, and how a result is drawn (Link nodes, views, the grid,
+  actions), is Studio's own presentation, kept per person in its settings. The graph does not
+  declare it and the catalog does not carry it. An earlier plan (064) had the catalog declare
+  those bindings (E68); it was abandoned and reverted, and E68 is no longer pursued.
