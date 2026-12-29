@@ -1,6 +1,6 @@
 # 065: Every read with rows is a view of its answer
 
-Status: built 2026-12-28 (branch `feat/stored-workflows-b7`, with [060](../060-stored-workflows/plan.md), [061](../061-views-and-result-modes/plan.md) and [063](../063-view-arrangement/plan.md))
+Status: built 2026-12-28; its tab-versus-answer rules are fixed by [066](../066-view-answer-scope/plan.md) (branch `feat/stored-workflows-b7`, with [060](../060-stored-workflows/plan.md), [061](../061-views-and-result-modes/plan.md) and [063](../063-view-arrangement/plan.md))
 
 ## Problem
 

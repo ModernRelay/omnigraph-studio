@@ -735,6 +735,9 @@ pub struct QueryEditor {
     arrange_ui: arrange::ArrangeUi,
     /// The query the arrangement is of, in a tab that is not a saved view: a view's is its own.
     arranged_for: Option<String>,
+    /// The arrangement of an answer in a view's tab that is of another query than the view's
+    /// (spec 066): the view's own is `arrangement`, and is never touched by it.
+    other_arrangement: studio_settings::Arrangement,
     writing: bool,
     selected: Option<(usize, usize)>,
     /// What the selected cell shows in the inspector, as the workspace was last told of it
@@ -972,7 +975,11 @@ impl Item for QueryEditor {
     /// view's (spec 061, 065).
     fn view_family(&self, cx: &App) -> Option<SharedString> {
         match self.view_id() {
-            Some(id) => Some(view_key(id, self.at_commit.as_deref()).into()),
+            Some(id) if !self.shows_other_answer() => {
+                Some(view_key(id, self.at_commit.as_deref()).into())
+            }
+            // Another query's answer is a result of its own: named by the tab, never the view.
+            Some(_) => Some(self.plain_key()),
             None => self.dedupe_key(cx),
         }
     }
@@ -1285,6 +1292,7 @@ impl QueryEditor {
             link_menu: PopoverMenuHandle::default(),
             arrangement: Default::default(),
             arranged_for: None,
+            other_arrangement: studio_settings::Arrangement::default(),
             arrange_ui: Default::default(),
             writing: false,
             selected: None,
@@ -2116,6 +2124,13 @@ impl QueryEditor {
             }
             return;
         }
+        // A scratch view's query is the view's, kept in settings: ⌘S saves it there, never to a
+        // file, which would make the tab a file's and orphan the view. Save As is the way to a
+        // file (spec 066).
+        if self.path.is_none() && self.file_view.is_some() {
+            self.save_into_view(window, cx);
+            return;
+        }
         // A file still being read has no text yet.
         if self.loading.is_some() {
             return;
@@ -2279,6 +2294,11 @@ impl QueryEditor {
                 this.saving = false;
                 match result {
                     Ok(Saved::Written(path)) => {
+                        // A tab saved to another file than its view's is that file's tab, no
+                        // longer the view's (spec 066).
+                        if this.path.as_ref() != Some(&path) {
+                            this.file_view = None;
+                        }
                         this.path = Some(path);
                         this.set_saved(text);
                         this.disk_change = None;
@@ -2851,16 +2871,18 @@ impl QueryEditor {
                      showing another view in this tab."
                 ));
             }
-            // Nothing of the view left behind belongs to the next one.
-            self.run_task = None;
-            self.pending_write = None;
-            self.selected = None;
-            self.replace_output(Output::Empty, cx);
-            for input in self.params.values() {
-                input.update(cx, |input, cx| input.set_text("", window, cx));
-            }
-            self.view_values.clear();
         }
+        // Nothing the tab held before belongs to the view it takes, whether that was another
+        // view or no view at all: its answer, selection and values (spec 066).
+        self.run_task = None;
+        self.pending_write = None;
+        self.selected = None;
+        self.replace_output(Output::Empty, cx);
+        for input in self.params.values() {
+            input.update(cx, |input, cx| input.set_text("", window, cx));
+        }
+        self.view_values.clear();
+        self.other_arrangement = studio_settings::Arrangement::default();
         // Arranged as the view says, over the answer when it comes (spec 065).
         let graph = self.session.read(cx).overrides_key();
         self.arrangement = cx
@@ -2894,7 +2916,8 @@ impl QueryEditor {
         if let Some(view) = &mut self.file_view {
             view.run = true;
         }
-        self.schedule_check(window, cx);
+        // The cursor goes to the view's query, which the check then runs, wherever it was.
+        self.start_file_view(window, cx);
     }
 
     /// The file's text is in: the cursor goes to the view's query, which the next check gives
@@ -2937,13 +2960,17 @@ impl QueryEditor {
         if let Some(view) = &mut self.file_view {
             view.run = false;
         }
-        // A scratch view's tab holds the view's own text as it opens: that one query alone.
-        let source = self.editor.read(cx).text(cx);
-        let one = match self.path {
-            None => gq_language::single_read(&source, &name).err(),
-            Some(_) => None,
-        };
-        if let Some(why) = one.or_else(|| self.not_a_read(&name, cx)) {
+        // What a scratch view keeps is one read, whatever else its tab holds as a draft: the
+        // view's own saved text is checked, and `not_a_read` the one declaration that runs.
+        let kept = self
+            .saved_self(cx)
+            .and_then(|view| match view.query?.source {
+                studio_settings::ViewSource::Inline(text) => {
+                    gq_language::single_read(&text, &name).err()
+                }
+                _ => None,
+            });
+        if let Some(why) = kept.or_else(|| self.not_a_read(&name, cx)) {
             let text = format!("The view was not run: {why}.");
             return self.say(studio_workspace::ToastKind::Error, text, window, cx);
         }
@@ -2986,11 +3013,31 @@ impl QueryEditor {
         let Output::Rows(rows) = &self.output else {
             return None;
         };
-        let live = self.prepare(false, cx).ok()?;
+        // A tab that cannot be run as it stands differs from what was run: fail closed.
+        let live = match self.prepare(false, cx) {
+            Ok(live) => live,
+            Err(why) => {
+                return Some(format!(
+                    "This tab cannot be run as it stands ({}), so the answer shown cannot be \
+                     checked against it. Fix it, run it again, then save.",
+                    why.trim_end_matches('.')
+                ));
+            }
+        };
         (RanFrom::of(&live) != rows.ran).then(|| {
             "The answer shown was read with another query or other values than this tab holds \
              now. Run it again, then save, so the view keeps what you see."
                 .to_owned()
+        })
+    }
+
+    /// Why the answer shown cannot be saved into this view: it is another query's (spec 066).
+    fn other_answer_refusal(&self, view: &str) -> Option<String> {
+        self.shows_other_answer().then(|| {
+            format!(
+                "The answer shown is of another query than “{view}”. Run the view's query \
+                 again, then save, or save this answer as a new view."
+            )
         })
     }
 
@@ -3000,7 +3047,7 @@ impl QueryEditor {
             !match (&saved.query, self.view_query(cx)) {
                 (Some(saved), Some(shown)) => saved.same_as(&shown),
                 (saved, shown) => saved.is_none() && shown.is_none(),
-            } || !saved.arrangement().same_as(&self.arrangement_in_use())
+            } || !saved.arrangement().same_as(&self.arrangement)
         })
     }
 
@@ -3059,10 +3106,13 @@ impl QueryEditor {
             return;
         };
         // The view keeps what the answer was read with, and a view only reads (spec 065).
-        let refusal = self.answer_differs_from_tab(cx).or_else(|| {
-            let name = (!query.name.is_empty()).then_some(query.name.as_str())?;
-            self.not_a_read(name, cx)
-        });
+        let refusal = self
+            .other_answer_refusal(&saved.name)
+            .or_else(|| self.answer_differs_from_tab(cx))
+            .or_else(|| {
+                let name = (!query.name.is_empty()).then_some(query.name.as_str())?;
+                self.not_a_read(name, cx)
+            });
         if let Some(why) = refusal {
             return self.say(studio_workspace::ToastKind::Info, why, window, cx);
         }
@@ -4206,14 +4256,29 @@ impl QueryEditor {
                 );
                 // A tab that is not a saved view arranges the answer of the query it read: another
                 // query's answer starts plain, as a table of its own (spec 065).
-                if self.view_id().is_none()
+                // A view's tab does the same for an answer that is not its query's (spec 066),
+                // in a slot of its own, so the view's arrangement is never touched.
+                let other = self.is_other_answer(&ran);
+                if (self.view_id().is_none() || other)
                     && self.arranged_for != ran.name.clone().or(ran.stored.clone())
                 {
                     self.arranged_for = ran.name.clone().or(ran.stored.clone());
-                    self.arrangement = studio_settings::Arrangement::default();
+                    if other {
+                        self.other_arrangement = studio_settings::Arrangement::default();
+                    } else {
+                        self.arrangement = studio_settings::Arrangement::default();
+                    }
                     self.arrange_ui.draft = None;
                 }
-                let projection = Projection::of(&table, &self.arrangement_in_use(), whole);
+                let projection = Projection::of(
+                    &table,
+                    if other {
+                        &self.other_arrangement
+                    } else {
+                        &self.arrangement
+                    },
+                    whole,
+                );
                 let arranged =
                     if projection.narrowed() || projection.sorted || projection.grouped.is_some() {
                         next_arrangement()
@@ -4948,7 +5013,40 @@ impl QueryEditor {
     /// The arrangement this tab shows its answer under (spec 063, 065): every read's, whether
     /// it is a stored question, a file's query or one written in a scratch tab.
     fn arrangement_in_use(&self) -> studio_settings::Arrangement {
-        self.arrangement.clone()
+        self.arrangement_shown().clone()
+    }
+
+    /// The arrangement the answer shown is under, by reference: the one every control draws
+    /// and edits, so none can show a view's arrangement over another query's answer.
+    fn arrangement_shown(&self) -> &studio_settings::Arrangement {
+        if self.shows_other_answer() {
+            &self.other_arrangement
+        } else {
+            &self.arrangement
+        }
+    }
+
+    /// Whether `ran` is the answer of another query than the saved view this tab is (spec
+    /// 066). A view's arrangement, Save and mode are of its own query's answer only; a tab
+    /// holds one view, but the cursor may run any query of its text, and that answer is the
+    /// tab's, not the view's. A tab that is no view has no query of its own to be other than.
+    fn is_other_answer(&self, ran: &RanFrom) -> bool {
+        self.file_view
+            .as_ref()
+            .is_some_and(|view| ran.statement || ran.name.as_deref() != Some(view.name.as_str()))
+    }
+
+    /// The answer shown is [`Self::is_other_answer`].
+    fn shows_other_answer(&self) -> bool {
+        matches!(&self.output, Output::Rows(rows) if self.is_other_answer(&rows.ran))
+    }
+
+    /// The key of this tab without the view it is: its file's, or the scratch tab's own.
+    fn plain_key(&self) -> SharedString {
+        match &self.path {
+            Some(path) => file_key(path).into(),
+            None => format!("query:{}", self.number).into(),
+        }
     }
 
     /// Arranges the answer held as the tab's arrangement says, again. The table is untouched; a
@@ -4985,10 +5083,15 @@ impl QueryEditor {
         arrangement: studio_settings::Arrangement,
         cx: &mut Context<Self>,
     ) {
-        if self.arrangement.same_as(&arrangement) && self.arrangement == arrangement {
+        let slot = if self.shows_other_answer() {
+            &mut self.other_arrangement
+        } else {
+            &mut self.arrangement
+        };
+        if slot.same_as(&arrangement) && *slot == arrangement {
             return;
         }
-        self.arrangement = arrangement;
+        *slot = arrangement;
         self.reproject(cx);
         self.note_view_changed(cx);
     }
@@ -11682,6 +11785,357 @@ mod tests {
                 let hint = links[1].disabled.expect("no nodes here");
                 assert!(hint.contains("return whole nodes"), "{hint}");
                 assert!(!hint.contains("Link nodes"), "{hint}");
+            });
+        }
+
+        // ---- spec 066: a view's tab and the answer it shows ----
+
+        /// A scratch tab holding `text`, checked, with nothing run.
+        fn scratch_tab<'a>(
+            cx: &'a mut TestAppContext,
+            text: &'static str,
+        ) -> (Entity<QueryEditor>, &'a mut gpui::VisualTestContext) {
+            init(cx);
+            cx.update(|cx| {
+                studio_settings::init_test(cx);
+                studio_settings::keep_changes_in_memory(cx);
+            });
+            let (session, _) = served(cx, vec![schema_route(PEOPLE)]);
+            cx.run_until_parked();
+            let (editor, cx) = cx.add_window_view(move |window, cx| {
+                QueryEditor::with_text(1, session, text, window, cx)
+            });
+            cx.executor().advance_clock(CHECK_DELAY * 2);
+            cx.run_until_parked();
+            (editor, cx)
+        }
+
+        /// Shows the answer of the query under the cursor as a run shows it: of `all` the
+        /// three people, of any other `slug`s only.
+        fn show_answer(editor: &mut QueryEditor, cx: &mut Context<QueryEditor>) {
+            let prepared = editor.prepare(false, cx).expect("prepared");
+            let output = if prepared.name.as_deref() == Some("all") {
+                names_answer()
+            } else {
+                serde_json::from_value(json!({
+                    "query_name": prepared.name, "target": {"branch": "main"}, "row_count": 1,
+                    "columns": ["p.slug"], "rows": [{"p.slug": "a"}], "graph_commit_id": "c1",
+                }))
+                .unwrap()
+            };
+            editor.show_read(
+                prepared,
+                ReadAt::Branch("main".into()),
+                Answer::of(Ok(output), None, None, false),
+                Duration::ZERO,
+            );
+        }
+
+        /// Saves what `editor` shows as the view `name` and makes the tab it.
+        fn become_saved_view(
+            editor: &Entity<QueryEditor>,
+            cx: &mut gpui::VisualTestContext,
+            name: &str,
+        ) -> String {
+            let (query, arrangement, graph) = editor.read_with(cx, |editor, cx| {
+                (
+                    editor.source_to_keep(cx).expect("a read is kept"),
+                    editor.arrangement_in_use(),
+                    editor.session.read(cx).overrides_key(),
+                )
+            });
+            let id = cx.update(|_, cx| {
+                let mut id = None;
+                studio_settings::update(cx, |settings| {
+                    id = settings.save_arranged_view(&graph, name, query, arrangement)
+                });
+                id.expect("saved")
+            });
+            editor.update(cx, |editor, cx| editor.become_view(id.clone(), cx));
+            id
+        }
+
+        fn saved(
+            editor: &QueryEditor,
+            id: &str,
+            cx: &App,
+        ) -> (
+            studio_settings::Arrangement,
+            Option<studio_settings::ViewQuery>,
+        ) {
+            let graph = editor.session.read(cx).overrides_key();
+            let view = studio_settings::StudioSettings::get(cx)
+                .view(&graph, id)
+                .cloned()
+                .expect("the view is saved");
+            (view.arrangement(), view.query)
+        }
+
+        /// Finding 1: the answer of another query, run in a view's tab, is not the view's. It
+        /// starts plain, its arrangement is never the view's, Save is refused and writes nothing,
+        /// the tab's mode is not named for the view, and the view's own arrangement is back
+        /// when its query is run again.
+        #[gpui::test]
+        async fn another_querys_answer_in_a_views_tab_is_not_the_views(cx: &mut TestAppContext) {
+            let (editor, cx) = scratch_with_answer(cx);
+            let arranged = studio_settings::Arrangement {
+                hidden: vec!["p.slug".into()],
+                ..Default::default()
+            };
+            editor.update(cx, |editor, cx| {
+                editor.set_arrangement(arranged.clone(), cx)
+            });
+            let id = become_saved_view(&editor, cx, "Names");
+            let before = editor.read_with(cx, |editor, cx| saved(editor, &id, cx));
+            editor.update_in(cx, |editor, window, cx| {
+                editor.cursor = NAMES.find("query other").unwrap();
+                show_answer(editor, cx);
+                assert!(
+                    editor.arrangement_in_use().is_plain(),
+                    "another query, plain"
+                );
+                assert_eq!(
+                    columns_shown(editor),
+                    ["p.slug"],
+                    "not the view's hidden column"
+                );
+                assert!(!editor.view_changed(cx), "nothing of the view changed");
+                // Sorted by a column of the other query's answer, then Save.
+                editor.set_arrangement(
+                    studio_settings::Arrangement {
+                        sort: Some(studio_settings::SavedSort {
+                            property: "p.slug".into(),
+                            descending: true,
+                        }),
+                        ..Default::default()
+                    },
+                    cx,
+                );
+                assert!(!editor.view_changed(cx), "the view is as saved");
+                editor.save_into_view(window, cx);
+                assert_eq!(saved(editor, &id, cx), before, "Save wrote nothing");
+                assert_ne!(
+                    Item::view_family(editor, cx).unwrap().to_string(),
+                    view_key(&id, None),
+                    "a mode chosen here is not the view's"
+                );
+            });
+            editor.update(cx, |editor, cx| {
+                editor.cursor = 0;
+                show_answer(editor, cx);
+                assert_eq!(
+                    editor.arrangement_in_use(),
+                    arranged,
+                    "the view's own, back"
+                );
+                assert_eq!(columns_shown(editor), ["p.name"]);
+                assert!(!editor.view_changed(cx));
+                assert_eq!(
+                    Item::view_family(editor, cx).unwrap().to_string(),
+                    view_key(&id, None)
+                );
+            });
+        }
+
+        const TWO_QUERIES: &str = "query all() { match { $p: Person } return { $p.slug, $p.name } }\n\
+                                   query named($name: String?) { match { $p: Person { name: $name } } \
+                                   return { $p.slug, $p.name } }\n";
+
+        /// A tab on a file with two queries, `all` and `named`, read and checked, and a saved
+        /// view of `named` that holds no value for `name`.
+        fn file_tab_with_view<'a>(
+            cx: &'a mut TestAppContext,
+            tag: &str,
+        ) -> (
+            Entity<QueryEditor>,
+            String,
+            std::path::PathBuf,
+            &'a mut gpui::VisualTestContext,
+        ) {
+            init(cx);
+            cx.update(|cx| {
+                studio_settings::init_test(cx);
+                studio_settings::keep_changes_in_memory(cx);
+            });
+            let (session, _) = served(cx, vec![schema_route(PEOPLE)]);
+            cx.run_until_parked();
+            let dir = scratch(tag);
+            let path = dir.join("people.gq");
+            std::fs::write(&path, TWO_QUERIES).unwrap();
+            let graph = session.read_with(cx, |session, _| session.overrides_key());
+            let file = path.to_string_lossy().into_owned();
+            let id = cx.update(|cx| {
+                let mut id = None;
+                studio_settings::update(cx, |settings| {
+                    id = settings.save_arranged_view(
+                        &graph,
+                        "Berlin",
+                        studio_settings::ViewQuery::file(file, "named"),
+                        studio_settings::Arrangement {
+                            hidden: vec!["p.slug".into()],
+                            ..Default::default()
+                        },
+                    );
+                });
+                id.expect("saved")
+            });
+            let tab_path = path.clone();
+            let (editor, cx) = cx.add_window_view(move |window, cx| {
+                QueryEditor::reading(1, session, tab_path, None, window, cx)
+            });
+            editor.update_in(cx, |editor, window, cx| {
+                assert!(editor.file_read(Some(TWO_QUERIES.into()), window, cx));
+            });
+            cx.executor().advance_clock(CHECK_DELAY * 2);
+            cx.run_until_parked();
+            (editor, id, dir, cx)
+        }
+
+        /// Finding 2: a tab that holds an answer and inputs of its own and takes a saved view
+        /// keeps none of them: the view starts empty, as saved, not changed.
+        #[gpui::test]
+        async fn a_tab_that_takes_a_view_keeps_nothing_it_held(cx: &mut TestAppContext) {
+            let (editor, id, dir, cx) = file_tab_with_view(cx, "takes-view");
+            editor.update_in(cx, |editor, window, cx| {
+                editor.cursor = TWO_QUERIES.find("query named").unwrap();
+                let mut paris = Map::new();
+                paris.insert("name".into(), json!("Paris"));
+                editor.fill_params(&paris, window, cx);
+                show_answer(editor, cx);
+                assert!(matches!(editor.output, Output::Rows(_)));
+                editor
+                    .show_view(id.clone(), "named".into(), Map::new(), false, window, cx)
+                    .unwrap();
+                assert!(
+                    matches!(editor.output, Output::Empty),
+                    "Paris's rows are gone"
+                );
+                assert_eq!(editor.params["name"].read(cx).text(cx), "", "and its value");
+                assert!(editor.view_values.is_empty());
+                assert!(!editor.view_changed(cx), "the view is as saved");
+                assert!(editor.selected.is_none());
+            });
+            std::fs::remove_dir_all(&dir).ok();
+        }
+
+        /// Finding 3: a scratch view whose tab holds two declarations is asked for its answer.
+        #[gpui::test]
+        async fn a_scratch_view_among_two_queries_gives_its_answer(cx: &mut TestAppContext) {
+            let (editor, cx) = scratch_with_answer(cx);
+            let _id = become_saved_view(&editor, cx, "Names");
+            editor.update_in(cx, |editor, window, cx| {
+                editor.output = Output::Empty;
+                editor.last_runs.clear();
+                editor.cursor = 0;
+                editor.show_answer_of_view(window, cx);
+            });
+            cx.executor().advance_clock(CHECK_DELAY * 2);
+            cx.run_until_parked();
+            editor.read_with(cx, |editor, _| {
+                assert!(editor.last_runs.contains_key("all"), "all was asked for");
+            });
+        }
+
+        /// Finding 4: Save in a scratch view's tab keeps the view; it writes no file and the
+        /// tab stays the view's.
+        #[gpui::test]
+        async fn save_in_a_scratch_views_tab_never_writes_a_file(cx: &mut TestAppContext) {
+            let (editor, cx) = scratch_with_answer(cx);
+            let id = become_saved_view(&editor, cx, "Names");
+            editor.update_in(cx, |editor, window, cx| {
+                let edited = NAMES.replace("$p.name }", "$p.name, $p.slug as again }");
+                editor.set_text(&edited, window, cx);
+                editor.cursor = 0;
+                show_answer(editor, cx);
+                editor.save_now(window, cx);
+            });
+            cx.run_until_parked();
+            editor.read_with(cx, |editor, cx| {
+                assert!(editor.path.is_none(), "no file was made");
+                assert_eq!(editor.view_id(), Some(id.as_str()), "still the view's tab");
+                assert_eq!(
+                    Item::dedupe_key(editor, cx).unwrap().to_string(),
+                    view_key(&id, None)
+                );
+                let (_, query) = saved(editor, &id, cx);
+                let Some(studio_settings::ViewSource::Inline(text)) = query.map(|q| q.source)
+                else {
+                    panic!("the view stays a scratch view")
+                };
+                assert!(
+                    text.contains("again"),
+                    "the view holds the edited query: {text}"
+                );
+                assert!(!editor.view_changed(cx));
+            });
+        }
+
+        /// Finding 5: asking for a view's answer with the cursor in another query runs the
+        /// view's query once and leaves nothing armed.
+        #[gpui::test]
+        async fn asking_for_a_views_answer_from_another_query_runs_it_once(
+            cx: &mut TestAppContext,
+        ) {
+            let (editor, id, dir, cx) = file_tab_with_view(cx, "ask-from-elsewhere");
+            editor.update_in(cx, |editor, window, cx| {
+                editor
+                    .show_view(id.clone(), "named".into(), Map::new(), false, window, cx)
+                    .unwrap();
+            });
+            cx.executor().advance_clock(CHECK_DELAY * 2);
+            cx.run_until_parked();
+            editor.update_in(cx, |editor, window, cx| {
+                let elsewhere = TWO_QUERIES.find("query all").unwrap();
+                editor.jump_to(elsewhere, window, cx);
+                editor.cursor = elsewhere;
+                editor.last_runs.clear();
+                editor.show_answer_of_view(window, cx);
+            });
+            cx.executor().advance_clock(CHECK_DELAY * 2);
+            cx.run_until_parked();
+            editor.read_with(cx, |editor, _| {
+                assert!(
+                    editor.last_runs.contains_key("named"),
+                    "the view's query ran"
+                );
+                assert!(!editor.last_runs.contains_key("all"), "and no other");
+                assert!(
+                    !editor.file_view.as_ref().unwrap().run,
+                    "nothing stays armed"
+                );
+            });
+            std::fs::remove_dir_all(&dir).ok();
+        }
+
+        /// Finding 6: when the tab cannot be prepared (a value that is not its type), a view is
+        /// not saved from an answer read with other values: it says so and writes nothing.
+        #[gpui::test]
+        async fn a_tab_that_cannot_be_prepared_saves_nothing(cx: &mut TestAppContext) {
+            const COUNTED: &str =
+                "query all($n: I64) {\n  match { $p: Person }\n  return { $p.slug, $p.name }\n}\n";
+            let (editor, cx) = scratch_tab(cx, COUNTED);
+            editor.update_in(cx, |editor, window, cx| {
+                let mut three = Map::new();
+                three.insert("n".into(), json!("3"));
+                editor.fill_params(&three, window, cx);
+                editor.cursor = 0;
+                show_answer(editor, cx);
+            });
+            let id = become_saved_view(&editor, cx, "Counted");
+            let before = editor.read_with(cx, |editor, cx| saved(editor, &id, cx));
+            editor.update_in(cx, |editor, window, cx| {
+                let edited = COUNTED.replace("$p.name }", "$p.name, $p.slug as again }");
+                editor.set_text(&edited, window, cx);
+                let mut bad = Map::new();
+                bad.insert("n".into(), json!("abc"));
+                editor.fill_params(&bad, window, cx);
+                assert!(editor.prepare(false, cx).is_err(), "abc is no I64");
+                assert!(
+                    editor.answer_differs_from_tab(cx).is_some(),
+                    "so it says so"
+                );
+                editor.save_into_view(window, cx);
+                assert_eq!(saved(editor, &id, cx), before, "nothing was saved");
             });
         }
     }

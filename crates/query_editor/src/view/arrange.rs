@@ -170,7 +170,7 @@ impl QueryEditor {
         change: impl FnOnce(&mut Arrangement, &[String]),
     ) {
         let names = self.column_names();
-        let mut arrangement = self.arrangement.clone();
+        let mut arrangement = self.arrangement_shown().clone();
         change(&mut arrangement, &names);
         self.set_arrangement(arrangement, cx);
     }
@@ -192,7 +192,7 @@ impl QueryEditor {
         if self.rows_limit().is_some() {
             return;
         }
-        let next = match &self.arrangement.sort {
+        let next = match &self.arrangement_shown().sort {
             Some(sort) if sort.property == property && !sort.descending => Some((property, true)),
             Some(sort) if sort.property == property => None,
             _ => Some((property, false)),
@@ -341,7 +341,7 @@ impl QueryEditor {
             .iter()
             .position(|at| rows.table.columns[*at] == name)?;
         let shown = rows.projection.columns.len();
-        let arrangement = &self.arrangement;
+        let arrangement = self.arrangement_shown();
         let whole = self.rows_limit().is_none();
         let grouped = arrangement.group_by.as_deref() == Some(name);
         Some(studio_ui::ds::ColumnMenu {
@@ -404,7 +404,7 @@ impl QueryEditor {
         let at = *rows.projection.columns.get(place)?;
         let name = rows.table.columns[at].clone();
         let sorted = self
-            .arrangement
+            .arrangement_shown()
             .sort
             .as_ref()
             .filter(|sort| rows.projection.sorted && sort.property == name)
@@ -558,7 +558,7 @@ impl QueryEditor {
         if self.refuse_rows(window, cx) {
             return;
         }
-        let Some(filter) = self.arrangement.filters.get(index).cloned() else {
+        let Some(filter) = self.arrangement_shown().filters.get(index).cloned() else {
             return;
         };
         let Some(op) = Op::from_key(&filter.op) else {
@@ -718,7 +718,7 @@ impl QueryEditor {
                 let tab = tab.read(cx);
                 let names = tab.column_names();
                 let shown = tab.shown_count();
-                let arrangement = &tab.arrangement;
+                let arrangement = tab.arrangement_shown();
                 studio_ui::ds::ColumnsState {
                     choices: saved_order(&names, arrangement)
                         .into_iter()
@@ -756,7 +756,7 @@ impl QueryEditor {
             .map(|name| (name.clone(), name))
             .collect();
         let current = self
-            .arrangement
+            .arrangement_shown()
             .sort
             .as_ref()
             .map(|sort| (sort.property.clone(), sort.descending));
@@ -789,7 +789,7 @@ impl QueryEditor {
             .into_iter()
             .map(|name| (name.clone(), name))
             .collect();
-        let current = self.arrangement.group_by.clone();
+        let current = self.arrangement_shown().group_by.clone();
         let tab = cx.entity().downgrade();
         let set: studio_ui::ds::SetGroup = Rc::new(move |column, cx| {
             tab.update(cx, |tab, cx| tab.set_group(column, cx)).ok();
@@ -820,7 +820,7 @@ impl QueryEditor {
             studio_ui::ds::FiltersControl {
                 prefix: "",
                 disabled: limit.is_some(),
-                count: self.arrangement.filters.len(),
+                count: self.arrangement_shown().filters.len(),
                 compact: self.arrange_compact(),
                 clear: "Clear the filters",
             },
@@ -1035,7 +1035,7 @@ impl QueryEditor {
         } else {
             studio_ui::plural(projection.total, "row", "rows")
         };
-        let unsaved = !self.arrangement.is_plain()
+        let unsaved = !self.arrangement_shown().is_plain()
             && self
                 .stored
                 .as_ref()
@@ -1070,7 +1070,7 @@ impl QueryEditor {
             .collect();
         let draft = self.arrange_ui.draft.as_ref();
         let editing = draft.and_then(|draft| draft.replacing);
-        let filters = &self.arrangement.filters;
+        let filters = &self.arrangement_shown().filters;
         let filter_bar =
             (!filters.is_empty() || draft.is_some() || !issues.is_empty()).then(|| {
                 let mut bar = h_flex()
