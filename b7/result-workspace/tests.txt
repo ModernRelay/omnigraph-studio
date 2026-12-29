@@ -1,0 +1,85 @@
+== cargo fmt --all --check
+exit 0
+== cargo clippy --workspace --all-targets -- -D warnings
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 45.08s
+== python3 script/check-layers.py
+layers ok: 24 crates
+exit 0
+== python3 script/check-design-tokens.py
+design tokens ok
+exit 0
+== python3 script/check-brand.py
+brand ok: 595 files
+exit 0
+== python3 script/check-pins.py
+exit 0
+== python3 script/check-zed-pin.py
+zed pin ok: v1.33.0 (3b41dc26161f), one gpui, from https://github.com/zed-industries/gpui at 72729192efec (checked against Zed's Cargo.toml at 3b41dc26161f)
+exit 0
+== python3 script/check-compat-docs.py
+exit 0
+== python3 script/check-direct-writes.py
+exit 0
+== cargo deny check
+advisories ok, bans ok, licenses ok, sources ok
+== cargo test --workspace
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 70 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.42s
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 100 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.26s
+test result: ok. 81 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.35s
+test result: ok. 66 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.16s
+test result: ok. 342 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 10.66s
+test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 72 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.40s
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.28s
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result_workspace::tests::an_answer_is_arranged_by_whose_it_is ... ok
+test result_workspace::tests::a_tab_without_a_view_arranges_the_query_it_read ... ok
+test result_workspace::tests::an_answer_can_be_handed_to_another_tab_whole ... ok
+test result_workspace::tests::an_ask_that_no_longer_matches_is_dropped_not_kept ... ok
+test results::tests::a_column_without_a_type_is_iconed_by_its_first_value ... ok
+test results::tests::a_header_reserves_the_room_of_its_icon ... ok
+test results::tests::a_chosen_column_names_a_linked_key_and_the_key_is_the_fallback ... ok
+test results::tests::a_known_type_gives_the_icon_before_the_values_do ... ok
+test results::tests::a_diff_continues_at_its_next_page ... ok
+test results::tests::a_result_columns_icon_is_its_propertys_icon ... ok
+test results::tests::column_widths_follow_content_within_bounds ... ok
+test results::tests::a_ranked_read_says_how_it_ranked ... ok
+test results::tests::copied_cells_are_plain_text ... ok
+test results::tests::a_suggested_edit_lands_in_the_editors_text ... ok
+test results::tests::icons_and_alignment_are_observed_once_with_the_table ... ok
+test results::tests::a_whole_node_column_and_a_linked_key_are_one_node ... ok
+test results::tests::node_columns_become_a_graph_of_distinct_nodes_linked_by_row ... ok
+test results::tests::linked_key_columns_name_the_nodes_of_a_result ... ok
+test results::tests::details_read_as_facts ... ok
+test results::tests::server_positions_map_back_into_the_editor ... ok
+test results::tests::small_formats ... ok
+test results::tests::plans_become_an_indented_list_under_tree_headers ... ok
+test results::tests::tables_fill_missing_cells_and_take_types_by_name ... ok
+test results::tests::write_effects_say_what_moved ... ok
+test result: ok. 122 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.68s
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.16s
+test result: ok. 101 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 1.54s
+test result: ok. 95 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.52s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 53 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.21s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 105 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s
+test install::tests::a_bundle_in_a_folder_the_person_cannot_write_is_not_replaced ... FAILED
+thread 'install::tests::a_bundle_in_a_folder_the_person_cannot_write_is_not_replaced' (55907) panicked at crates/studio_update/src/install.rs:369:9:
+test result: FAILED. 62 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+== cargo test --workspace --no-fail-fast (53 crates' suites ok)
+test install::tests::a_bundle_in_a_folder_the_person_cannot_write_is_not_replaced ... FAILED
+thread 'install::tests::a_bundle_in_a_folder_the_person_cannot_write_is_not_replaced' (64418) panicked at crates/studio_update/src/install.rs:369:9:
+test result: FAILED. 62 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+test persistence::tests::a_state_write_that_failed_is_remembered_until_one_lands ... FAILED
+thread 'persistence::tests::a_state_write_that_failed_is_remembered_until_one_lands' (64511) panicked at crates/studio_workspace/src/persistence.rs:570:9:
+test result: FAILED. 107 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.37s
+NOTE: the two failures above (studio_update install, studio_workspace persistence) are permission tests that fail when run as root; both fail identically on 965da2bd without this change.
+== wasm check: cargo check --target wasm32-unknown-unknown ... fails building const-random in this environment (not touched by this change); not verified here.
