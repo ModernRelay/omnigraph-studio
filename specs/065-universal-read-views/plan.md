@@ -1,6 +1,6 @@
 # 065: Every read with rows is a view of its answer
 
-Status: built 2026-12-28; its tab-versus-answer rules are fixed by [066](../066-view-answer-scope/plan.md) (branch `feat/stored-workflows-b7`, with [060](../060-stored-workflows/plan.md), [061](../061-views-and-result-modes/plan.md) and [063](../063-view-arrangement/plan.md))
+Status: built 2026-12-28; its tab-versus-answer rules and its file tabs are changed by [066](../066-view-answer-scope/plan.md) (branch `feat/stored-workflows-b7`, with [060](../060-stored-workflows/plan.md), [061](../061-views-and-result-modes/plan.md) and [063](../063-view-arrangement/plan.md))
 
 ## Problem
 
@@ -37,7 +37,7 @@ the source by exactly one of:
 | Source | Fields | Tab | Tab key |
 |---|---|---|---|
 | a stored question | `stored` | the question's own tab, as a view | `view:<id>` |
-| a query of a `.gq` file | `file`, `name` | the file's tab, showing the view | the file's key |
+| a query of a `.gq` file | `file`, `name` | a tab of its own that reads the file ([066](../066-view-answer-scope/plan.md)) | `view:<id>` |
 | a query written in a scratch tab | `text`, `name` | a scratch tab, no file | `view:<id>` |
 
 `ViewQuery` holds one typed `ViewSource` (`Stored(name)`, `File(path)`, `Inline(text)`) beside the
@@ -63,13 +63,13 @@ output is rows. What stayed stored-only is only what is *about* the catalog: Lin
 question's key columns, so another read's "no nodes" hint says only to return whole nodes), and the
 place in branch review.
 
-### A file's tab shows one view at a time
+### A file's views are tabs of their own (amended by 066)
 
-Views of one file share its tab. A tab only takes a view of **its** file (`view_of_file` checks the
-path, on open and on restore). Showing the view already shown changes nothing (the person's unsaved
-changes stay). Showing another view needs the one shown to be unchanged, and then nothing of it stays:
-its answer, selection, values and arrangement are cleared and the next view's are loaded; with unsaved
-changes it refuses and says to save or revert first.
+This spec first had views of one file share the file's tab, one at a time. [066](../066-view-answer-scope/plan.md)
+replaced that: each view is its own tab, `view:<id>`, made as the view before its file is read, so
+several views of one file are open at once beside the file's own tab, each with its answer,
+arrangement and text. `view_of_file` still checks that a view is of the file it opens (a view of
+another file opens nothing); showing the view a tab already is changes nothing.
 
 ### What a view of a scratch read holds
 
@@ -149,9 +149,7 @@ stored question's.
   empty and half-named records are unusable and written back unchanged without costing other
   settings), `type_table` (origins; only a stored query is gone), `studio` window test (one read,
   of the saved text, on the branch shown, after a click and a double click; restore reads none;
-  a write or two-source view opens nothing), `query_editor` (two views of one file: refusal with
-  unsaved changes, a clean switch leaves no answer, values or arrangement, a view of another file is
-  not shown; modes hint without Link nodes).
+  a write or two-source view opens nothing), `query_editor` (see 066 for two views of one file; modes hint without Link nodes).
 - 2026-12-28: `cargo test` for `gq_language` (`single_read`: reads, comments, two queries, writes,
   statements, explain, missing name), `studio_settings` (a view holding its text, serialisation, copy keeps source,
   arrangement and mode), `query_editor` (a scratch answer arranges; another query starts plain; a scratch read is

@@ -1600,6 +1600,9 @@ pub mod query {
             /// Show every row and every column of a stored question's answer, as the question
             /// returns them; a saved view keeps its arrangement until it is saved again.
             ResetArrangement: person(Window),
+            /// Show or hide the query a saved view of a file's query or a scratch query runs, to
+            /// edit it; the view opens with its answer first.
+            ToggleSource: person(Window),
         ]
     );
 }

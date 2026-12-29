@@ -10,6 +10,7 @@ mod completion;
 mod hover;
 mod name_view;
 mod queries_panel;
+mod result_workspace;
 mod results;
 mod row_note;
 mod schema_view;
@@ -68,6 +69,81 @@ fn open_file(
     if !opened {
         return Some(editor);
     }
+    read_into(&editor, path, window, cx);
+    Some(editor)
+}
+
+/// Opens the saved view `id` of a query of the file `path` in a tab of its own, keyed
+/// `view:<id>` as a stored question's and a scratch query's views are (spec 066), or shows the
+/// one open. Several views of one file are several tabs, each with its own answer, arrangement
+/// and values, beside the file's own tab; each reads the file itself, and a change to it made in
+/// one is told to the others as a file changed on disk is. The view's answer runs only when
+/// asked for (`run`); `answer` is one handed over by the tab the view was saved from, shown as it
+/// is. A view that is not of this file opens nothing and says so.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn open_file_view(
+    workspace: &mut Workspace,
+    path: PathBuf,
+    id: &str,
+    draft: Option<view::Draft>,
+    preview: bool,
+    run: bool,
+    answer: Option<result_workspace::ResultWorkspace>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> Option<Entity<QueryEditor>> {
+    let session = workspace.session().cloned()?;
+    let Some((id, query)) = view_of_file(&session, id, &path, cx) else {
+        workspace.show_toast(
+            ToastKind::Error,
+            "That view is not a view of this file's query.",
+            cx,
+        );
+        return None;
+    };
+    let number = view::next_number();
+    let mut opened = false;
+    let tab_path = path.clone();
+    let editor = workspace.open_item_with(
+        view::view_key(&id, None),
+        preview,
+        window,
+        cx,
+        |window, cx| {
+            opened = true;
+            QueryEditor::reading(number, session, tab_path, draft, window, cx)
+        },
+    )?;
+    if !opened {
+        // A tab already open keeps what it shows, saved or not; the answer is asked for only
+        // when the person did.
+        if run {
+            editor.update(cx, |editor, cx| editor.show_answer_of_view(window, cx));
+        }
+        return Some(editor);
+    }
+    // The tab is the view's from the start, before its file is read: the key it opened under
+    // is the view's, and so is every later state (spec 066).
+    editor.update(cx, |editor, cx| {
+        editor
+            .show_view(id, query.name, query.params, run, window, cx)
+            .ok();
+        if let Some(answer) = answer {
+            editor.adopt_answer(answer, cx);
+        }
+    });
+    read_into(&editor, path, window, cx);
+    Some(editor)
+}
+
+/// Reads the file `path` off the main thread into the tab just made for it, which says it is
+/// reading until the text is in; a file that cannot be read closes the tab and says so.
+fn read_into(
+    editor: &Entity<QueryEditor>,
+    path: PathBuf,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
     let read = {
         let path = path.clone();
         cx.background_spawn(async move { crate::view::read_text_file(&path) })
@@ -100,7 +176,6 @@ fn open_file(
             .ok();
     })
     .detach();
-    Some(editor)
 }
 
 /// What opens a stored query's tab (spec 007, 024, 060).
@@ -347,6 +422,8 @@ pub fn init(cx: &mut App) {
             .and_then(|commit| commit.as_str())
             .map(str::to_owned);
         let widths = saved_widths(data);
+        // Edit source was open when the tab was remembered (spec 066).
+        let source = data.get("source").and_then(Value::as_bool).unwrap_or(false);
         if let Some(path) = data.get("path").and_then(|path| path.as_str()) {
             // A file tab keeps its text with the hash of the file's text it was typed over,
             // and says whether it was the file's (`saved`): that is shown only when the file
@@ -360,22 +437,32 @@ pub fn init(cx: &mut App) {
                     .map(str::to_owned),
                 saved: data.get("saved").and_then(Value::as_bool).unwrap_or(false),
             });
-            // The view it showed comes back with it, not run until asked (spec 024).
-            let view = data.get("view").and_then(Value::as_str).and_then(|id| {
-                view_of_file(workspace.session()?, id, std::path::Path::new(path), cx)
-            });
-            if let Some(editor) =
-                open_file(workspace, PathBuf::from(path), draft, false, window, cx)
-            {
+            // A view's tab comes back as it, keyed by the view and not run until asked (spec 024,
+            // 066); the view deleted or moved since leaves the file's own tab.
+            let view = data
+                .get("view")
+                .and_then(Value::as_str)
+                .filter(|id| view_of_file(&session, id, std::path::Path::new(path), cx).is_some());
+            let editor = match view {
+                Some(id) => open_file_view(
+                    workspace,
+                    PathBuf::from(path),
+                    id,
+                    draft,
+                    false,
+                    false,
+                    None,
+                    window,
+                    cx,
+                ),
+                None => open_file(workspace, PathBuf::from(path), draft, false, window, cx),
+            };
+            if let Some(editor) = editor {
                 editor.update(cx, |editor, cx| {
                     editor.set_column_widths(widths);
+                    editor.set_source_shown(source);
                     if let Some(commit) = at_commit {
                         editor.pin_to(commit, cx);
-                    }
-                    if let Some((id, query)) = view {
-                        editor
-                            .show_view(id, query.name, query.params, false, window, cx)
-                            .ok();
                     }
                 });
             }
@@ -407,7 +494,8 @@ pub fn init(cx: &mut App) {
             editor.update(cx, |editor, cx| {
                 editor
                     .show_view(id, query.name, query.params, false, window, cx)
-                    .ok()
+                    .ok();
+                editor.set_source_shown(source);
             });
         }
     });
@@ -467,41 +555,31 @@ pub fn init(cx: &mut App) {
         workspace.register_action(|workspace, action: &OpenQueryFile, window, cx| {
             match &action.path {
                 Some(path) => {
-                    let editor = open_file(
-                        workspace,
-                        PathBuf::from(path),
-                        None,
-                        action.preview,
-                        window,
-                        cx,
-                    );
-                    // A view of one of its queries (spec 024): shown and run with its values,
-                    // when it is a view of this file.
-                    if let (Some(editor), Some(id)) = (editor, &action.view)
-                        && let Some(session) = workspace.session().cloned()
-                    {
-                        match view_of_file(&session, id, std::path::Path::new(path), cx) {
-                            Some((id, query)) => {
-                                let shown = editor.update(cx, |editor, cx| {
-                                    editor.show_view(
-                                        id,
-                                        query.name,
-                                        query.params,
-                                        action.run,
-                                        window,
-                                        cx,
-                                    )
-                                });
-                                if let Err(why) = shown {
-                                    workspace.show_toast(ToastKind::Info, why, cx);
-                                }
-                            }
-                            None => workspace.show_toast(
-                                ToastKind::Error,
-                                "That view is not a view of this file's query, so the file is \
-                                 shown as it is.",
+                    // A view of one of its queries (spec 024) opens in its own tab, shown and
+                    // run with its values when asked (spec 066); a file alone opens as the file.
+                    match &action.view {
+                        Some(id) => {
+                            open_file_view(
+                                workspace,
+                                PathBuf::from(path),
+                                id,
+                                None,
+                                action.preview,
+                                action.run,
+                                None,
+                                window,
                                 cx,
-                            ),
+                            );
+                        }
+                        None => {
+                            open_file(
+                                workspace,
+                                PathBuf::from(path),
+                                None,
+                                action.preview,
+                                window,
+                                cx,
+                            );
                         }
                     }
                 }

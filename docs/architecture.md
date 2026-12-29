@@ -116,7 +116,7 @@ holds it, and sends the insert bound to the commit that read was answered at (sp
   query tab, its tree and its canvas (spec 061); a saved view remembers the mode it was last shown
   in. Any read with rows, whether a stored question, a file's query or one written in a scratch tab,
   is arranged (Columns, Sort, Group, Filters), switched between modes and kept as a view the same
-  way, the view holding its source, values, arrangement and mode (spec 065). A view's arrangement, Save and mode belong to the answer of its own query: another query run in the same tab is a result of its own (spec 066).
+  way, the view holding its source, values, arrangement and mode (spec 065). A tab keeps what it shows in a `ResultWorkspace` (`query_editor::result_workspace`, spec 066): the answer with the exact read that made it, the selection, one presentation that says whose an answer is and how it is arranged, and what is asked to run. A saved view's arrangement, Save and mode belong to the answer of its own query; another query run in the same tab is a result of its own. Every saved view is its own tab, `view:<id>`, whatever its source, and a file's views and the file open side by side; a view of text opens with its answer first and Edit source shows the query.
 - Status bar, after Zed's: the sidebar toggle, the left dock's panel buttons (one carries a
   dot while its panel asks for attention: the Branches panel's while the graph has a branch
   besides main), the tab's few facts, running work, a keyboard button listing the tab's keys,

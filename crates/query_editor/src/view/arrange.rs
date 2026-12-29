@@ -103,10 +103,7 @@ fn keep_unknown(order: &mut Vec<String>, names: &[String], saved: &[String]) {
 
 impl QueryEditor {
     fn answer(&self) -> Option<&RowsOutput> {
-        match &self.output {
-            Output::Rows(rows) => Some(rows),
-            _ => None,
-        }
+        self.ws.rows()
     }
 
     /// Why this answer's rows cannot be filtered, ordered or grouped, when it is not every row
@@ -441,6 +438,7 @@ impl QueryEditor {
         };
         // On the selected column when it is shown, else the first one shown.
         let at = self
+            .ws
             .selected
             .map(|(_, column)| column)
             .filter(|column| rows.projection.shows_column(*column))

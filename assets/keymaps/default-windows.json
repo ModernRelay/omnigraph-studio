@@ -417,6 +417,7 @@
       "ctrl-alt-l": "studio_query::LinkNodes",
       "ctrl-alt-e": "studio_query::ToggleReviewView",
       "ctrl-alt-shift-a": "studio_query::ResetArrangement",
+      "ctrl-alt-y": "studio_query::ToggleSource",
       "ctrl-alt-n": "studio_query::NextPage"
     }
   },
