@@ -1,0 +1,50 @@
+== cargo fmt --all --check
+exit 0
+== python3 script/check-layers.py
+layers ok: 24 crates
+exit 0
+== python3 script/check-design-tokens.py
+design tokens ok
+exit 0
+== python3 script/check-brand.py
+brand ok: 594 files
+exit 0
+== python3 script/check-pins.py
+exit 0
+== python3 script/check-compat-docs.py
+exit 0
+== cargo clippy --workspace --all-targets -- -D warnings: Finished, no errors (manifest warnings only, as at 536035dc)
+== cargo test -p query_editor -p studio
+test results::tests::a_column_without_a_type_is_iconed_by_its_first_value ... ok
+test results::tests::a_header_reserves_the_room_of_its_icon ... ok
+test results::tests::a_chosen_column_names_a_linked_key_and_the_key_is_the_fallback ... ok
+test results::tests::a_known_type_gives_the_icon_before_the_values_do ... ok
+test results::tests::a_ranked_read_says_how_it_ranked ... ok
+test results::tests::a_diff_continues_at_its_next_page ... ok
+test results::tests::a_result_columns_icon_is_its_propertys_icon ... ok
+test results::tests::a_suggested_edit_lands_in_the_editors_text ... ok
+test results::tests::column_widths_follow_content_within_bounds ... ok
+test results::tests::a_whole_node_column_and_a_linked_key_are_one_node ... ok
+test results::tests::copied_cells_are_plain_text ... ok
+test results::tests::icons_and_alignment_are_observed_once_with_the_table ... ok
+test results::tests::details_read_as_facts ... ok
+test results::tests::server_positions_map_back_into_the_editor ... ok
+test results::tests::plans_become_an_indented_list_under_tree_headers ... ok
+test results::tests::linked_key_columns_name_the_nodes_of_a_result ... ok
+test results::tests::node_columns_become_a_graph_of_distinct_nodes_linked_by_row ... ok
+test results::tests::tables_fill_missing_cells_and_take_types_by_name ... ok
+test results::tests::small_formats ... ok
+test results::tests::write_effects_say_what_moved ... ok
+test result: ok. 113 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.67s
+test result: ok. 95 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.57s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+== the six regression tests (red at 536035dc, green now)
+test view::tests::views::a_tab_that_takes_a_view_keeps_nothing_it_held ... ok
+test view::tests::views::another_querys_answer_in_a_views_tab_is_not_the_views ... ok
+test view::tests::views::save_in_a_scratch_views_tab_never_writes_a_file ... ok
+test view::tests::views::a_scratch_view_among_two_queries_gives_its_answer ... ok
+test view::tests::views::a_tab_that_cannot_be_prepared_saves_nothing ... ok
+test view::tests::views::asking_for_a_views_answer_from_another_query_runs_it_once ... ok
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 107 filtered out; finished in 0.90s
