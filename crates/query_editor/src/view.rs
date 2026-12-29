@@ -58,7 +58,7 @@ mod arrange;
 use crate::analysis::Analysis;
 use crate::completion::GqCompletionProvider;
 use crate::result_workspace::{
-    Answer, AnswerKey, Ask, Asked, BuiltRows, Failure, GraphKey, Output, Picked, PlanOutput,
+    Answer, AnswerKey, Ask, Asked, Bound, BuiltRows, Failure, GraphKey, Output, Picked, PlanOutput,
     Presentation, RanFrom, ReadAt, ReadContext, ResultWorkspace, RowsOutput, WriteResult,
 };
 use crate::results::{
@@ -2089,6 +2089,7 @@ impl QueryEditor {
         self.sync_server_fix(cx);
         self.schedule_check(window, cx);
         self.cursor_moved(window, cx);
+        self.guard_ask(cx);
     }
 
     fn cursor_moved(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2101,6 +2102,7 @@ impl QueryEditor {
             .head()
             .to_offset(&snapshot)
             .0;
+        self.guard_ask(cx);
         self.sync_params(window, cx);
         // A problem chosen by the keyboard or a click is let go once the cursor leaves it, or
         // moves at all when the problem has no place in the text.
@@ -2592,6 +2594,7 @@ impl QueryEditor {
                 query: view.name.clone(),
             },
             context: self.read_context(cx),
+            bound: None,
         };
         self.ws.execution.ask(ask);
     }
@@ -2630,9 +2633,54 @@ impl QueryEditor {
             return;
         };
         let start = declaration.range.start;
+        let range = declaration.range.clone();
         self.jump_to(start, window, cx);
         self.cursor = start;
+        // A view's ask is for this draft and this declaration, as the person left the inputs:
+        // anything after it that moves off them takes the ask back (`guard_ask`).
+        let params = self.param_texts(cx);
+        self.ws.execution.bind_ask(Bound {
+            text: source.into(),
+            range,
+            params,
+        });
         self.schedule_check(window, cx);
+    }
+
+    /// A parameter input was edited: an input the ask was not bound with, or one that no longer
+    /// holds its text, is the person's, and the ask is taken back.
+    fn param_edited(&mut self, name: &str, cx: &App) {
+        let text = self.params.get(name).map(|input| input.read(cx).text(cx));
+        self.ws.execution.held_ask(|ask| {
+            ask.bound
+                .as_ref()
+                .is_none_or(|bound| bound.params.get(name) == text.as_ref())
+        });
+    }
+
+    /// Each parameter input's text.
+    fn param_texts(&self, cx: &App) -> BTreeMap<String, String> {
+        self.params
+            .iter()
+            .map(|(name, input)| (name.clone(), input.read(cx).text(cx)))
+            .collect()
+    }
+
+    /// Takes back a bound ask the tab no longer is: the text is not the draft it was made
+    /// against, the cursor is outside its declaration, or an input changed. Called at every
+    /// edit and cursor move, so a change undone before the check still cancels.
+    fn guard_ask(&mut self, cx: &App) {
+        let Some(bound) = self.ws.execution.bound().cloned() else {
+            return;
+        };
+        let params = self.param_texts(cx);
+        let holds = self.holds_text(&bound.text, cx)
+            && (bound.range.start..=bound.range.end).contains(&self.cursor)
+            && bound
+                .params
+                .iter()
+                .all(|(name, text)| params.get(name) == Some(text));
+        self.ws.execution.held_ask(|_| holds);
     }
 
     /// After a check: the view's answer, when asked for, runs once the tab is still as it was
@@ -2651,7 +2699,13 @@ impl QueryEditor {
             matches!(&ask.what, Asked::View { id: asked, .. } if *asked == id)
                 && ask.context == context
         });
-        if held.is_none() || self.current_query().map(|(name, _)| name) != Some(name.as_str()) {
+        // An ask not yet bound waits for the text; one bound runs only on its own draft.
+        let Some(bound) = held.and_then(|ask| ask.bound) else {
+            return;
+        };
+        if !self.holds_text(&bound.text, cx)
+            || self.current_query().map(|(name, _)| name) != Some(name.as_str())
+        {
             return;
         }
         self.ws.execution.take_ask();
@@ -3216,12 +3270,16 @@ impl QueryEditor {
                 .map(|value| gq_language::input::edit_text(&value));
             let input = param_input(placeholder, text, window, cx);
             // A view's tab says when its values differ from the view's.
-            self._subscriptions
-                .push(cx.subscribe(&input, |this, _, event: &EditorEvent, cx| {
+            let key = param.name.clone();
+            self._subscriptions.push(cx.subscribe(
+                &input,
+                move |this, _, event: &EditorEvent, cx| {
                     if let EditorEvent::BufferEdited = event {
+                        this.param_edited(&key, cx);
                         this.note_view_changed(cx);
                     }
-                }));
+                },
+            ));
             self.params.insert(param.name, input);
         }
     }
@@ -3292,6 +3350,7 @@ impl QueryEditor {
             let ask = Ask {
                 what: Asked::Stored(stored.entry.name.clone()),
                 context: self.read_context(cx),
+                bound: None,
             };
             self.ws.execution.ask(ask);
         }
@@ -3524,12 +3583,16 @@ impl QueryEditor {
                 .map(|value| gq_language::input::edit_text(&value));
             let input = param_input(placeholder, text, window, cx);
             // A view's tab says when its values differ from the view's.
-            self._subscriptions
-                .push(cx.subscribe(&input, |this, _, event: &EditorEvent, cx| {
+            let key = name.clone();
+            self._subscriptions.push(cx.subscribe(
+                &input,
+                move |this, _, event: &EditorEvent, cx| {
                     if let EditorEvent::BufferEdited = event {
+                        this.param_edited(&key, cx);
                         this.note_view_changed(cx);
                     }
-                }));
+                },
+            ));
             self.params.insert(name, input);
         }
     }
@@ -12566,6 +12629,122 @@ mod tests {
                 assert!(editor.ws.execution.asked().is_none(), "nothing stays armed");
             });
             std::fs::remove_dir_all(&dir).ok();
+        }
+
+        /// An ask is for the draft and declaration it was made against: what the person does
+        /// before the check, then undoes, still takes it back, and the check runs nothing.
+        async fn ask_then_disturb(
+            cx: &mut TestAppContext,
+            name: &str,
+            disturb: impl Fn(&mut QueryEditor, &mut Window, &mut Context<QueryEditor>),
+        ) {
+            let (editor, id, dir, cx) = file_tab_with_view(cx, name);
+            editor.update_in(cx, |editor, window, cx| {
+                editor
+                    .show_view(id.clone(), "named".into(), Map::new(), false, window, cx)
+                    .unwrap();
+            });
+            cx.executor().advance_clock(CHECK_DELAY * 2);
+            cx.run_until_parked();
+            editor.update_in(cx, |editor, window, cx| {
+                editor.last_runs.clear();
+                editor.show_answer_of_view(window, cx);
+                assert!(editor.ws.execution.asked().is_some(), "the ask is made");
+            });
+            cx.run_until_parked();
+            editor.update_in(cx, |editor, window, cx| disturb(editor, window, cx));
+            cx.run_until_parked();
+            cx.executor().advance_clock(CHECK_DELAY * 2);
+            cx.run_until_parked();
+            editor.read_with(cx, |editor, _| {
+                assert!(editor.last_runs.is_empty(), "nothing ran");
+                assert!(
+                    editor.ws.execution.asked().is_none(),
+                    "and nothing is armed"
+                );
+            });
+            std::fs::remove_dir_all(&dir).ok();
+        }
+
+        #[gpui::test]
+        async fn an_ask_is_dropped_when_the_cursor_moves_away_before_the_check(
+            cx: &mut TestAppContext,
+        ) {
+            ask_then_disturb(cx, "ask-move-away", |editor, window, cx| {
+                // Away: the cursor-moved event is delivered, then the person moves back (below).
+                editor.jump_to(TWO_QUERIES.find("query all").unwrap(), window, cx);
+            })
+            .await;
+        }
+
+        #[gpui::test]
+        async fn an_ask_is_dropped_when_the_cursor_moves_away_and_the_check_finds_it_back(
+            cx: &mut TestAppContext,
+        ) {
+            let (editor, id, dir, cx) = file_tab_with_view(cx, "ask-move-and-back");
+            editor.update_in(cx, |editor, window, cx| {
+                editor
+                    .show_view(id.clone(), "named".into(), Map::new(), false, window, cx)
+                    .unwrap();
+            });
+            cx.executor().advance_clock(CHECK_DELAY * 2);
+            cx.run_until_parked();
+            let (away, back) = (
+                TWO_QUERIES.find("query all").unwrap(),
+                TWO_QUERIES.find("query named").unwrap(),
+            );
+            editor.update_in(cx, |editor, window, cx| {
+                editor.last_runs.clear();
+                editor.show_answer_of_view(window, cx);
+            });
+            cx.run_until_parked();
+            editor.update_in(cx, |editor, window, cx| editor.jump_to(away, window, cx));
+            cx.run_until_parked();
+            editor.update_in(cx, |editor, window, cx| editor.jump_to(back, window, cx));
+            cx.run_until_parked();
+            cx.executor().advance_clock(CHECK_DELAY * 2);
+            cx.run_until_parked();
+            editor.read_with(cx, |editor, _| {
+                assert!(
+                    editor.last_runs.is_empty(),
+                    "moving off the query took it back"
+                );
+                assert!(editor.ws.execution.asked().is_none());
+            });
+            std::fs::remove_dir_all(&dir).ok();
+        }
+
+        #[gpui::test]
+        async fn an_ask_is_dropped_when_the_person_types_then_undoes_before_the_check(
+            cx: &mut TestAppContext,
+        ) {
+            ask_then_disturb(cx, "ask-type-undo", |editor, window, cx| {
+                editor.set_text(&format!("{TWO_QUERIES} "), window, cx);
+                editor.set_text(TWO_QUERIES, window, cx);
+            })
+            .await;
+        }
+
+        #[gpui::test]
+        async fn an_ask_is_dropped_when_a_same_named_query_changes_before_the_check(
+            cx: &mut TestAppContext,
+        ) {
+            ask_then_disturb(cx, "ask-same-name", |editor, window, cx| {
+                let changed = TWO_QUERIES.replacen("query named", "query named ", 1);
+                editor.set_text(&changed, window, cx);
+            })
+            .await;
+        }
+
+        #[gpui::test]
+        async fn an_ask_is_dropped_when_a_parameter_is_typed_before_the_check(
+            cx: &mut TestAppContext,
+        ) {
+            ask_then_disturb(cx, "ask-param", |editor, window, cx| {
+                let input = editor.params["name"].clone();
+                input.update(cx, |input, cx| input.set_text("Paris", window, cx));
+            })
+            .await;
         }
 
         /// Finding 6: when the tab cannot be prepared (a value that is not its type), a view is

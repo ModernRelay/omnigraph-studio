@@ -532,6 +532,20 @@ impl Presentation {
 pub(crate) struct Ask {
     pub(crate) what: Asked,
     pub(crate) context: ReadContext,
+    /// The exact draft and declaration the ask is for, once the tab's text is in. An ask with
+    /// none never runs; one whose draft, cursor or inputs move off it is dropped.
+    pub(crate) bound: Option<Bound>,
+}
+
+/// What a view's ask was made against: the draft, the declaration in it and the parameter
+/// inputs, as they stood when the text was in and the cursor sent to the query.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Bound {
+    pub(crate) text: Arc<str>,
+    /// The declaration's bytes in `text`; the cursor stays within.
+    pub(crate) range: std::ops::Range<usize>,
+    /// Each parameter input's text.
+    pub(crate) params: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -598,6 +612,21 @@ impl Execution {
                 None
             }
             _ => None,
+        }
+    }
+
+    /// What the held ask is bound to, if it is.
+    pub(crate) fn bound(&self) -> Option<&Bound> {
+        match self {
+            Execution::Asked(ask) => ask.bound.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// Binds a held view ask to `bound`, replacing an earlier binding.
+    pub(crate) fn bind_ask(&mut self, bound: Bound) {
+        if let Execution::Asked(ask) = self {
+            ask.bound = Some(bound);
         }
     }
 
@@ -854,6 +883,7 @@ mod tests {
                 query: "all".into(),
             },
             context: context(branch),
+            bound: None,
         }
     }
 
