@@ -3405,6 +3405,21 @@ mod tests {
             )
         });
         assert!(served, "the environment's graph is selected, to open");
+        // Its menu has Copy address and no Hide, Pin or Rename: it is the session's, so a
+        // hiding kept for it would outlive it.
+        let at = palette.read_with(cx, |palette, _| palette.selected);
+        menu_pick(&palette, at, 1, cx);
+        assert!(
+            cx.update(|_, cx| graph_prefs::hidden(cx)).is_empty(),
+            "the last entry is not Hide"
+        );
+        let copied = cx.read_from_clipboard().and_then(|item| item.text());
+        let address = graph_store::graph_list::Address::server("https://env.test", "schemaonly");
+        assert_eq!(
+            copied,
+            address.map(|a| a.copy_text()),
+            "the menu's last entry copies"
+        );
         palette.update_in(cx, |palette, window, cx| {
             palette.run_selected(false, window, cx)
         });
@@ -3803,7 +3818,7 @@ mod tests {
             palette.graphs.as_ref().and_then(|state| state.said.clone())
         });
         assert!(
-            said.is_some_and(|(words, error)| !error && words.contains("Settings › Connections")),
+            said.is_some_and(|(words, error)| !error && words.contains("Settings › Connection")),
             "it says where to show it again"
         );
     }

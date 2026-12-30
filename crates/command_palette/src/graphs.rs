@@ -1026,10 +1026,7 @@ fn graph_rows(
     let mut seen: HashSet<String> = HashSet::new();
     // A hidden graph is left out whichever source offers it, and still counts as seen, so no
     // other source lists it in its place. Nothing else about it changes.
-    let hidden: HashSet<String> = crate::graph_prefs::hidden(cx)
-        .into_iter()
-        .map(|hidden| hidden.key)
-        .collect();
+    let hidden = crate::graph_prefs::hidden_keys(cx);
     for entry in registry.entries() {
         let address = &entry.address;
         if !seen.insert(address.key()) || hidden.contains(&address.key()) {
@@ -2095,13 +2092,17 @@ impl CommandPalette {
                         on(|this, address, window, cx| this.ask_name(address.clone(), window, cx)),
                     );
             }
-            menu.entry(
+            menu = menu.entry(
                 "Copy address",
                 None,
                 on(|this, address, _, cx| this.copy_address(address, cx)),
-            )
-            .separator()
-            .entry("Hide", None, hide)
+            );
+            // The environment's server's graphs come and go with the session (spec 053, rule
+            // 6): a hiding kept for one would outlive it.
+            if keeps {
+                menu = menu.separator().entry("Hide", None, hide);
+            }
+            menu
         });
         let subscription = cx.subscribe_in(
             &menu,
@@ -2159,23 +2160,19 @@ impl CommandPalette {
         place: &Place,
         cx: &mut Context<Self>,
     ) {
-        use crate::graph_prefs::{Hidden, Hiding};
-        let said = match crate::graph_prefs::hide(
-            Hidden {
+        crate::graph_prefs::hide(
+            crate::graph_prefs::Hidden {
                 key: address.key(),
                 name: name.to_owned(),
                 place: place_words(place),
             },
             cx,
-        ) {
-            Hiding::Hidden => format!("Hid {name}. Show it again in Settings › Connections."),
-            Hiding::Full => format!(
-                "Not hidden: {} graphs are. Show some in Settings › Connections first.",
-                crate::graph_prefs::HIDE_CAP
-            ),
-        };
+        );
         if let Some(state) = self.graphs.as_mut() {
-            state.said = Some((said.into(), false));
+            state.said = Some((
+                format!("Hid {name}. Show it again in Settings › Connection.").into(),
+                false,
+            ));
         }
         self.refresh_graphs(cx);
     }

@@ -14,7 +14,7 @@ use crate::graph_pages::{GraphPages, Page};
 use editor::{Editor, EditorEvent};
 use gpui::{
     App, Context, Entity, EventEmitter, FocusHandle, Focusable, Global, HighlightStyle, Render,
-    SharedString, StyledText, Subscription, Task, WeakEntity, Window,
+    SharedString, StyledText, Subscription, Task, WeakEntity, Window, canvas,
 };
 use gq_language::SchemaModel;
 use graph_store::{GraphSession, SessionEvent};
@@ -88,11 +88,15 @@ const KEY_SENDS: &str = "Lets Studio send a task's input to OpenRouter: a filter
 /// A dropdown's choices: each label and the value it sets.
 type Options = Rc<[(SharedString, Value)]>;
 
-/// The section of the graph picker's hidden graphs and the way to its connections (spec 067).
-pub(crate) const CONNECTIONS: &str = "Connections";
+/// The existing section of the server connection's settings, which also holds the graph
+/// picker's sources and hidden graphs (spec 067).
+pub(crate) const CONNECTION: &str = "Connection";
 
 /// The section of what Studio keeps on this computer for a graph (spec 067).
 pub(crate) const STORAGE: &str = "Storage";
+
+/// Narrower than this the sections are chips above the page, not a column beside it.
+const COMPACT_BELOW: f32 = 480.;
 
 /// The section naming each type's nodes (spec 002, "Node names"), offered with a graph open.
 const NODE_NAMES: &str = "Node names";
@@ -951,7 +955,7 @@ impl SettingsView {
 }
 
 impl Render for SettingsView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let query = self.search.read(cx).text(cx).to_lowercase();
         let query = query.trim();
         let searching = !query.is_empty();
@@ -966,8 +970,7 @@ impl Render for SettingsView {
                     .any(|f| f.section == *section)
             })
             .collect();
-        // Two pages that are no settings' fields: shown whatever the scope, which they ignore.
-        sections.push(CONNECTIONS);
+        // A page that is no setting's field: shown whatever the scope, which it ignores.
         sections.push(STORAGE);
         let named = self.named_graph(cx);
         if named.is_some() {
@@ -1004,7 +1007,50 @@ impl Render for SettingsView {
             "own"
         };
 
+        // The tab's width, kept for the next frame when it changes. Narrower than the nav and a
+        // readable page, the sections are chips above the page instead of a column beside it.
+        let width = window.use_keyed_state("settings-width", cx, |_, _| None::<Pixels>);
+        let compact = (*width.read(cx)).is_some_and(|width| width < px(COMPACT_BELOW));
+        let measure = {
+            let width = width.clone();
+            canvas(
+                move |bounds, _, cx| {
+                    let now = bounds.size.width;
+                    if *width.read(cx) != Some(now) {
+                        width.update(cx, |kept, cx| {
+                            *kept = Some(now);
+                            cx.notify();
+                        });
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .size_full()
+        };
+        let chip_names: Vec<&'static str> = sections.clone();
+        let chips = h_flex()
+            .debug_selector(|| "settings-chips".into())
+            .flex_wrap()
+            .gap(px(space::XS))
+            .px(px(space::PAGE))
+            .pt(px(space::MD))
+            .children(chip_names.into_iter().enumerate().map(|(index, section)| {
+                ds::button(("settings-chip", index), section)
+                    .style(if !searching && section == chosen {
+                        ButtonStyle::Filled
+                    } else {
+                        ButtonStyle::Subtle
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.section = Some(section);
+                        this.search
+                            .update(cx, |search, cx| search.clear(window, cx));
+                        cx.notify();
+                    }))
+            }));
         let nav = v_flex()
+            .debug_selector(|| "settings-nav".into())
             .w(px(ds::size::NAV))
             .flex_none()
             .h_full()
@@ -1066,8 +1112,18 @@ impl Render for SettingsView {
         let scoped = scope_applies(chosen, searching, &scope);
         // Omnigraph Cloud's sign-in shows under its address.
         let cloud_shown = !searching && chosen == CLOUD;
-        let connections_shown = !searching && chosen == CONNECTIONS;
-        let storage_shown = !searching && chosen == STORAGE;
+        // The picker's sources and hidden graphs follow the connection's settings, and are found
+        // by a search for them.
+        let connections_shown = if searching {
+            Page::Connections.found_by(query)
+        } else {
+            chosen == CONNECTION
+        };
+        let storage_shown = if searching {
+            Page::Storage.found_by(query)
+        } else {
+            chosen == STORAGE
+        };
         let empty = groups.is_empty()
             && node_names.is_none()
             && !cloud_shown
@@ -1162,34 +1218,46 @@ impl Render for SettingsView {
                 )
             });
 
-        h_flex()
-            .id("settings")
-            .size_full()
-            .items_start()
-            .child(nav)
+        let page = v_flex()
+            .id("settings-page")
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .overflow_y_scroll()
+            .px(px(if compact {
+                space::PAGE
+            } else {
+                space::PAGE + space::MD
+            }))
+            .py(px(space::PAGE))
+            .gap(px(space::XL))
             .child(
-                v_flex()
-                    .id("settings-page")
-                    .flex_1()
-                    .h_full()
-                    .min_w_0()
-                    .overflow_y_scroll()
-                    .px(px(space::PAGE + space::MD))
-                    .py(px(space::PAGE))
-                    .gap(px(space::XL))
+                h_flex()
+                    .w_full()
+                    .max_w(px(ds::size::READING_WIDTH))
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(space::CONTROLS))
+                    .child(ds::text::heading(if searching {
+                        SharedString::from("Search")
+                    } else {
+                        SharedString::from(chosen)
+                    }))
+                    .child(div().flex_1())
+                    .children(self.render_scope(cx).filter(|_| scoped))
+                    // The search takes what the line leaves, between a least and its usual width,
+                    // so it never shrinks to a stub: the buttons wrap below it instead.
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(ds::size::FIELD * 0.7))
+                            .max_w(px(ds::size::FIELD))
+                            .child(ds::search_field(self.search.clone(), cx).w_full()),
+                    )
+                    // The two file buttons wrap together, never one alone.
                     .child(
                         h_flex()
-                            .w_full()
-                            .max_w(px(ds::size::READING_WIDTH))
                             .gap(px(space::CONTROLS))
-                            .child(ds::text::heading(if searching {
-                                SharedString::from("Search")
-                            } else {
-                                SharedString::from(chosen)
-                            }))
-                            .child(div().flex_1())
-                            .children(self.render_scope(cx).filter(|_| scoped))
-                            .child(ds::search_field(self.search.clone(), cx).w(px(ds::size::FIELD)))
                             .child(
                                 studio_ui::ds::icon_button("reveal-settings", IconName::Folder)
                                     .tip(studio_ui::ds::tooltip(format!(
@@ -1206,21 +1274,40 @@ impl Render for SettingsView {
                                     )))
                                     .on_click(move |_, _, cx| show_keymap_file(tell, cx)),
                             ),
-                    )
-                    .children(file_problems(
-                        "settings.json",
-                        settings_problems,
-                        |cx| cx.reveal_path(&studio_settings::settings_path()),
-                        cx,
-                    ))
-                    .children(file_problems(
-                        "keymap.json",
-                        keymap_problems,
-                        move |cx| show_keymap_file(tell, cx),
-                        cx,
-                    ))
-                    .child(body),
+                    ),
             )
+            .children(file_problems(
+                "settings.json",
+                settings_problems,
+                |cx| cx.reveal_path(&studio_settings::settings_path()),
+                cx,
+            ))
+            .children(file_problems(
+                "keymap.json",
+                keymap_problems,
+                move |cx| show_keymap_file(tell, cx),
+                cx,
+            ))
+            .child(body);
+        div()
+            .id("settings")
+            .relative()
+            .size_full()
+            .child(measure)
+            .child(if compact {
+                v_flex()
+                    .size_full()
+                    .child(chips)
+                    .child(page)
+                    .into_any_element()
+            } else {
+                h_flex()
+                    .size_full()
+                    .items_start()
+                    .child(nav)
+                    .child(page)
+                    .into_any_element()
+            })
     }
 }
 
@@ -1394,6 +1481,42 @@ mod tests {
             px(menu),
             "one line of buttons at a button's height"
         );
+    }
+
+    /// A tab narrower than a nav and a readable page shows its sections as chips above the page,
+    /// and its header keeps the search a usable width with the file buttons together beneath it;
+    /// a wide tab keeps the column. Nothing is clipped at the tab's edge either way.
+    #[gpui::test]
+    fn a_narrow_tab_shows_chips_and_keeps_the_search_usable(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            editor::init(cx);
+            studio_settings::init_test(cx);
+        });
+        let (view, cx): (_, &mut VisualTestContext) =
+            cx.add_window_view(|window, cx| SettingsView::new(None, crate::tell, window, cx));
+        for (width, chips) in [(900., false), (400., true)] {
+            cx.simulate_resize(gpui::size(px(width), px(700.)));
+            view.update(cx, |view, cx| {
+                view.section = Some(CONNECTION);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            cx.run_until_parked();
+            assert_eq!(
+                cx.debug_bounds("settings-chips").is_some(),
+                chips,
+                "{width}"
+            );
+            assert_eq!(cx.debug_bounds("settings-nav").is_some(), !chips, "{width}");
+            let page = cx
+                .debug_bounds("manage-connections")
+                .expect("the sources button");
+            assert!(
+                page.right() <= px(width) && page.left() >= px(0.),
+                "the button is inside the tab at {width}: {page:?}"
+            );
+        }
     }
 
     fn plane_field(view: &SettingsView) -> usize {

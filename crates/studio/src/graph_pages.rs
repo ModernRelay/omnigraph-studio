@@ -31,6 +31,18 @@ pub(crate) enum Page {
     Storage,
 }
 
+impl Page {
+    /// Whether a search for `query` (lower case) is for this page: its headings and what it
+    /// offers, as the settings' own search matches a title.
+    pub(crate) fn found_by(self, query: &str) -> bool {
+        let words: &[&str] = match self {
+            Page::Connections => &["connection", "sources", "hidden graphs", "hide", "manage"],
+            Page::Storage => &["storage", "clear", "workspace", "tabs", "drafts"],
+        };
+        words.iter().any(|word| word.contains(query))
+    }
+}
+
 /// The pages' state: the graph whose clearing the person is being asked to confirm, and what the
 /// last choice said.
 pub(crate) struct GraphPages {
@@ -66,7 +78,7 @@ impl GraphPages {
     fn show_again(&mut self, hidden: &Hidden, cx: &mut Context<Self>) {
         graph_prefs::show(&hidden.key, cx);
         self.said = Some((
-            format!("Showing {} in Open a graph again.", hidden.name).into(),
+            format!("{} is back in the picker.", hidden.name).into(),
             false,
         ));
         cx.notify();
@@ -90,12 +102,9 @@ impl GraphPages {
         self.clearing = None;
         self.said = Some(
             match listed_graphs::clear_local_workspace(&address.key(), &self.places, cx) {
-                Ok(true) => (
-                    format!("Cleared the local workspace of {}.", address.graph).into(),
-                    false,
-                ),
+                Ok(true) => (format!("Cleared {}.", address.graph).into(), false),
                 Ok(false) => (
-                    format!("{} had no local workspace saved.", address.graph).into(),
+                    format!("Nothing was saved for {}.", address.graph).into(),
                     false,
                 ),
                 Err(message) => (format!("Not cleared: {message}").into(), true),
@@ -143,9 +152,8 @@ impl GraphPages {
             .child(
                 ds::card(cx).px(px(space::XL)).child(ds::setting_row(
                     "connection-sources",
-                    "Connection sources",
-                    "Servers, control planes and clusters that offer graphs: connect an address, \
-                     sign in, try a connection again, or open a graph by its ID.",
+                    "Sources",
+                    "Servers and control planes that offer graphs.",
                     div().debug_selector(|| "manage-connections".into()).child(
                         ds::button("manage-connections", "Manage connections…")
                             .style(ButtonStyle::Outlined)
@@ -160,16 +168,12 @@ impl GraphPages {
                 v_flex()
                     .gap(px(space::SM))
                     .child(ds::text::body("Hidden graphs"))
-                    .child(ds::text::muted(
-                        "Hidden graphs are left out of Open a graph, however a server or cluster \
-                         offers them. Hiding changes nothing on the server and deletes nothing \
-                         here: no window closes and no saved work goes.",
-                    ))
+                    .child(ds::text::muted("Show a hidden graph in the picker again."))
                     .child(if rows.is_empty() {
                         ds::card(cx)
                             .px(px(space::XL))
                             .py(px(space::LG))
-                            .child(ds::text::muted("No graphs are hidden."))
+                            .child(ds::text::muted("No hidden graphs."))
                             .into_any_element()
                     } else {
                         ds::card(cx)
@@ -206,15 +210,14 @@ impl GraphPages {
                 v_flex()
                     .gap(px(space::SM))
                     .child(ds::text::muted(
-                        "Studio keeps each graph's open tabs and unsaved drafts on this computer. \
-                         Clearing them deletes only those. Your saved queries, saved views and \
-                         settings stay, and so does the graph on its server.",
+                        "Clear saved tabs, layout and unsaved drafts on this computer. Saved \
+                         queries and views stay.",
                     ))
                     .child(if rows.is_empty() {
                         ds::card(cx)
                             .px(px(space::XL))
                             .py(px(space::LG))
-                            .child(ds::text::muted("No graphs are in your list yet."))
+                            .child(ds::text::muted("No graphs yet."))
                             .into_any_element()
                     } else {
                         ds::card(cx)
@@ -270,20 +273,18 @@ impl GraphPages {
                 );
             ds::setting_row(
                 ("storage-graph", index),
-                "Clear local workspace?",
+                format!("Clear {name}?"),
                 format!(
-                    "{name} at {where_it_is}. This deletes the open tabs, their layout and the \
-                     unsaved drafts Studio keeps for it on this computer. It keeps your saved \
-                     queries and files, saved views and settings, and does not change the graph \
-                     or its server."
+                    "{where_it_is}. Deletes its saved tabs, layout and unsaved drafts. Saved \
+                     queries and views stay."
                 ),
                 buttons,
                 None,
             )
         } else {
             let why = match (&refusal, saved) {
-                (Some(message), _) => Some(format!("{message} Its tabs are saved as it closes.")),
-                (None, false) => Some("Nothing is saved for this graph.".to_owned()),
+                (Some(message), _) => Some(message.clone()),
+                (None, false) => Some("Nothing saved.".to_owned()),
                 (None, true) => None,
             };
             let key_to_ask = key.clone();

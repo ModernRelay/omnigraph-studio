@@ -2693,10 +2693,7 @@ mod start_tests {
         assert!(saved_query.exists(), "a saved query is the person's");
         assert!(registry.read_with(cx, |registry, _| registry.lists(&notes)));
         let said = pages.read_with(cx, |p, _| p.said.clone()).unwrap();
-        assert_eq!(
-            said,
-            ("Cleared the local workspace of notes.".into(), false)
-        );
+        assert_eq!(said, ("Cleared notes.".into(), false));
         // With nothing left saved the button is off.
         assert!(pages.read_with(cx, |p, _| p.clearing.is_none()));
     }

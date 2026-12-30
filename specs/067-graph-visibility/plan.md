@@ -1,6 +1,6 @@
 # 067: Choosing a graph, hiding it, and clearing what Studio keeps of it
 
-Status: built 2026-12-30 (branch `feat/graph-visibility-b7`). Builds on [053](../053-graph-list/plan.md)
+Status: built 2026-12-30; revised 2026-12-31 (one Connection section, narrow layout, no cap on hidden graphs; branch `feat/graph-visibility-b7`). Builds on [053](../053-graph-list/plan.md)
 and [059](../059-unified-graph-picker/plan.md); replaces their Remove….
 
 ## Problem
@@ -69,44 +69,59 @@ graph's state (the mark, why it fails, what fixes it). Rename on a graph a sourc
 keeps it in the list under that name, as opening it keeps it (053); the name is Studio's own and
 is never sent anywhere.
 
-### 2. Hiding: local presentation, Settings › Connections
+### 2. Hiding: local presentation, Settings › Connection
 
 `graph-picker.json` (spec 059's file, beside pins and recents) holds `hidden`: for each graph its
-address key, the name it was shown by and where it lives. The picker leaves every hidden key out
-of all its sources (the list, the environment's, a source's offer, a cluster's) before it ranks
-or sections, and a key still counts as seen so no other source lists it in its place. Pins and
-recents are not touched, so a graph shown again is where it was. A move to another address (053)
-carries the hiding with it (`graph_prefs::rekey`). Up to 512 hidden; past that the menu says so.
+address key, the name it was shown by and where it lives, once each, in the order hidden. It is
+read into a set found by key (`graph_prefs::HiddenSet`), so the picker's one lookup per row costs
+the same however many graphs are hidden. **Nothing bounds it**: no cap, and a start or a merge
+with the saved file drops nothing; a key repeated in a file is kept once, in its first place. The
+picker leaves every hidden key out of all its sources (the list, a source's offer, a cluster's)
+before it ranks or sections, and a key still counts as seen so no other source lists it in its
+place. Pins and recents are not touched, so a graph shown again is where it was. A move to
+another address (053) carries the hiding with it, in its place (`graph_prefs::rekey`).
+
+The environment's server's graphs come and go with the session (053, rule 6), so they cannot be
+hidden, as they cannot be pinned or named: their menu is Copy address alone. Nothing of a session
+is kept past it.
 
 Hiding closes no window, deletes no entry, connection, setting or saved work, and sends nothing.
 A graph opened by a link or by its ID still opens: hiding is about the picker's rows.
 
-**Settings › Connections** has two things. *Connection sources*: Manage connections… opens the
-picker's own Connections view (`OpenConnections`), where a server or control plane is connected,
-signed in to and tried again; there is one such place, not a copy. *Hidden graphs*: each hidden
-graph by name and place with **Show**, listed from what was saved, so a graph no source offers
-any more (a server gone, a cluster deleted) can still be shown or forgotten. Empty: "No graphs
-are hidden."
+**Settings › Connection** is the section that already held the server's health check; the
+picker's two things follow its fields, in the same section, so there is one place and one name.
+*Sources*: Manage connections… opens the picker's own Connections view (`OpenConnections`), where
+a server or control plane is connected, signed in to and tried again. *Hidden graphs*: "Show a
+hidden graph in the picker again." Each hidden graph by name and place with **Show**, listed from
+what was saved, so a graph no source offers any more can still be shown. Empty: "No hidden
+graphs." A search for "hidden", "sources", "manage" or "connection" finds them.
 
 ### 3. Clearing: Settings › Storage
 
-For each graph of the list, a row with its name and address and **Clear local workspace…**. The
-confirmation replaces the button in the row:
+For each graph of the list, a row with its name and address and **Clear local workspace…**; the
+page says "Clear saved tabs, layout and unsaved drafts on this computer. Saved queries and views
+stay." The confirmation replaces the button in the row:
 
-> **Clear local workspace?** *notes* at *https://server.test (graph notes)*. This
-> deletes the open tabs, their layout and the unsaved drafts Studio keeps for it on this
-> computer. It keeps your saved queries and files, saved views and settings, and does not change
-> the graph or its server. · **Clear workspace** · Cancel
+> **Clear notes?** http://127.0.0.1:8787 (graph notes). Deletes its saved tabs, layout and
+> unsaved drafts. Saved queries and views stay. · **Clear workspace** · Cancel
 
 It deletes the one file `workspaces/<hash>.json` (`graph_move::clear_workspace`) and nothing
 else: not the queries folder, not any `.gq` file, not the settings file's entry (saved views,
 per-graph settings), not the list entry, name, pin or hiding. It sends no request to any server.
-It is **off** while a window has the graph open or is opening with it ("Close notes in its
-window first. Its tabs are saved as it closes.") and while nothing is saved ("Nothing is saved
-for this graph."), each on the button's tooltip. It is checked **again when confirmed**
-(`listed_graphs::clear_local_workspace`), since the graph may have opened since it was asked, and
-an error (a window opened, a file that cannot be removed) is said in the page ("Not cleared: …")
-and deletes nothing it did not name. Nothing is confirmed by typing.
+It is **off** while a window has the graph open or is opening with it (the row says "Close notes
+in its window first.") and while nothing is saved ("Nothing saved.", on the button's tooltip). It
+is checked **again when confirmed** (`listed_graphs::clear_local_workspace`), since the graph may
+have opened since it was asked, and an error is said in the page ("Not cleared: …") and deletes
+nothing it did not name. Nothing is confirmed by typing.
+
+### Narrow panes
+
+The settings tab measures its width. Narrower than 480 px (a 640 px window with both docks open
+leaves the tab about 360 px; a 1100 px one about 500 px, which keeps the column) its sections are chips above the page
+instead of a 200 px column beside it, the page's side padding shrinks, and the header wraps: the
+search keeps at least 70 % of its width and the folder and keyboard buttons wrap under it rather
+than squeeze it to a stub. Setting rows already stack their control under the text when the page
+is narrow. No dock changes.
 
 ### Retired
 
@@ -117,7 +132,7 @@ reads as it was; `graph-picker.json` without `hidden` reads with none hidden.
 
 ### Layout
 
-Settings' Connections and Storage use `setting_row`, which stacks its control under its text when
+Settings' Connection and Storage use `setting_row`, which stacks its control under its text when
 the page is narrow, and the picker's menu is the design system's, snapped to the window.
 
 ## Decisions
@@ -126,7 +141,7 @@ the page is narrow, and the picker's menu is the design system's, snapped to the
   of work is a different act with a different cost. Trade: a hidden graph's entry and saved
   state stay on disk until the person clears them in Storage.
 - **Hiding in `graph-picker.json`** over the list's entry: it applies to graphs no entry holds
-  (offered, environment), survives a source dropping and offering a graph, and is not a claim
+  (offered), survives a source dropping and offering a graph, and is not a claim
   about the list. Trade: a second file read for rows (read once at start, as pins are).
 - **The hidden list keeps names**, since it must be shown with nothing offering the graph.
   Trade: a name can go stale; the address key is what decides.
@@ -138,7 +153,10 @@ the page is narrow, and the picker's menu is the design system's, snapped to the
   fits a narrow page.
 - **Rename of an offered graph keeps it in the list**, as opening does, over a second store of
   names. Trade: renaming adds an entry.
-- **Settings reuses the picker's Connections** by opening it, over a second connections page.
+- **Settings reuses the picker's Connections** by opening it, over a second connections page, and
+  adds to the existing Connection section over a section of its own with a near-identical name.
+- **No cap on hidden graphs** over a bound: a cap either drops what a person chose or refuses
+  the choice; a keyed set costs the same at any size.
 
 ## Deferred
 
@@ -150,7 +168,9 @@ the page is narrow, and the picker's menu is the design system's, snapped to the
 
 | Date | Claim | Check | Result |
 |---|---|---|---|
-| 2026-12-30 | Hidden graphs are stored, read back, merged once, bounded, follow a moved graph; an older file reads | `graph_prefs` `hidden_graphs_survive_a_restart`, `hidden_graphs_merge_once_and_are_bounded`, `a_moved_graph_stays_hidden`, `a_file_from_before_hiding_reads` | Pass |
+| 2026-12-31 | Hidden graphs are stored in order, held once and found by key, merged with none lost (5,000), follow a moved graph in place; an older file reads | `graph_prefs` `hidden_graphs_survive_a_restart`, `a_hidden_graph_is_held_once_and_found_by_its_key`, `hidden_graphs_merge_once_and_none_is_lost`, `a_moved_graph_stays_hidden_in_its_place`, `a_file_from_before_hiding_reads` | Pass |
+| 2026-12-31 | The environment's graphs offer Copy address only | `graphs_lists_the_environment_servers_graphs_and_adds_none` | Pass |
+| 2026-12-31 | `cargo deny` passes: zbus 5.19.1 and 6.9.0 (RUSTSEC-2026-0740) raised to 5.19.2 and 6.10.0 in `Cargo.lock` only | `cargo deny check` | Pass |
 | 2026-12-30 | Hide leaves a graph out whichever source offers it, through a refresh and a search, changes nothing else, and Show restores it pinned | `command_palette` `hide_leaves_a_graph_out_and_changes_nothing_else`, `a_listed_graph_is_hidden_the_same_way` | Pass |
 | 2026-12-30 | Pin and Copy address from the menu; the copy holds no credential | `the_menu_pins_and_copies_the_address`; `graph_store` `a_copied_address_holds_no_credential` | Pass |
 | 2026-12-30 | Rename names an offered graph too | `rename_names_an_offered_graph_too` | Pass |

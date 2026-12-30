@@ -24,10 +24,6 @@ use crate::matching::remember;
 /// How many graphs the recent list holds: a place to start again, not a history.
 pub const RECENT_CAP: usize = 8;
 
-/// The most graphs hidden. A person hides graphs a source keeps offering; past this, a hidden
-/// graph is no longer a choice but a list to manage.
-pub const HIDE_CAP: usize = 512;
-
 /// The most graphs pinned: a pinned section longer than this is no shortcut.
 pub const PIN_CAP: usize = 64;
 
@@ -42,11 +38,87 @@ pub struct Hidden {
     pub place: String,
 }
 
+/// The graphs the person hid: each address key once, in the order hidden, found by key without
+/// a scan. Nothing bounds it: what a person hid stays hidden, however many there are.
+#[derive(Default, Clone, Debug, PartialEq)]
+pub struct HiddenSet {
+    /// In the order hidden: the order the Hidden graphs list shows.
+    order: Vec<Hidden>,
+    /// Where each key is in `order`.
+    at: std::collections::HashMap<String, usize>,
+}
+
+impl HiddenSet {
+    fn contains(&self, key: &str) -> bool {
+        self.at.contains_key(key)
+    }
+
+    /// Adds `hidden` unless its key is held; whether it was added.
+    fn insert(&mut self, hidden: Hidden) -> bool {
+        if self.at.contains_key(&hidden.key) {
+            return false;
+        }
+        self.at.insert(hidden.key.clone(), self.order.len());
+        self.order.push(hidden);
+        true
+    }
+
+    /// Takes `key` out, keeping the rest in their order; whether it was held.
+    fn remove(&mut self, key: &str) -> bool {
+        let Some(at) = self.at.remove(key) else {
+            return false;
+        };
+        self.order.remove(at);
+        for held in &self.order[at..] {
+            if let Some(place) = self.at.get_mut(&held.key) {
+                *place -= 1;
+            }
+        }
+        true
+    }
+
+    /// Gives the graph at `from` the key `to`, in its place; a `to` already held keeps its own
+    /// place and `from` leaves. Whether anything changed.
+    fn rekey(&mut self, from: &str, to: &str) -> bool {
+        if !self.contains(from) {
+            return false;
+        }
+        if self.contains(to) {
+            return self.remove(from);
+        }
+        let at = self.at.remove(from).unwrap_or_default();
+        self.order[at].key = to.to_owned();
+        self.at.insert(to.to_owned(), at);
+        true
+    }
+
+    fn extend_missing(&mut self, others: impl IntoIterator<Item = Hidden>) {
+        for hidden in others {
+            self.insert(hidden);
+        }
+    }
+}
+
+impl Serialize for HiddenSet {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.order.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for HiddenSet {
+    /// Reads the list, a key repeated in a file kept once, in its first place.
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut set = Self::default();
+        set.extend_missing(Vec::<Hidden>::deserialize(deserializer)?);
+        Ok(set)
+    }
+}
+
 #[derive(Default, Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct Saved {
     /// In the order hidden.
     #[serde(default)]
-    hidden: Vec<Hidden>,
+    hidden: HiddenSet,
     /// In the order the person pinned them.
     #[serde(default)]
     pinned: Vec<String>,
@@ -96,11 +168,7 @@ pub fn load(cx: &mut App) {
 
 /// Adds what was saved after what was changed before it arrived, each key once, to the caps.
 fn merge(held: &mut Saved, saved: Saved) {
-    for hidden in saved.hidden {
-        if !held.hidden.iter().any(|h| h.key == hidden.key) && held.hidden.len() < HIDE_CAP {
-            held.hidden.push(hidden);
-        }
-    }
+    held.hidden.extend_missing(saved.hidden.order);
     for key in saved.pinned {
         if !held.pinned.contains(&key) && held.pinned.len() < PIN_CAP {
             held.pinned.push(key);
@@ -145,45 +213,37 @@ pub fn recent(cx: &App) -> Vec<String> {
 /// The graphs the person hid, in the order they hid them.
 pub fn hidden(cx: &App) -> Vec<Hidden> {
     cx.try_global::<Prefs>()
-        .map(|prefs| prefs.saved.hidden.clone())
+        .map(|prefs| prefs.saved.hidden.order.clone())
         .unwrap_or_default()
 }
 
 /// Whether the graph at `key` is hidden.
 pub fn is_hidden(key: &str, cx: &App) -> bool {
     cx.try_global::<Prefs>()
-        .is_some_and(|prefs| prefs.saved.hidden.iter().any(|hidden| hidden.key == key))
+        .is_some_and(|prefs| prefs.saved.hidden.contains(key))
 }
 
-/// What [`hide`] did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Hiding {
-    Hidden,
-    /// Not hidden: [`HIDE_CAP`] graphs are.
-    Full,
+/// The keys of the graphs hidden, to filter a list of graphs by in one lookup each.
+pub fn hidden_keys(cx: &App) -> std::collections::HashSet<String> {
+    cx.try_global::<Prefs>()
+        .map(|prefs| prefs.saved.hidden.at.keys().cloned().collect())
+        .unwrap_or_default()
 }
 
-/// Hides the graph at `hidden.key` from the picker. Only the picker's list changes: the graph,
-/// its connection, its windows, its pin and its saved work stay as they are.
-pub fn hide(hidden: Hidden, cx: &mut App) -> Hiding {
+/// Hides the graph at `hidden.key` from the picker; hiding one already hidden changes nothing.
+/// Only the picker's list changes: the graph, its connection, its windows, its pin and its saved
+/// work stay as they are.
+pub fn hide(hidden: Hidden, cx: &mut App) {
     let prefs = cx.default_global::<Prefs>();
-    if prefs.saved.hidden.iter().any(|held| held.key == hidden.key) {
-        return Hiding::Hidden;
+    if prefs.saved.hidden.insert(hidden) {
+        save(cx);
     }
-    if prefs.saved.hidden.len() >= HIDE_CAP {
-        return Hiding::Full;
-    }
-    prefs.saved.hidden.push(hidden);
-    save(cx);
-    Hiding::Hidden
 }
 
 /// Shows the graph at `key` in the picker again, where a source still offers it.
 pub fn show(key: &str, cx: &mut App) {
     let prefs = cx.default_global::<Prefs>();
-    let before = prefs.saved.hidden.len();
-    prefs.saved.hidden.retain(|held| held.key != key);
-    if before != prefs.saved.hidden.len() {
+    if prefs.saved.hidden.remove(key) {
         save(cx);
     }
 }
@@ -225,16 +285,9 @@ pub fn rekey(from: &str, to: &str, cx: &mut App) {
         return;
     }
     let prefs = cx.default_global::<Prefs>();
-    let mut moved =
-        rekeyed(&mut prefs.saved.pinned, from, to) | rekeyed(&mut prefs.saved.recent, from, to);
-    if let Some(at) = prefs.saved.hidden.iter().position(|held| held.key == from) {
-        if prefs.saved.hidden.iter().any(|held| held.key == to) {
-            prefs.saved.hidden.remove(at);
-        } else {
-            prefs.saved.hidden[at].key = to.to_owned();
-        }
-        moved = true;
-    }
+    let moved = rekeyed(&mut prefs.saved.pinned, from, to)
+        | rekeyed(&mut prefs.saved.recent, from, to)
+        | prefs.saved.hidden.rekey(from, to);
     if moved {
         save(cx);
     }
@@ -272,14 +325,14 @@ mod tests {
     #[test]
     fn the_saved_lists_follow_what_changed_before_they_arrived() {
         let mut held = Saved {
-            hidden: Vec::new(),
+            hidden: HiddenSet::default(),
             pinned: keys(&["a"]),
             recent: keys(&["x"]),
         };
         merge(
             &mut held,
             Saved {
-                hidden: Vec::new(),
+                hidden: HiddenSet::default(),
                 pinned: keys(&["b", "a"]),
                 recent: keys(&["y", "x"]),
             },
@@ -296,7 +349,7 @@ mod tests {
         merge(
             &mut held,
             Saved {
-                hidden: Vec::new(),
+                hidden: HiddenSet::default(),
                 pinned: many(PIN_CAP + 10),
                 recent: many(RECENT_CAP + 10),
             },
@@ -333,52 +386,93 @@ mod tests {
         }
     }
 
+    fn set(keys_: &[&str]) -> HiddenSet {
+        let mut set = HiddenSet::default();
+        set.extend_missing(keys_.iter().map(|key| hidden_graph(key)));
+        set
+    }
+
+    fn order(set: &HiddenSet) -> Vec<&str> {
+        set.order.iter().map(|hidden| hidden.key.as_str()).collect()
+    }
+
     /// A file written before graphs could be hidden reads, with none hidden.
     #[test]
     fn a_file_from_before_hiding_reads() {
         let saved: Saved = serde_json::from_str(r#"{"pinned": ["a"], "recent": ["b"]}"#).unwrap();
-        assert!(saved.hidden.is_empty());
+        assert!(saved.hidden.order.is_empty());
     }
 
-    /// Hiding is kept in the file, and reads back as it was written.
+    /// Hiding is kept in the file, and reads back as it was written, in the order hidden.
     #[test]
     fn hidden_graphs_survive_a_restart() {
         let saved = Saved {
-            hidden: vec![hidden_graph("server:https://h.test/g")],
+            hidden: set(&["c", "a", "b"]),
             ..Saved::default()
         };
         let text = serde_json::to_string_pretty(&saved).unwrap();
         let back: Saved = serde_json::from_str(&text).unwrap();
         assert_eq!(back, saved);
+        assert_eq!(order(&back.hidden), ["c", "a", "b"]);
+    }
+
+    /// A key repeated in a file is held once, in its first place; the lookup agrees with the
+    /// list after any removal.
+    #[test]
+    fn a_hidden_graph_is_held_once_and_found_by_its_key() {
+        let json = r#"{"hidden": [
+            {"key": "a", "name": "x", "place": "p"},
+            {"key": "b", "name": "x", "place": "p"},
+            {"key": "a", "name": "other", "place": "q"}]}"#;
+        let saved: Saved = serde_json::from_str(json).unwrap();
+        assert_eq!(order(&saved.hidden), ["a", "b"]);
+        assert_eq!(saved.hidden.order[0].name, "x");
+        let mut held = set(&["a", "b", "c", "d"]);
+        assert!(held.remove("b"));
+        assert!(!held.remove("b"));
+        assert_eq!(order(&held), ["a", "c", "d"]);
+        assert!(held.contains("d") && held.contains("c") && !held.contains("b"));
+        assert!(held.remove("d") && held.remove("a"));
+        assert_eq!(order(&held), ["c"]);
+        assert!(held.contains("c"));
     }
 
     /// What was hidden before the file arrived stays hidden with what it holds, each key once,
-    /// to the cap.
+    /// and nothing is dropped however many there are.
     #[test]
-    fn hidden_graphs_merge_once_and_are_bounded() {
+    fn hidden_graphs_merge_once_and_none_is_lost() {
         let mut held = Saved {
-            hidden: vec![hidden_graph("a")],
+            hidden: set(&["a"]),
             ..Saved::default()
         };
         merge(
             &mut held,
             Saved {
-                hidden: vec![hidden_graph("a"), hidden_graph("b")],
+                hidden: set(&["a", "b"]),
                 ..Saved::default()
             },
         );
-        assert_eq!(held.hidden.len(), 2);
+        assert_eq!(order(&held.hidden), ["a", "b"]);
+        let many: Vec<String> = (0..5_000)
+            .map(|n| format!("server:http://h/g{n}"))
+            .collect();
         let mut held = Saved::default();
         merge(
             &mut held,
             Saved {
-                hidden: (0..HIDE_CAP + 5)
-                    .map(|n| hidden_graph(&format!("k{n}")))
-                    .collect(),
+                hidden: set(&many.iter().map(String::as_str).collect::<Vec<_>>()),
                 ..Saved::default()
             },
         );
-        assert_eq!(held.hidden.len(), HIDE_CAP);
+        assert_eq!(held.hidden.order.len(), 5_000);
+        assert!(many.iter().all(|key| held.hidden.contains(key)));
+        let text = serde_json::to_string(&held).unwrap();
+        let back: Saved = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            back.hidden.order.len(),
+            5_000,
+            "a long list reads back whole"
+        );
     }
 
     /// Hide and show change nothing but the hidden list: a pin and a recent place stay, so the
@@ -394,10 +488,11 @@ mod tests {
             });
             toggle_pin("g", cx);
             record_open("g", cx);
-            assert_eq!(hide(hidden_graph("g"), cx), Hiding::Hidden);
-            assert_eq!(hide(hidden_graph("g"), cx), Hiding::Hidden, "once");
-            assert_eq!(hidden(cx).len(), 1);
+            hide(hidden_graph("g"), cx);
+            hide(hidden_graph("g"), cx);
+            assert_eq!(hidden(cx).len(), 1, "once");
             assert!(is_hidden("g", cx));
+            assert!(hidden_keys(cx).contains("g"));
             assert_eq!(pinned(cx), ["g"]);
             assert_eq!(recent(cx), ["g"]);
             show("g", cx);
@@ -406,14 +501,17 @@ mod tests {
         });
     }
 
-    /// A graph that moved to the address its target names keeps its hiding.
-    #[gpui::test]
-    fn a_moved_graph_stays_hidden(cx: &mut gpui::TestAppContext) {
-        cx.update(|cx| {
-            cx.set_global(Prefs::default());
-            hide(hidden_graph("old"), cx);
-            rekey("old", "new", cx);
-            assert!(is_hidden("new", cx) && !is_hidden("old", cx));
-        });
+    /// A graph that moved to the address its target names keeps its hiding, in its place; one
+    /// already held at the new address keeps its own.
+    #[test]
+    fn a_moved_graph_stays_hidden_in_its_place() {
+        let mut held = set(&["a", "old", "b"]);
+        assert!(held.rekey("old", "new"));
+        assert_eq!(order(&held), ["a", "new", "b"]);
+        assert!(held.contains("new") && !held.contains("old"));
+        assert!(held.rekey("a", "b"));
+        assert_eq!(order(&held), ["new", "b"]);
+        assert!(held.contains("b") && held.contains("new") && !held.contains("a"));
+        assert!(!held.rekey("gone", "x"));
     }
 }
