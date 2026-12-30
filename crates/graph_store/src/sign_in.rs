@@ -1107,7 +1107,7 @@ impl Inner {
                 }
                 self.take_refusals(&mut held);
                 if let Some(access) = &held.access
-                    && SystemTime::now() < access.renew_at
+                    && SystemTime::now() < access.renew_at.min(access.expires_at)
                 {
                     return Ok(self.leased(access));
                 }
@@ -2484,7 +2484,7 @@ mod tests {
                     .count()
             };
             served.lock().unwrap().hold_token = true;
-            connection.update(cx, |c, cx| c.request_refused(cx));
+            connection.update(cx, |c, cx| c.refuse_current_token(cx));
             until(cx, "the refresh the 401 asked for", |_| refreshes() == 2);
             connection.update(cx, |c, cx| c.sign_out(cx));
             until(cx, "a sign-in offered", |cx| {
@@ -2517,7 +2517,7 @@ mod tests {
             sign_in_state(&connection, cx).0 == ConnectionState::Ready
         });
         served.lock().unwrap().hold_refresh = true;
-        connection.update(cx, |c, cx| c.request_refused(cx));
+        connection.update(cx, |c, cx| c.refuse_current_token(cx));
         until(cx, "the refresh the 401 asked for", |_| {
             served
                 .lock()
@@ -2547,7 +2547,7 @@ mod tests {
                 || !matches!(sign_in, SignIn::SignedIn { .. })
                 || connection.read_with(cx, |c, _| c.client().credential_changes()) != changes
         });
-        connection.update(cx, |c, cx| c.request_refused(cx));
+        connection.update(cx, |c, cx| c.refuse_current_token(cx));
         until(cx, "the new sign-in asked after the refusal", |_| {
             served
                 .lock()
@@ -3050,7 +3050,7 @@ mod tests {
                 .count()
         };
         // The ask after a refused read starts the refresh; a connect's ask joins it.
-        connection.update(cx, |c, cx| c.request_refused(cx));
+        connection.update(cx, |c, cx| c.refuse_current_token(cx));
         until(cx, "the refresh after the refusal", |_| refreshes() == 2);
         connection.update(cx, |c, cx| c.connect(cx));
         cx.run_until_parked();
@@ -3598,7 +3598,7 @@ mod tests {
         connection.update(cx, |c, cx| c.sign_in(cx));
         assert_eq!(sign_in_state(&connection, cx).1, SignIn::Reading);
         served.lock().unwrap().refresh.clear();
-        connection.update(cx, |c, cx| c.request_refused(cx));
+        connection.update(cx, |c, cx| c.refuse_current_token(cx));
         until(cx, "the one held ended", |cx| {
             !connection.read_with(cx, |c, _| c.holds_sign_in())
         });
@@ -4700,6 +4700,25 @@ mod tests {
         let next = ask().expect("refreshed after its refusal").into_string();
         assert_ne!(next, renewed);
         assert_eq!(refreshes_of(&served), 2);
+    }
+
+    #[test]
+    fn expiry_precedes_the_renewal_timer() {
+        let served = Arc::new(Mutex::new(Served::default()));
+        let now = SystemTime::now();
+        let source = held_until(
+            &served,
+            Arc::new(MemoryKeychain::default()),
+            now + Duration::from_secs(120),
+        );
+        slept_past(
+            &source,
+            now + Duration::from_secs(60),
+            Some(now - Duration::from_secs(1)),
+        );
+        let token = smol::block_on(source.token(Arc::default())).expect("renewed");
+        assert_ne!(token.into_string(), "held");
+        assert_eq!(refreshes_of(&served), 1);
     }
 
     /// A refresh the service answers after its sign-in was signed out keeps nothing in the

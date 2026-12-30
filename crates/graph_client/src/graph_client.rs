@@ -85,9 +85,9 @@ pub struct ApiError {
     /// What a 401 says of the token the write carried; `None` for any other status, and from
     /// [`judge_write`], which sees no request.
     pub unauthorized: Option<Unauthorized>,
-    /// The token the write carried was replaced before its answer came: a 401 says nothing of
-    /// the one held now.
-    pub token_replaced: bool,
+    /// Serial of the credential sent with this write, if any. Compare at delivery,
+    /// since a renewal can finish after the response was classified.
+    pub token_serial: Option<u64>,
 }
 
 impl ApiError {

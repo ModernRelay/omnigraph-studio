@@ -1485,7 +1485,7 @@ impl GraphSession {
             Err(ReadError::Refused(error)) if error.status == 401 => {
                 self.read_refused = true;
                 if error.unauthorized == Some(Unauthorized::TokenRefused) {
-                    self.token_refused(cx);
+                    self.token_refused(error.token_serial, cx);
                 }
             }
             _ => {
@@ -3027,9 +3027,9 @@ impl GraphSession {
     /// connection asks its source again, once for the token held
     /// ([`Connection::request_refused`]). A 401 that refused no token (one that never arrived, as
     /// a proxy drops it) is not told here: the next token would fare no better.
-    pub fn token_refused(&mut self, cx: &mut Context<Self>) {
+    fn token_refused(&mut self, serial: Option<u64>, cx: &mut Context<Self>) {
         self.connection
-            .update(cx, |connection, cx| connection.request_refused(cx));
+            .update(cx, |connection, cx| connection.request_refused(serial, cx));
     }
 
     /// The connection's state moved. Ready again with the token a read was refused under (one
@@ -5182,9 +5182,8 @@ impl GraphSession {
                 // not sent again.
                 if let WriteOutcome::Refused(error) = &outcome
                     && error.unauthorized == Some(Unauthorized::TokenRefused)
-                    && !error.token_replaced
                 {
-                    this.token_refused(cx);
+                    this.token_refused(error.token_serial, cx);
                 }
                 let log = log(this, &outcome, cx);
                 this.finish_write(log, kind, parent, cx);
@@ -9685,6 +9684,15 @@ mod tests {
         session.update(cx, |session, cx| session.reload(cx));
         cx.run_until_parked();
         assert_eq!(asked(), 3, "a token that never arrived asks nothing");
+
+        *accepted.lock().unwrap() = "t4";
+        let client = session.update(cx, |session, cx| session.client(cx));
+        let late = client.branches("knowledge").await;
+        assert!(matches!(&late, Err(ReadError::Refused(error)) if error.status == 401));
+        client.renew_token("t4".into(), None);
+        session.update(cx, |session, cx| session.note_read(&late, cx));
+        cx.run_until_parked();
+        assert_eq!(asked(), 3, "a late read refusal leaves the renewal alone");
     }
 
     /// A graph whose reads were refused because its token never arrived (a proxy dropped it)
@@ -9972,6 +9980,29 @@ mod tests {
         cx.run_until_parked();
         assert!(matches!(write.await, WriteOutcome::Refused(_)));
         assert_eq!(asked(), 3, "a token that never arrived asks nothing");
+
+        // A quiet renewal after classification but before the session handles the refusal.
+        *accepted.lock().unwrap() = "t4";
+        let before = writes.load(Ordering::SeqCst);
+        let write = session.update(cx, |session, cx| {
+            let client = session.client(cx);
+            session.run_write(
+                async move {
+                    let request = BranchStart::Head("main".into()).request("late".into());
+                    let outcome = client.create_branch("knowledge", &request).await;
+                    client.renew_token("t4".into(), None);
+                    outcome
+                },
+                |_| None,
+                |_, _, _| WriteLog::new("late".into(), "Create branch late".into()),
+                |_, _, _| {},
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        assert!(matches!(write.await, WriteOutcome::Refused(_)));
+        assert_eq!(writes.load(Ordering::SeqCst), before + 1);
+        assert_eq!(asked(), 3, "the late refusal says nothing about t4");
     }
 
     /// A graph shown while its connection's token is still on its way from the CLI sends
@@ -11099,6 +11130,7 @@ mod tests {
                 change_diff_refusal: None,
                 challenge: None,
                 unauthorized: None,
+                token_serial: None,
                 disposition: None,
             })
         };
@@ -11120,6 +11152,7 @@ mod tests {
                 change_diff_refusal: None,
                 challenge: None,
                 unauthorized: None,
+                token_serial: None,
                 disposition: None,
             })
         };

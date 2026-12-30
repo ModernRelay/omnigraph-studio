@@ -7934,6 +7934,7 @@ mod tests {
                     change_diff_refusal: None,
                     challenge: None,
                     unauthorized: Some(unauthorized),
+                    token_serial: None,
                     disposition: None,
                 });
                 Failure::from_read(&refused, SourceMap::default(), "")
@@ -7974,6 +7975,7 @@ mod tests {
                     change_diff_refusal: None,
                     challenge: None,
                     unauthorized: None,
+                    token_serial: None,
                     disposition: None,
                 });
                 let sent = prepared.sent.clone();
@@ -8025,6 +8027,7 @@ mod tests {
                 change_diff_refusal: None,
                 challenge: None,
                 unauthorized: None,
+                token_serial: None,
                 disposition: None,
             });
             let sent = prepared.sent.clone();

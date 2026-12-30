@@ -727,6 +727,11 @@ impl Connection {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn refuse_current_token(&mut self, cx: &mut Context<Self>) {
+        self.request_refused(self.client.current_token_serial(), cx);
+    }
+
     /// A request of one of the server's graphs (a read or a write) was answered 401 refusing the
     /// source's token it carried
     /// ([`Unauthorized::TokenRefused`]; one that refused none, the token never arriving,
@@ -736,8 +741,12 @@ impl Connection {
     /// read again ([`ConnectionEvent::CredentialChanged`]); the same token leaves the read
     /// refused. A token typed in, or a server without a source, is not asked about. A refused
     /// write is never sent again.
-    pub fn request_refused(&mut self, cx: &mut Context<Self>) {
-        if !self.has_token() || !self.asks_token_source() || !self.token_answered {
+    pub(crate) fn request_refused(&mut self, serial: Option<u64>, cx: &mut Context<Self>) {
+        // A quiet renewal may finish after classification but before this foreground update.
+        let Some(refused) = self.client.held_token_at(serial) else {
+            return;
+        };
+        if !self.asks_token_source() || !self.token_answered {
             return;
         }
         // Once for the token held, until the server takes a request with it
@@ -762,18 +771,10 @@ impl Connection {
             return;
         }
         self.client.note_refusal_asked(Some(generation));
-        self.tell_refused();
-        self.ask_for_token(Ask::AfterRefusal, cx);
-    }
-
-    /// Tells the token source the server refused the token held, naming it, so a source that
-    /// has renewed it since keeps the renewal ([`TokenSource::note_refused`]).
-    fn tell_refused(&self) {
-        if let Some(source) = &self.token_source
-            && let Some(refused) = self.client.held_token()
-        {
+        if let Some(source) = &self.token_source {
             source.note_refused(&refused);
         }
+        self.ask_for_token(Ask::AfterRefusal, cx);
     }
 
     /// Whether requests sent now carry the token they would carry once the token source has
@@ -1335,7 +1336,6 @@ impl Connection {
             return;
         }
         let client = self.client.clone();
-        let token_sent = self.has_token();
         self._listing = Some(cx.spawn(async move |this, cx| {
             let listed = cx
                 .background_executor()
@@ -1345,7 +1345,7 @@ impl Connection {
                 this._listing = None;
                 match listed {
                     Ok(graphs) => this.graphs = graphs,
-                    Err(failed) => this.refused(failed, token_sent, cx),
+                    Err(failed) => this.refused(failed, cx),
                 }
                 cx.emit(ConnectionEvent::StateChanged);
                 cx.notify();
@@ -1371,9 +1371,6 @@ impl Connection {
             return;
         }
         let client = self.client.clone();
-        // A new token connects again, replacing this probe: the probe's requests carry the
-        // token held now.
-        let token_sent = self.has_token();
         let probe = cx.spawn(async move |this, cx| {
             // Off the main thread, so its round trip is not lengthened by a busy frame.
             let outcome = cx
@@ -1398,7 +1395,7 @@ impl Connection {
                         this.asked_after_refusal = false;
                         this.probe_refused = None;
                     }
-                    Probe::Failed(failed) => this.refused(failed, token_sent, cx),
+                    Probe::Failed(failed) => this.refused(failed, cx),
                 }
                 cx.emit(ConnectionEvent::StateChanged);
                 cx.notify();
@@ -1488,7 +1485,17 @@ impl Connection {
     /// [`Self::refresh_token`] (the person's Refresh, or a change to the CLI) or a new source. A
     /// 401 to a graph's request (a read or a write) has its own bound
     /// ([`Self::request_refused`]). One the server did not refuse is not asked about.
-    fn refused(&mut self, mut failed: Failed, token_sent: bool, cx: &mut Context<Self>) {
+    fn refused(&mut self, mut failed: Failed, cx: &mut Context<Self>) {
+        let token_sent = failed.token_serial.is_some();
+        if failed.state == ConnectionState::Unauthorized
+            && !failed.not_admitted
+            && failed.token_serial != self.client.current_token_serial()
+        {
+            // The list was refused before renewal. Probe with the replacement already held.
+            self.token_fresh = true;
+            self.connect(cx);
+            return;
+        }
         // What the server serves decides how its refusal reads, so it is kept first.
         if let Some(health) = failed.health.take()
             && self.set_health(*health)
@@ -1544,7 +1551,11 @@ impl Connection {
             // nothing: the next token would fare no better.
             if refused && !self.asked_after_refusal && self.asks_token_source() {
                 self.asked_after_refusal = true;
-                self.tell_refused();
+                if let Some(source) = &self.token_source
+                    && let Some(token) = self.client.held_token_at(failed.token_serial)
+                {
+                    source.note_refused(&token);
+                }
                 self.ask_for_token(Ask::AfterRefusal, cx);
             }
             match failed
@@ -2426,6 +2437,7 @@ enum Probe {
 /// sign-in details are (`resource_metadata`), when it offers a sign-in. `None` from a server
 /// that sends none.
 struct Failed {
+    token_serial: Option<u64>,
     state: ConnectionState,
     challenge: Option<Box<Challenge>>,
     /// A 403 `not_admitted` (Omnigraph 0.15): the server admits no one for the identity.
@@ -2439,6 +2451,7 @@ impl From<ConnectionState> for Failed {
         Self {
             state,
             challenge: None,
+            token_serial: None,
             not_admitted: false,
             health: None,
         }
@@ -2456,6 +2469,7 @@ fn not_admitted_failure() -> Failed {
     Failed {
         state: ConnectionState::Unauthorized,
         challenge: None,
+        token_serial: None,
         not_admitted: true,
         health: None,
     }
@@ -2518,6 +2532,7 @@ async fn list_graphs(client: &GraphClient) -> Result<GraphListing, Failed> {
             return Err(Failed {
                 state: ConnectionState::Unauthorized,
                 challenge: summary.challenge,
+                token_serial: summary.token_serial,
                 not_admitted: false,
                 health: None,
             });
@@ -3637,7 +3652,7 @@ mod tests {
         assert_eq!(asked(), 1);
         let lapsed = changes(cx);
 
-        connection.update(cx, |connection, cx| connection.request_refused(cx));
+        connection.update(cx, |connection, cx| connection.refuse_current_token(cx));
         cx.run_until_parked();
         assert_eq!((asked(), refused()), (2, 1));
         assert_eq!(
@@ -3649,7 +3664,7 @@ mod tests {
 
         // Refused again under the renewed token, read again after it came: asked nothing more.
         for _ in 0..3 {
-            connection.update(cx, |connection, cx| connection.request_refused(cx));
+            connection.update(cx, |connection, cx| connection.refuse_current_token(cx));
             cx.run_until_parked();
         }
         assert_eq!(
@@ -3660,10 +3675,35 @@ mod tests {
 
         connection.update(cx, |connection, cx| {
             connection.set_token(Some("typed".into()), cx);
-            connection.request_refused(cx);
+            connection.refuse_current_token(cx);
         });
         cx.run_until_parked();
         assert_eq!(asked(), 2, "a token typed in is not asked about");
+    }
+
+    #[gpui::test]
+    async fn a_late_graph_list_refusal_probes_with_the_renewal(cx: &mut TestAppContext) {
+        let source = Arc::new(Scripted::default());
+        let (connection, sent, _) = sourced(source.clone(), cx);
+        connection.update(cx, |connection, cx| connection.connect(cx));
+        cx.run_until_parked();
+        connection.update(cx, |connection, cx| {
+            let failed = Failed {
+                token_serial: connection.client.current_token_serial(),
+                ..ConnectionState::Unauthorized.into()
+            };
+            connection.client.renew_token("replacement".into(), None);
+            connection.refused(failed, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(source.asked.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            sent.lock().unwrap().last().map(String::as_str),
+            Some("Bearer replacement")
+        );
+        connection.read_with(cx, |connection, _| {
+            assert_eq!(connection.state, ConnectionState::Ready)
+        });
     }
 
     /// A request's 401 beside an ask after a refusal already out (a probe's) asks nothing more:
@@ -3682,6 +3722,7 @@ mod tests {
         *source.gate.lock().unwrap() = Some(gate.shared());
         connection.update(cx, |connection, cx| {
             let failed = Failed {
+                token_serial: connection.client.current_token_serial(),
                 state: ConnectionState::Unauthorized,
                 challenge: Some(Box::new(Challenge {
                     scheme: "Bearer".into(),
@@ -3690,12 +3731,12 @@ mod tests {
                 not_admitted: false,
                 health: None,
             };
-            connection.refused(failed, true, cx);
+            connection.refused(failed, cx);
         });
         cx.run_until_parked();
         assert_eq!(asked(), 2, "asked once after the probe's refusal");
         // A graph's request is refused meanwhile: the ask out answers for it.
-        connection.update(cx, |connection, cx| connection.request_refused(cx));
+        connection.update(cx, |connection, cx| connection.refuse_current_token(cx));
         cx.run_until_parked();
         assert_eq!(asked(), 2, "asked again beside the ask out");
     }
@@ -3716,6 +3757,7 @@ mod tests {
         // The probe's 401 refuses the token: the source is asked once more, and gives it back.
         connection.update(cx, |connection, cx| {
             let failed = Failed {
+                token_serial: connection.client.current_token_serial(),
                 state: ConnectionState::Unauthorized,
                 challenge: Some(Box::new(Challenge {
                     scheme: "Bearer".into(),
@@ -3724,17 +3766,17 @@ mod tests {
                 not_admitted: false,
                 health: None,
             };
-            connection.refused(failed, true, cx);
+            connection.refused(failed, cx);
         });
         cx.run_until_parked();
         assert_eq!(asked(), 2, "asked once after the probe's refusal");
-        connection.update(cx, |connection, cx| connection.request_refused(cx));
+        connection.update(cx, |connection, cx| connection.refuse_current_token(cx));
         cx.run_until_parked();
         assert_eq!(asked(), 2, "a read refused under that token asked again");
         // A request the server took with it (as the client notes) lets a later refusal ask.
         connection.update(cx, |connection, cx| {
             connection.client().note_refusal_asked(None);
-            connection.request_refused(cx);
+            connection.refuse_current_token(cx);
         });
         cx.run_until_parked();
         assert_eq!(asked(), 3);
@@ -3816,7 +3858,7 @@ mod tests {
         let refused_under = changes(cx);
         let (release, gate) = oneshot::channel::<()>();
         *source.gate.lock().unwrap() = Some(gate.shared());
-        connection.update(cx, |connection, cx| connection.request_refused(cx));
+        connection.update(cx, |connection, cx| connection.refuse_current_token(cx));
         cx.run_until_parked();
         assert_eq!(source.asked.load(Ordering::SeqCst), 2);
         // The renewal comes due while that ask waits.
@@ -4042,7 +4084,7 @@ mod tests {
         cx.run_until_parked();
         let (_never, gate) = oneshot::channel::<()>();
         *first.gate.lock().unwrap() = Some(gate.shared());
-        connection.update(cx, |connection, cx| connection.request_refused(cx));
+        connection.update(cx, |connection, cx| connection.refuse_current_token(cx));
         cx.run_until_parked();
         assert_eq!(
             first.asked.load(Ordering::SeqCst),
@@ -4209,7 +4251,7 @@ mod tests {
         // A read refused: a Refresh meanwhile asks in place of the ask after it.
         let (_held, gate) = oneshot::channel::<()>();
         *source.gate.lock().unwrap() = Some(gate.shared());
-        connection.update(cx, |connection, cx| connection.request_refused(cx));
+        connection.update(cx, |connection, cx| connection.refuse_current_token(cx));
         cx.run_until_parked();
         assert_eq!(source.asked.load(Ordering::SeqCst), 4);
         connection.update(cx, |connection, cx| connection.refresh_token(cx));
@@ -4222,7 +4264,7 @@ mod tests {
         );
         // As the ask after the refusal, it is the one more try: a read it carries that is
         // refused asks nothing more.
-        connection.update(cx, |connection, cx| connection.request_refused(cx));
+        connection.update(cx, |connection, cx| connection.refuse_current_token(cx));
         cx.run_until_parked();
         assert_eq!(source.asked.load(Ordering::SeqCst), 5);
 
@@ -4232,7 +4274,7 @@ mod tests {
         *source.gate.lock().unwrap() = Some(gate.shared());
         connection.update(cx, |connection, cx| {
             connection.client().note_refusal_asked(None);
-            connection.request_refused(cx);
+            connection.refuse_current_token(cx);
         });
         cx.run_until_parked();
         assert_eq!(source.asked.load(Ordering::SeqCst), 6);
@@ -4249,7 +4291,7 @@ mod tests {
         );
         assert!(held.is_canceled(), "the ask after the refusal ended");
         // It is that one more try: a read it carries that is refused asks nothing more.
-        connection.update(cx, |connection, cx| connection.request_refused(cx));
+        connection.update(cx, |connection, cx| connection.refuse_current_token(cx));
         cx.run_until_parked();
         assert_eq!(source.asked.load(Ordering::SeqCst), 7);
 
@@ -4279,7 +4321,7 @@ mod tests {
             connection.watch(cx)
         });
         cx.run_until_parked();
-        connection.update(cx, |connection, cx| connection.request_refused(cx));
+        connection.update(cx, |connection, cx| connection.refuse_current_token(cx));
         cx.run_until_parked();
         assert_eq!(source.asked.load(Ordering::SeqCst), 2);
         let noted = |cx: &mut TestAppContext| {
@@ -4302,7 +4344,7 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(source.asked.load(Ordering::SeqCst), 4);
         assert!(!noted(cx));
-        connection.update(cx, |connection, cx| connection.request_refused(cx));
+        connection.update(cx, |connection, cx| connection.refuse_current_token(cx));
         cx.run_until_parked();
         assert_eq!(
             source.asked.load(Ordering::SeqCst),
@@ -4419,7 +4461,13 @@ mod tests {
         // The probe's 401 to the token held, its one more ask spent.
         let refuse = |connection: &mut Connection, cx: &mut Context<Connection>| {
             connection.asked_after_refusal = true;
-            connection.refused(ConnectionState::Unauthorized.into(), true, cx);
+            connection.refused(
+                Failed {
+                    token_serial: connection.client.current_token_serial(),
+                    ..ConnectionState::Unauthorized.into()
+                },
+                cx,
+            );
         };
         let first = credential(cx);
         connection.update(cx, |connection, cx| {
@@ -4476,6 +4524,7 @@ mod tests {
         let asks_for_one = |connection: &mut Connection, cx: &mut Context<Connection>| {
             // A bare `Bearer` challenge: the server found no token.
             let failed = Failed {
+                token_serial: connection.client.current_token_serial(),
                 state: ConnectionState::Unauthorized,
                 challenge: Some(Box::new(Challenge {
                     scheme: "Bearer".into(),
@@ -4484,7 +4533,7 @@ mod tests {
                 not_admitted: false,
                 health: None,
             };
-            connection.refused(failed, true, cx);
+            connection.refused(failed, cx);
         };
         let first = credential(cx);
         connection.update(cx, |connection, cx| asks_for_one(connection, cx));
@@ -5268,7 +5317,7 @@ mod tests {
             assert!(connection.has_token());
         });
         // A graph's request is refused for it: its renewal is asked for, and given.
-        connection.update(cx, |connection, cx| connection.request_refused(cx));
+        connection.update(cx, |connection, cx| connection.refuse_current_token(cx));
         cx.run_until_parked();
         assert_eq!(asked(), 3, "the renewal asked for");
         let (credential, renewed) = held(cx);
