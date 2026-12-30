@@ -1483,6 +1483,19 @@ impl GraphSession {
                     .update(cx, |connection, cx| connection.read_failed(cx));
             }
             Err(ReadError::Refused(error)) if error.status == 401 => {
+                let client = self.connection.read(cx).client();
+                if error.token_serial != client.current_token_serial() {
+                    // A quiet renewal emits no credential change. Let the caller install
+                    // its failure first, then reload only failed graph data. A refusal
+                    // under the current token follows the ordinary path below.
+                    if client.holds_token() && client.credential_changes() == self.credential {
+                        cx.spawn(async move |this, cx| {
+                            this.update(cx, |this, cx| this.read_failed_again(cx)).ok();
+                        })
+                        .detach();
+                    }
+                    return;
+                }
                 self.read_refused = true;
                 if error.unauthorized == Some(Unauthorized::TokenRefused) {
                     self.token_refused(error.token_serial, cx);
@@ -9678,21 +9691,30 @@ mod tests {
         assert_eq!(asked(), 3, "the lapsed token asked about again");
         assert!(carried("t3"));
 
+        *accepted.lock().unwrap() = "t4";
+        let client = session.update(cx, |session, cx| session.client(cx));
+        let late = client.branches("knowledge").await;
+        assert!(matches!(&late, Err(ReadError::Refused(error)) if error.status == 401));
+        client.renew_token("t4".into(), None);
+        session.update(cx, |session, cx| {
+            session.note_read(&late, cx);
+            // As in read_branches, the failure lands just after note_read.
+            session.branches = Loadable::Failed("refused".into());
+        });
+        cx.run_until_parked();
+        assert_eq!(asked(), 3, "a late read refusal leaves the renewal alone");
+        assert!(carried("t4"));
+        session.read_with(cx, |session, _| {
+            assert!(!session.read_refused);
+            assert!(matches!(session.branches, Loadable::Loaded(_)));
+        });
+
         // A token that never arrives, as a proxy drops it: the 401 refused no token, and the
         // source is asked nothing, as the next would fare no better.
         *accepted.lock().unwrap() = DROPPED;
         session.update(cx, |session, cx| session.reload(cx));
         cx.run_until_parked();
         assert_eq!(asked(), 3, "a token that never arrived asks nothing");
-
-        *accepted.lock().unwrap() = "t4";
-        let client = session.update(cx, |session, cx| session.client(cx));
-        let late = client.branches("knowledge").await;
-        assert!(matches!(&late, Err(ReadError::Refused(error)) if error.status == 401));
-        client.renew_token("t4".into(), None);
-        session.update(cx, |session, cx| session.note_read(&late, cx));
-        cx.run_until_parked();
-        assert_eq!(asked(), 3, "a late read refusal leaves the renewal alone");
     }
 
     /// A graph whose reads were refused because its token never arrived (a proxy dropped it)
