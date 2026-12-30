@@ -350,6 +350,7 @@
     "context": "NodePage && !Editor",
     "bindings": {
       "space": "studio::ToggleInspector",
+      "alt-enter": "studio_node::ShowStoredQueries",
       "j": "studio_node::NextInList",
       "k": "studio_node::PreviousInList"
     }
@@ -413,6 +414,10 @@
       "shift-f8": "studio_query::PreviousProblem",
       "ctrl-.": "studio_query::ApplyFix",
       "f6": "studio_query::ToggleResultsFocus",
+      "ctrl-alt-l": "studio_query::LinkNodes",
+      "ctrl-alt-e": "studio_query::ToggleReviewView",
+      "ctrl-alt-shift-a": "studio_query::ResetArrangement",
+      "ctrl-alt-y": "studio_query::ToggleSource",
       "ctrl-alt-n": "studio_query::NextPage"
     }
   },
@@ -439,10 +444,20 @@
   {
     "context": "QueryResults",
     "bindings": {
+      "ctrl-f": "studio_table::AddFilter",
+      "ctrl-alt-backspace": "studio_table::ClearFilters",
       "ctrl-c": "studio_query::CopyCell",
       "ctrl-shift-c": "studio_query::CopyRow",
+      "enter": "studio_query::OpenRowNode",
       "left": "studio_query::SelectPreviousColumn",
       "right": "studio_query::SelectNextColumn"
+    }
+  },
+  {
+    "context": "QueryResults && editing",
+    "bindings": {
+      "enter": "studio_table::ConfirmEdit",
+      "escape": "studio_table::Cancel"
     }
   },
   {
@@ -572,7 +587,8 @@
     "bindings": {
       "tab": "studio_palette::NextScope",
       "shift-tab": "studio_palette::PreviousScope",
-      "ctrl-enter": "menu::SecondaryConfirm"
+      "ctrl-enter": "menu::SecondaryConfirm",
+      "ctrl-d": "studio_palette::TogglePinnedGraph"
     }
   }
 ]

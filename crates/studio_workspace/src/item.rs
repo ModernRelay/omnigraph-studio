@@ -127,6 +127,24 @@ pub trait Item: Render + Focusable + EventEmitter<ItemEvent> {
         None
     }
 
+    /// The key the tab's modes are kept under (spec 061): its own, or, for the tree or the
+    /// canvas of a query's result, the key of the tab that read it. A saved view's key
+    /// (`view:<id>`) is how a mode is remembered on the view, whichever of its tabs shows it.
+    fn view_family(&self, cx: &App) -> Option<SharedString> {
+        self.dedupe_key(cx)
+    }
+
+    /// Selects `node` where this tab holds it: the node a tree or a canvas of the same result
+    /// had selected, when the person goes back to its table (spec 061). A tab that does not
+    /// hold it keeps its selection.
+    fn select_result_node(
+        &mut self,
+        _node: &studio_actions::NodeId,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+    }
+
     /// The commit the tab is held at, read-only (spec 009); `None` follows its branch's head.
     fn held_at(&self, _cx: &App) -> Option<String> {
         None
@@ -236,6 +254,8 @@ pub trait ItemHandle: 'static {
     fn thing(&self, cx: &App) -> Option<studio_actions::Thing>;
     fn views(&self, cx: &App) -> Vec<studio_actions::ViewLink>;
     fn view_action(&self, kind: studio_actions::ViewKind, cx: &App) -> Option<Box<dyn Action>>;
+    fn view_family(&self, cx: &App) -> Option<SharedString>;
+    fn select_result_node(&self, node: &studio_actions::NodeId, window: &mut Window, cx: &mut App);
     fn held_at(&self, cx: &App) -> Option<String>;
     fn branch(&self, cx: &App) -> Option<String>;
     fn link(&self, cx: &App) -> Option<studio_actions::Link>;
@@ -284,6 +304,14 @@ impl<T: Item> ItemHandle for Entity<T> {
 
     fn view_action(&self, kind: studio_actions::ViewKind, cx: &App) -> Option<Box<dyn Action>> {
         self.read(cx).view_action(kind, cx)
+    }
+
+    fn view_family(&self, cx: &App) -> Option<SharedString> {
+        self.read(cx).view_family(cx)
+    }
+
+    fn select_result_node(&self, node: &studio_actions::NodeId, window: &mut Window, cx: &mut App) {
+        self.update(cx, |item, cx| item.select_result_node(node, window, cx));
     }
 
     fn held_at(&self, cx: &App) -> Option<String> {

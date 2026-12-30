@@ -10,6 +10,7 @@ mod completion;
 mod hover;
 mod name_view;
 mod queries_panel;
+mod result_workspace;
 mod results;
 mod row_note;
 mod schema_view;
@@ -23,7 +24,8 @@ use gpui::{App, AppContext as _, Context, Entity, Global, PathPromptOptions, Win
 use graph_client::api::QueryCatalogEntry;
 use serde_json::{Map, Value};
 use studio_actions::graph::{
-    NewQuery, NewQueryWithText, OpenQueryAt, OpenQueryFile, OpenSource, OpenStoredQuery,
+    NewQuery, NewQueryWithText, OpenQueryAt, OpenQueryFile, OpenScratchView, OpenSource,
+    OpenStoredQuery,
 };
 use studio_workspace::{ItemEvent, PanelPosition, ToastKind, Workspace};
 use ui::IconName;
@@ -67,6 +69,81 @@ fn open_file(
     if !opened {
         return Some(editor);
     }
+    read_into(&editor, path, window, cx);
+    Some(editor)
+}
+
+/// Opens the saved view `id` of a query of the file `path` in a tab of its own, keyed
+/// `view:<id>` as a stored question's and a scratch query's views are (spec 066), or shows the
+/// one open. Several views of one file are several tabs, each with its own answer, arrangement
+/// and values, beside the file's own tab; each reads the file itself, and a change to it made in
+/// one is told to the others as a file changed on disk is. The view's answer runs only when
+/// asked for (`run`); `answer` is one handed over by the tab the view was saved from, shown as it
+/// is. A view that is not of this file opens nothing and says so.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn open_file_view(
+    workspace: &mut Workspace,
+    path: PathBuf,
+    id: &str,
+    draft: Option<view::Draft>,
+    preview: bool,
+    run: bool,
+    answer: Option<result_workspace::ResultWorkspace>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> Option<Entity<QueryEditor>> {
+    let session = workspace.session().cloned()?;
+    let Some((id, query)) = view_of_file(&session, id, &path, cx) else {
+        workspace.show_toast(
+            ToastKind::Error,
+            "That view is not a view of this file's query.",
+            cx,
+        );
+        return None;
+    };
+    let number = view::next_number();
+    let mut opened = false;
+    let tab_path = path.clone();
+    let editor = workspace.open_item_with(
+        view::view_key(&id, None),
+        preview,
+        window,
+        cx,
+        |window, cx| {
+            opened = true;
+            QueryEditor::reading(number, session, tab_path, draft, window, cx)
+        },
+    )?;
+    if !opened {
+        // A tab already open keeps what it shows, saved or not; the answer is asked for only
+        // when the person did.
+        if run {
+            editor.update(cx, |editor, cx| editor.show_answer_of_view(window, cx));
+        }
+        return Some(editor);
+    }
+    // The tab is the view's from the start, before its file is read: the key it opened under
+    // is the view's, and so is every later state (spec 066).
+    editor.update(cx, |editor, cx| {
+        editor
+            .show_view(id, query.name, query.params, run, window, cx)
+            .ok();
+        if let Some(answer) = answer {
+            editor.adopt_answer(answer, cx);
+        }
+    });
+    read_into(&editor, path, window, cx);
+    Some(editor)
+}
+
+/// Reads the file `path` off the main thread into the tab just made for it, which says it is
+/// reading until the text is in; a file that cannot be read closes the tab and says so.
+fn read_into(
+    editor: &Entity<QueryEditor>,
+    path: PathBuf,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
     let read = {
         let path = path.clone();
         cx.background_spawn(async move { crate::view::read_text_file(&path) })
@@ -99,24 +176,44 @@ fn open_file(
             .ok();
     })
     .detach();
-    Some(editor)
 }
 
-/// Opens the tab running the stored query `name`, or the one already open (spec 007). `values`,
-/// a remembered tab's, fill the parameters. A query the catalog has not been read for yet opens
-/// and takes its parameters when it is. With `view`, it is that saved view's tab (spec 024),
-/// and with `preview` the pane's preview tab.
-#[allow(clippy::too_many_arguments)]
+/// What opens a stored query's tab (spec 007, 024, 060).
+#[derive(Default)]
+pub(crate) struct StoredOpen {
+    pub name: String,
+    /// A remembered tab's or a saved view's values for the parameters.
+    pub values: Option<Map<String, Value>>,
+    /// Read at this commit instead of the branch head.
+    pub at_commit: Option<String>,
+    /// The saved view (spec 024) it is the tab of.
+    pub view: Option<String>,
+    /// The pane's preview tab, which the next preview replaces.
+    pub preview: bool,
+    /// The person asked for the answer: a ready read shows it as the tab opens
+    /// ([`QueryEditor::show_when_ready`]). Never a preview, a restored tab or a link.
+    pub run: bool,
+    /// A node whose key fills one parameter, the rest cleared ([`QueryEditor::show_node`]).
+    pub node: Option<studio_actions::graph::StoredNode>,
+}
+
+/// Opens the tab running the stored query `open.name`, or the one already open (spec 007). A
+/// query the catalog has not been read for yet opens and takes its parameters when it is.
 pub(crate) fn open_stored(
     workspace: &mut Workspace,
-    name: String,
-    values: Option<Map<String, Value>>,
-    at_commit: Option<String>,
-    view: Option<String>,
-    preview: bool,
+    open: StoredOpen,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) -> Option<Entity<QueryEditor>> {
+    let StoredOpen {
+        name,
+        values,
+        at_commit,
+        view,
+        preview,
+        run,
+        node,
+    } = open;
     let Some(session) = workspace.session().cloned() else {
         workspace.show_toast(
             ToastKind::Info,
@@ -140,7 +237,7 @@ pub(crate) fn open_stored(
     let number = view::next_number();
     let key = match &view {
         Some(id) => view::view_key(id, at_commit.as_deref()),
-        None => view::stored_key(&name),
+        None => view::stored_key(&name, at_commit.as_deref()),
     };
     let mut made = false;
     let opened = workspace.open_item_with(key, preview, window, cx, |window, cx| {
@@ -156,6 +253,117 @@ pub(crate) fn open_stored(
     if let Some(values) = values.filter(|_| made) {
         editor.update(cx, |editor, cx| editor.fill_params(&values, window, cx));
     }
+    // A node's key replaces what the tab held, so no other node's value stays in it.
+    if let Some(node) = node {
+        let shown = editor.update(cx, |editor, cx| {
+            editor.show_node(&node.param, &node.key, window, cx)
+        });
+        if !shown {
+            workspace.show_toast(
+                ToastKind::Info,
+                "A write from this tab is still going out. Open it again once its outcome is in.",
+                cx,
+            );
+            return Some(editor);
+        }
+    }
+    if run {
+        editor.update(cx, |editor, cx| editor.show_when_ready(window, cx));
+    }
+    Some(editor)
+}
+
+/// The saved view `id` of the graph `session` shows, with its query when it is a view of one.
+fn saved_view(
+    session: &Entity<graph_store::GraphSession>,
+    id: &str,
+    cx: &App,
+) -> Option<studio_settings::SavedView> {
+    let graph = session.read(cx).overrides_key();
+    cx.try_global::<studio_settings::StudioSettings>()?
+        .view(&graph, id)
+        .cloned()
+}
+
+/// The saved view `id` as a view of the query `name` of the file at `path`: what a file's tab may
+/// show. A view of another file, another source or settings that name no one source is not, so a
+/// tab never takes another file's view (spec 065).
+fn view_of_file(
+    session: &Entity<graph_store::GraphSession>,
+    id: &str,
+    path: &std::path::Path,
+    cx: &App,
+) -> Option<(String, studio_settings::ViewQuery)> {
+    let view = saved_view(session, id, cx)?;
+    let key = view.key();
+    let query = view.query?;
+    (query.file_path().map(std::path::Path::new) == Some(path)).then_some((key, query))
+}
+
+/// Opens the saved view `id`, which holds the query it runs itself (spec 065), in a scratch tab
+/// named by the view, or shows the one open. The query is read before the tab is made: it must be
+/// the one read the view names and nothing else, so a view edited by hand into a statement, a
+/// write or other text opens nothing. It runs only when the person asked for the answer.
+fn open_scratch_view(
+    workspace: &mut Workspace,
+    id: &str,
+    preview: bool,
+    run: bool,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> Option<Entity<QueryEditor>> {
+    let session = workspace.session().cloned()?;
+    let graph = session.read(cx).overrides_key();
+    let Some(view) = studio_settings::StudioSettings::get(cx)
+        .view(&graph, id)
+        .cloned()
+    else {
+        workspace.show_toast(ToastKind::Error, "That view was deleted.", cx);
+        return None;
+    };
+    let query = view.query.clone()?;
+    let studio_settings::ViewSource::Inline(text) = query.source.clone() else {
+        workspace.show_toast(
+            ToastKind::Error,
+            format!("“{}” does not hold a query of its own.", view.name),
+            cx,
+        );
+        return None;
+    };
+    if let Err(why) = gq_language::single_read(&text, &query.name) {
+        workspace.show_toast(
+            ToastKind::Error,
+            format!(
+                "“{}” was not opened: its query is not one read ({why}).",
+                view.name
+            ),
+            cx,
+        );
+        return None;
+    }
+    let number = view::next_number();
+    let mut made = false;
+    let editor = workspace.open_item_with(
+        view::view_key(&view.key(), None),
+        preview,
+        window,
+        cx,
+        |window, cx| {
+            made = true;
+            QueryEditor::with_text(number, session, &text, window, cx)
+        },
+    )?;
+    // A tab already open keeps what it shows, saved or not; one only looked at (a preview, with
+    // no answer) takes the answer when it is asked for.
+    editor.update(cx, |editor, cx| {
+        if made {
+            editor
+                .show_view(view.key(), query.name, query.params, run, window, cx)
+                .ok();
+        } else if run {
+            editor.show_answer_of_view(window, cx)
+        }
+    });
     Some(editor)
 }
 
@@ -214,6 +422,8 @@ pub fn init(cx: &mut App) {
             .and_then(|commit| commit.as_str())
             .map(str::to_owned);
         let widths = saved_widths(data);
+        // Edit source was open when the tab was remembered (spec 066).
+        let source = data.get("source").and_then(Value::as_bool).unwrap_or(false);
         if let Some(path) = data.get("path").and_then(|path| path.as_str()) {
             // A file tab keeps its text with the hash of the file's text it was typed over,
             // and says whether it was the file's (`saved`): that is shown only when the file
@@ -227,24 +437,32 @@ pub fn init(cx: &mut App) {
                     .map(str::to_owned),
                 saved: data.get("saved").and_then(Value::as_bool).unwrap_or(false),
             });
-            // The view it showed comes back with it, not run until asked (spec 024).
-            let view = data.get("view").and_then(Value::as_str).and_then(|id| {
-                let graph = workspace.session()?.read(cx).overrides_key();
-                let view = cx
-                    .try_global::<studio_settings::StudioSettings>()?
-                    .view(&graph, id)?;
-                Some((id.to_owned(), view.query.clone()?))
-            });
-            if let Some(editor) =
-                open_file(workspace, PathBuf::from(path), draft, false, window, cx)
-            {
+            // A view's tab comes back as it, keyed by the view and not run until asked (spec 024,
+            // 066); the view deleted or moved since leaves the file's own tab.
+            let view = data
+                .get("view")
+                .and_then(Value::as_str)
+                .filter(|id| view_of_file(&session, id, std::path::Path::new(path), cx).is_some());
+            let editor = match view {
+                Some(id) => open_file_view(
+                    workspace,
+                    PathBuf::from(path),
+                    id,
+                    draft,
+                    false,
+                    false,
+                    None,
+                    window,
+                    cx,
+                ),
+                None => open_file(workspace, PathBuf::from(path), draft, false, window, cx),
+            };
+            if let Some(editor) = editor {
                 editor.update(cx, |editor, cx| {
                     editor.set_column_widths(widths);
+                    editor.set_source_shown(source);
                     if let Some(commit) = at_commit {
                         editor.pin_to(commit, cx);
-                    }
-                    if let Some((id, query)) = view {
-                        editor.show_view(id, query.name, query.params, false, window, cx);
                     }
                 });
             }
@@ -252,7 +470,18 @@ pub fn init(cx: &mut App) {
         }
         let number = view::next_number();
         let text = text.unwrap_or_default();
-        workspace.open_item(format!("query:{number}"), window, cx, |window, cx| {
+        // A scratch tab that was a saved view comes back as it, with its text as it was left:
+        // not run until asked (spec 065). A view deleted since leaves a plain scratch tab.
+        let view = data.get("view").and_then(Value::as_str).and_then(|id| {
+            let query = saved_view(&session, id, cx)?.query?;
+            matches!(query.source, studio_settings::ViewSource::Inline(_))
+                .then(|| (id.to_owned(), query))
+        });
+        let key = match &view {
+            Some((id, _)) => view::view_key(id, at_commit.as_deref()),
+            None => format!("query:{number}"),
+        };
+        let editor = workspace.open_item(key, window, cx, |window, cx| {
             // Its text, even emptied, is the tab's: the example does not fill it again.
             let mut editor = QueryEditor::with_text(number, session, &text, window, cx);
             editor.set_column_widths(widths);
@@ -261,6 +490,14 @@ pub fn init(cx: &mut App) {
             }
             editor
         });
+        if let (Some(editor), Some((id, query))) = (editor, view) {
+            editor.update(cx, |editor, cx| {
+                editor
+                    .show_view(id, query.name, query.params, false, window, cx)
+                    .ok();
+                editor.set_source_shown(source);
+            });
+        }
     });
     studio_workspace::register_item_kind(cx, "stored_query", |data, workspace, window, cx| {
         let Some(name) = data.get("name").and_then(Value::as_str) else {
@@ -268,13 +505,16 @@ pub fn init(cx: &mut App) {
         };
         let text = |key: &str| data.get(key).and_then(Value::as_str).map(str::to_owned);
         let values = data.get("values").and_then(Value::as_object).cloned();
+        // A tab that comes back with the window shows what it was; it never runs by itself.
         let opened = open_stored(
             workspace,
-            name.to_owned(),
-            values,
-            text("at_commit"),
-            text("view"),
-            false,
+            StoredOpen {
+                name: name.to_owned(),
+                values,
+                at_commit: text("at_commit"),
+                view: text("view"),
+                ..StoredOpen::default()
+            },
             window,
             cx,
         );
@@ -315,33 +555,31 @@ pub fn init(cx: &mut App) {
         workspace.register_action(|workspace, action: &OpenQueryFile, window, cx| {
             match &action.path {
                 Some(path) => {
-                    let editor = open_file(
-                        workspace,
-                        PathBuf::from(path),
-                        None,
-                        action.preview,
-                        window,
-                        cx,
-                    );
-                    // A view of one of its queries (spec 024): shown and run with its values.
-                    if let (Some(editor), Some(id)) = (editor, &action.view) {
-                        let view = workspace.session().and_then(|session| {
-                            let graph = session.read(cx).overrides_key();
-                            cx.try_global::<studio_settings::StudioSettings>()?
-                                .view(&graph, id)
-                                .cloned()
-                        });
-                        if let Some(query) = view.and_then(|view| view.query) {
-                            editor.update(cx, |editor, cx| {
-                                editor.show_view(
-                                    id.clone(),
-                                    query.name,
-                                    query.params,
-                                    true,
-                                    window,
-                                    cx,
-                                )
-                            });
+                    // A view of one of its queries (spec 024) opens in its own tab, shown and
+                    // run with its values when asked (spec 066); a file alone opens as the file.
+                    match &action.view {
+                        Some(id) => {
+                            open_file_view(
+                                workspace,
+                                PathBuf::from(path),
+                                id,
+                                None,
+                                action.preview,
+                                action.run,
+                                None,
+                                window,
+                                cx,
+                            );
+                        }
+                        None => {
+                            open_file(
+                                workspace,
+                                PathBuf::from(path),
+                                None,
+                                action.preview,
+                                window,
+                                cx,
+                            );
                         }
                     }
                 }
@@ -368,6 +606,16 @@ pub fn init(cx: &mut App) {
                     .detach();
                 }
             }
+        });
+        workspace.register_action(|workspace, action: &OpenScratchView, window, cx| {
+            open_scratch_view(
+                workspace,
+                &action.id,
+                action.preview,
+                action.run,
+                window,
+                cx,
+            );
         });
         workspace.register_action(|workspace, action: &OpenQueryAt, window, cx| {
             let Some(session) = workspace.session().cloned() else {
@@ -403,11 +651,15 @@ pub fn init(cx: &mut App) {
             });
             open_stored(
                 workspace,
-                action.name.clone(),
-                values,
-                None,
-                action.view.clone(),
-                action.preview,
+                StoredOpen {
+                    name: action.name.clone(),
+                    values,
+                    at_commit: action.at_commit.clone(),
+                    view: action.view.clone(),
+                    preview: action.preview,
+                    run: action.run,
+                    node: action.node.clone(),
+                },
                 window,
                 cx,
             );

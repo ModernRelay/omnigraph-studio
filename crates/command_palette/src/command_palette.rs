@@ -17,6 +17,7 @@
 // `project` and `workspace`; the list, matching and persistence are Studio's own.
 
 pub mod first_run;
+pub mod graph_prefs;
 mod graphs;
 mod matching;
 pub mod organizations;
@@ -40,6 +41,8 @@ use graph_store::scope::ReadScope;
 use graph_store::{EntityKind, GraphSession, Loadable, SessionEvent};
 use serde_json::Value;
 use studio_actions::graph::{OpenQueryFile, OpenSavedView, OpenStoredQuery, OpenType};
+#[cfg(test)]
+use studio_actions::palette::TogglePinnedGraph;
 use studio_actions::palette::{NextScope, PreviousScope, ShowScope};
 use studio_actions::registry::{self, Palette};
 use studio_actions::workspace::{
@@ -59,6 +62,7 @@ use studio_workspace::{ModalPlacement, ModalView};
 /// from the keymap files (`assets/keymaps/`), as every key does.
 pub fn init(cx: &mut App) {
     recent::load(cx);
+    graph_prefs::load(cx);
     cx.observe_new(|workspace: &mut Workspace, _window, _cx| {
         workspace.register_action(|workspace, _: &ToggleCommandPalette, window, cx| {
             open(workspace, Mode::Picker(Scope::All), window, cx);
@@ -127,8 +131,9 @@ fn open(
 pub enum GraphsAt {
     /// The graphs, the first highlighted.
     Graphs,
-    /// Each control plane's clusters.
-    Clusters,
+    /// Connections: an address to connect, what needs a sign-in or a retry, each control
+    /// plane's clusters.
+    Connections,
     /// The sign-in of the control plane whose key ([`graph_store::ControlPlane::key`]) this is:
     /// what a link to one of its clusters asks for first.
     SignIn(String),
@@ -149,8 +154,12 @@ pub fn open_graphs(
     };
     palette.update(cx, |palette, cx| match at {
         GraphsAt::Graphs => {}
-        GraphsAt::Clusters => palette.show_view(graphs::View::Clusters, window, cx),
-        GraphsAt::SignIn(plane) => palette.select_key(Some(format!("sign-in:{plane}")), cx),
+        GraphsAt::Connections => palette.show_view(graphs::View::Connections, window, cx),
+        GraphsAt::SignIn(plane) => {
+            // A control plane's sign-in is a connection, and its row is there.
+            palette.show_view(graphs::View::Connections, window, cx);
+            palette.select_key(Some(format!("sign-in:{plane}")), cx)
+        }
     });
 }
 
@@ -254,7 +263,7 @@ impl Mode {
             Mode::Picker(Scope::All) => {
                 "Search commands, graphs, types, nodes, queries and branches…"
             }
-            Mode::Picker(Scope::Graphs) => "Open a graph…",
+            Mode::Picker(Scope::Graphs) => "Search graphs by name, alias or place…",
             Mode::Picker(Scope::Types) => "Open a type…",
             Mode::Picker(Scope::Nodes) => "Find a node by id or name…",
             Mode::Picker(Scope::Queries) => "Go to a query…",
@@ -376,6 +385,8 @@ enum Row {
     /// A stored query the server serves for this graph.
     Stored {
         action: Opens,
+        /// The technical name, which the row's detail line gives.
+        name: String,
         mutation: bool,
         description: Option<String>,
     },
@@ -484,10 +495,11 @@ fn heading(group: Group) -> &'static str {
         Group::Query => "Queries",
         Group::Node => "Nodes",
         Group::Branch => "Branches",
-        Group::Graph => "Your graphs",
+        // Graphs a source offers are not "yours" until opened (spec 059).
+        Group::Graph => "Graphs",
         // Each offered graph is titled by its source; these name only what has none.
-        Group::Offer => "Add a graph",
-        Group::Way => "More graphs",
+        Group::Offer => "Connect",
+        Group::Way => "More",
         Group::Cluster => "Clusters",
         Group::Other => "Other commands",
     }
@@ -671,6 +683,7 @@ impl CommandPalette {
                     // By the tab, not its title: two files of one name are two tabs.
                     key: format!("query-tab:{}", id.as_u64()),
                     group: Group::Query,
+                    also: String::new(),
                 });
                 rows.push(Row::Tab { id, first_line });
             }
@@ -803,6 +816,7 @@ impl CommandPalette {
                     label: name,
                     key: format!("query-file:{path}"),
                     group: Group::Query,
+                    also: String::new(),
                 };
                 let opens = path.clone();
                 let row = Row::Saved {
@@ -1038,6 +1052,7 @@ impl CommandPalette {
                 label: shown,
                 key: node_key(type_name, &hit.id),
                 group: Group::Node,
+                also: String::new(),
             });
             self.rows.push(Row::Node {
                 action: {
@@ -1067,6 +1082,7 @@ impl CommandPalette {
                 label: format!("More in {type_name}…"),
                 key: format!("{MORE_IN}{type_name}"),
                 group: Group::Node,
+                also: String::new(),
             });
             self.rows.push(Row::MoreIn {
                 type_name: type_name.clone(),
@@ -1080,6 +1096,7 @@ impl CommandPalette {
                 label: format!("{type_name} could not be searched"),
                 key: format!("{RETRY}{type_name}"),
                 group: Group::Node,
+                also: String::new(),
             });
             self.rows.push(Row::Retry {
                 type_name: type_name.clone(),
@@ -1137,6 +1154,10 @@ impl CommandPalette {
         if scope.searches_nodes() && self.nodes_for != self.query.read(cx).text(cx).trim() {
             self.schedule_node_search(cx);
         }
+        // The graphs scopes look into clusters while they are shown ([`Self::discover_clusters`]
+        // does nothing in the others), so one entered by Tab starts discovery now, and not on
+        // whichever notification comes next.
+        self.discover_clusters(cx);
         self.update_matches(cx);
     }
 
@@ -1214,20 +1235,17 @@ impl CommandPalette {
             .graphs
             .as_ref()
             .map_or(graphs::View::Graphs, |graphs| graphs.view);
-        let by_cluster = view == graphs::View::Clusters;
         let in_order = self.mode == Mode::Picker(Scope::Graphs)
             && (view != graphs::View::Graphs || query.is_empty());
         self.matches = if in_order {
-            // The graphs keep the one order of every list of graphs until text is typed, and the
-            // clusters their control planes' order, each under its organization with its graphs
-            // after it: matched, not ranked.
+            // The graphs keep the order of the list (its sections, then place) until text is
+            // typed, and Connections its rows in order, the clusters under their organizations
+            // with their graphs after them: matched, not ranked.
             let pattern = Pattern::new(&normalize_query(&query));
             fixed
                 .iter()
                 .enumerate()
-                .filter(|(_, candidate)| {
-                    include(candidate) && (candidate.group == Group::Cluster) == by_cluster
-                })
+                .filter(|(_, candidate)| include(candidate))
                 .filter_map(|(index, candidate)| {
                     let found = pattern.find(&candidate.label)?;
                     Some(Ranked {
@@ -1237,7 +1255,20 @@ impl CommandPalette {
                 })
                 .collect()
         } else {
-            rank(fixed, &query, &recent::keys(cx), include)
+            // A graph the person pinned, then one opened lately, ranks first among equals.
+            // What was run and what was pinned or opened are separate lists: a graph's place
+            // in one never moves a command's bonus in the other.
+            let actions = recent::keys(cx);
+            let graphs = graphs::boosted(cx);
+            rank(
+                fixed,
+                &query,
+                &matching::Recency {
+                    actions: &actions,
+                    graphs: &graphs,
+                },
+                include,
+            )
         };
         // The nodes found follow in the order they came, not by score: a type that answers
         // later adds rows below and moves none shown. The server matched them; the pattern
@@ -1328,12 +1359,13 @@ impl CommandPalette {
                 .graphs
                 .as_ref()
                 .map_or(graphs::View::Graphs, |graphs| graphs.view);
+            let graphs_tab = self.mode == Mode::Picker(Scope::Graphs);
             for (at, ranked) in self.matches.iter().enumerate() {
                 let candidate = &self.candidates[ranked.index];
                 let title: SharedString = match &self.rows[ranked.index] {
                     // A cluster is listed under its organization, an offered graph under its
                     // source.
-                    Row::Graph(row) if let Some(title) = row.title(view, cx) => title,
+                    Row::Graph(row) if let Some(title) = row.title(view, graphs_tab, cx) => title,
                     _ if recent.contains(&candidate.key) => "Recent".into(),
                     _ => heading(candidate.group).into(),
                 };
@@ -1552,9 +1584,9 @@ impl CommandPalette {
             } => muted(format!("view · {query}")),
             Row::View { type_name, .. } => muted(format!("view · {type_name}")),
             Row::Stored { mutation, .. } => muted(if *mutation {
-                "stored · writes".into()
+                "action · changes data".into()
             } else {
-                "stored".into()
+                "question".into()
             }),
             Row::MoreIn { .. } => muted(format!("up to {NODES_EXPANDED}")),
             Row::Retry { .. } => muted("Retry".into()),
@@ -1658,11 +1690,22 @@ impl CommandPalette {
                 Some(format!("Open view: its filters, order and columns of {type_name}.").into())
             }
             Row::Stored {
-                description: Some(description),
+                name,
+                mutation,
+                description,
                 ..
-            } => Some(description.clone().into()),
-            Row::Stored { .. } => {
-                Some("Open this stored query in a tab, to run on the server.".into())
+            } => {
+                let what = match (mutation, description) {
+                    (true, Some(description)) => format!(
+                        "{description} Changes data: it asks which branch before it writes."
+                    ),
+                    (true, None) => {
+                        "Changes data: it asks which branch before it writes.".to_owned()
+                    }
+                    (false, Some(description)) => format!("{description} Shows its answer."),
+                    (false, None) => "Shows its answer.".to_owned(),
+                };
+                Some(format!("{what} Stored query {name}.").into())
             }
             Row::MoreIn { type_name } => Some(
                 format!(
@@ -1721,6 +1764,7 @@ fn add_action_rows(
             } else {
                 Group::Other
             },
+            also: String::new(),
         });
         rows.push(Row::Action {
             description: documentation.get(name).copied(),
@@ -1745,6 +1789,7 @@ fn add_branch_rows(
             label: name.clone(),
             key: format!("branch:{name}"),
             group: Group::Branch,
+            also: String::new(),
         });
         rows.push(Row::Branch {
             current: *name == session.branch,
@@ -1765,6 +1810,9 @@ fn add_stored_rows(
         name: name.to_owned(),
         view: None,
         preview: false,
+        run: false,
+        node: None,
+        at_commit: None,
     };
     if !window.is_action_available(&open(""), cx) {
         return;
@@ -1774,21 +1822,38 @@ fn add_stored_rows(
         return;
     };
     for query in queries.iter() {
+        // Found by what it is called in words, then by its technical name and what the graph
+        // says it is for (spec 060).
+        let also = [
+            Some(query.name.as_str()),
+            query.description.as_deref(),
+            query.instruction.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" ");
         candidates.push(Candidate {
-            label: query.name.clone(),
+            label: query.title(),
             key: format!("stored-query:{}", query.name),
             group: Group::Query,
+            also,
         });
+        // A person who picks a read asked for its answer, wherever its tab opens; a write only
+        // opens, and asks which branch before it changes anything.
+        let run = !query.mutation;
         rows.push(Row::Stored {
             action: {
                 let open = open(&query.name);
                 Opens::new(move |keep| {
                     Box::new(OpenStoredQuery {
                         preview: !keep,
+                        run,
                         ..open.clone()
                     })
                 })
             },
+            name: query.name.clone(),
             mutation: query.mutation,
             description: query.description.clone(),
         });
@@ -1825,7 +1890,12 @@ fn add_view_rows(
     rows: &mut Vec<Row>,
     candidates: &mut Vec<Candidate>,
 ) {
-    let open = |id: String| OpenSavedView { id, preview: false };
+    // Choosing a view in the palette asks for its answer, in whichever tab it opens.
+    let open = |id: String| OpenSavedView {
+        id,
+        preview: false,
+        run: true,
+    };
     if !window.is_action_available(&open(String::new()), cx) {
         return;
     }
@@ -1838,6 +1908,7 @@ fn add_view_rows(
             label: view.name.clone(),
             key: format!("view:{}", view.key()),
             group: Group::View,
+            also: String::new(),
         });
         rows.push(Row::View {
             action: {
@@ -1898,6 +1969,7 @@ fn add_type_rows(
                 graph_store::EntityKind::Node => Group::NodeType,
                 graph_store::EntityKind::Edge => Group::EdgeType,
             },
+            also: String::new(),
         });
         rows.push(Row::Type {
             count: session.count_of(entity, &name),
@@ -2031,6 +2103,7 @@ impl Render for CommandPalette {
             .on_action(cx.listener(Self::show_scope))
             .on_action(cx.listener(Self::next_scope))
             .on_action(cx.listener(Self::previous_scope))
+            .on_action(cx.listener(Self::toggle_pinned_graph))
             .on_action(cx.listener(Self::go_to))
             .on_action(cx.listener(Self::switch_branch))
             // The reference palette, on Tower's corners: a grey tray holding white inset
@@ -2765,6 +2838,7 @@ mod tests {
                 Some(&OpenSavedView {
                     id: "v1".into(),
                     preview: false,
+                    run: true,
                 })
             );
         });
@@ -2799,11 +2873,71 @@ mod tests {
                     name: "people_titled".into(),
                     view: None,
                     preview: false,
+                    // Choosing a read asks for its answer; a write never runs by being opened.
+                    run: true,
+                    node: None,
+                    at_commit: None,
                 })
             );
             assert_eq!(
                 palette.selected_description().as_deref(),
-                Some("People with a title")
+                Some("People with a title Shows its answer. Stored query people_titled.")
+            );
+            let Row::Stored { action, .. } = &palette.rows[palette.matches[1].index] else {
+                panic!("a stored query's row");
+            };
+            let open = action.open(true);
+            let open = open.as_any().downcast_ref::<OpenStoredQuery>().unwrap();
+            assert!(!open.run, "a write opens and asks; it does not run");
+        });
+    }
+
+    /// Spec 060: a stored query is found by its name in words, its technical name and what the
+    /// graph says it is for; a match in the label ranks first; a write is said to change data.
+    #[gpui::test]
+    async fn stored_queries_are_found_by_title_name_and_description(cx: &mut TestAppContext) {
+        let catalog = json!([
+            {"name": "outstanding_tasks", "description": "Tasks nobody has finished"},
+            {"name": "close_task", "mutation": true, "description": "Mark one task done"},
+            {"name": "people_titled"},
+        ]);
+        let find: Find = Box::new(|_, _| (json!([]), Duration::ZERO));
+        let (session, _) = served(PEOPLE, catalog, find, cx);
+        let (palette, cx) = palette(Scope::Queries, session, cx);
+        let search = |text: &str, cx: &mut VisualTestContext| {
+            let text = text.to_owned();
+            palette.update_in(cx, |palette, window, cx| {
+                palette
+                    .query
+                    .update(cx, |query, cx| query.set_text(text, window, cx))
+            });
+            cx.run_until_parked();
+            listed(&palette, cx)
+        };
+        assert_eq!(
+            search("outstanding tasks", cx),
+            ["stored-query:outstanding_tasks"]
+        );
+        assert_eq!(search("finished", cx), ["stored-query:outstanding_tasks"]);
+        assert_eq!(search("close_task", cx), ["stored-query:close_task"]);
+        assert_eq!(
+            search("task", cx),
+            ["stored-query:close_task", "stored-query:outstanding_tasks"],
+            "a word in the label ranks above one only the description holds"
+        );
+        palette.read_with(cx, |palette, _| {
+            let titles: Vec<_> = palette
+                .matches
+                .iter()
+                .map(|ranked| palette.candidates[ranked.index].label.clone())
+                .collect();
+            assert_eq!(titles, ["Close task", "Outstanding tasks"]);
+            assert_eq!(
+                palette.selected_description().as_deref(),
+                Some(
+                    "Mark one task done Changes data: it asks which branch before it writes. \
+                     Stored query close_task."
+                )
             );
         });
     }
@@ -2988,6 +3122,19 @@ mod tests {
     /// `knowledge` in the list, and that server's connection: what the Graphs scope opens on.
     /// `token` is what the server asks of a request: none, or a 401 to every one without it.
     fn listed_server(token: bool, cx: &mut TestAppContext) -> Entity<Connection> {
+        listed_server_with(
+            token,
+            graph_store::operator_file::OperatorFile::default(),
+            cx,
+        )
+    }
+
+    /// [`listed_server`] with the operator file's `operator`.
+    fn listed_server_with(
+        token: bool,
+        operator: graph_store::operator_file::OperatorFile,
+        cx: &mut TestAppContext,
+    ) -> Entity<Connection> {
         let http = FakeHttpClient::create(move |request| {
             let path = request.uri().path().to_owned();
             let sent = request.headers().contains_key("authorization");
@@ -3034,7 +3181,7 @@ mod tests {
                 http,
                 Arc::new(graph_store::sign_in::MemoryKeychain::default()),
                 list,
-                graph_store::operator_file::OperatorFile::default(),
+                operator,
                 cx,
             );
             registry.update(cx, |registry, cx| {
@@ -3049,48 +3196,70 @@ mod tests {
         connection
     }
 
-    /// Graphs lists the list's graph by where it lives and one way to add more; Add lists the
-    /// server's other graph under its source, and an address typed in Graphs is carried there.
+    /// Graphs is one list: the list's graph and the server's other graph, each by where it lives,
+    /// and one way to Connections. An address typed in Graphs is carried there.
     #[gpui::test]
-    async fn graphs_lists_your_graphs_and_add_what_the_sources_offer(cx: &mut TestAppContext) {
+    async fn graphs_is_one_list_of_what_is_known_and_what_is_offered(cx: &mut TestAppContext) {
         listed_server(false, cx);
         let session = session(cx);
         let (palette, cx) = palette(Scope::Graphs, session, cx);
         assert_eq!(
             listed(&palette, cx),
-            vec!["graph:server:https://server.test/knowledge", "show:add"]
+            vec![
+                "graph:server:https://server.test/knowledge",
+                "offer:server:https://server.test/notes",
+                "show:connections"
+            ]
         );
-        let label = palette.read_with(cx, |palette, _| {
-            palette.candidates[palette.matches[0].index].label.clone()
+        let labels = palette.read_with(cx, |palette, _| {
+            palette
+                .matches
+                .iter()
+                .map(|ranked| palette.candidates[ranked.index].label.clone())
+                .collect::<Vec<_>>()
         });
-        assert_eq!(label, "knowledge · server.test");
+        assert_eq!(
+            labels,
+            [
+                "knowledge · server.test",
+                "notes · server.test",
+                "Connections…"
+            ]
+        );
+        // A graph offered is not a step apart from one listed: both are titled by where they
+        // live, and ↵ opens either.
+        let titles = palette.read_with(cx, |palette, cx| {
+            palette
+                .rows
+                .iter()
+                .filter_map(|row| match row {
+                    Row::Graph(row) => row.title(graphs::View::Graphs, true, cx),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(titles, ["server.test", "server.test"]);
         palette.update_in(cx, |palette, window, cx| {
-            palette.show_view(graphs::View::Add, window, cx)
+            palette.show_view(graphs::View::Connections, window, cx)
         });
         cx.run_until_parked();
         assert_eq!(
             listed(&palette, cx),
-            vec!["show:graphs", "offer:server:https://server.test/notes"]
+            vec!["show:graphs", "local-graph"],
+            "a healthy server has nothing to connect"
         );
-        let title = palette.read_with(cx, |palette, cx| {
-            palette.layout(cx).iter().find_map(|shown| match shown {
-                Shown::Label { text, .. } if text.starts_with("From") => Some(text.clone()),
-                _ => None,
-            })
-        });
-        assert_eq!(title.as_deref(), Some("From server.test"));
         palette.update_in(cx, |palette, window, cx| {
             palette.show_view(graphs::View::Graphs, window, cx)
         });
         type_text(&palette, "https://graphs.example.com", cx);
-        assert_eq!(listed(&palette, cx), vec!["show:add"]);
+        assert_eq!(listed(&palette, cx), vec!["show:connections"]);
         palette.update_in(cx, |palette, window, cx| {
             palette.run_selected(false, window, cx)
         });
         let text = palette.read_with(cx, |palette, cx| palette.query.read(cx).text(cx));
         assert_eq!(
             text, "https://graphs.example.com",
-            "the address goes to Add"
+            "the address goes to Connections"
         );
         assert_eq!(
             listed(&palette, cx).first().map(String::as_str),
@@ -3164,15 +3333,21 @@ mod tests {
         assert_eq!(entries, 0, "nothing is added to the list");
     }
 
-    /// A server that asks for a token before it lists its graphs is a row of Add, under its
-    /// source, marked so; its panel holds the token field and Connect, as a listed graph's does.
+    /// A server that asks for a token before it lists its graphs is a row of Connections, under
+    /// its source, marked so; its panel holds the token field and Connect, as a listed graph's
+    /// does. The list of graphs says only that Connections has something to look at.
     #[gpui::test]
-    async fn add_lists_a_server_that_asks_for_a_token(cx: &mut TestAppContext) {
+    async fn connections_lists_a_server_that_asks_for_a_token(cx: &mut TestAppContext) {
         listed_server(true, cx);
         let session = session(cx);
         let (palette, cx) = palette(Scope::Graphs, session, cx);
+        let label = palette.read_with(cx, |palette, _| {
+            let last = palette.matches.last().expect("rows");
+            palette.candidates[last.index].label.clone()
+        });
+        assert_eq!(label, "Connections… · 1 to look at");
         palette.update_in(cx, |palette, window, cx| {
-            palette.show_view(graphs::View::Add, window, cx)
+            palette.show_view(graphs::View::Connections, window, cx)
         });
         cx.run_until_parked();
         let rows = listed(&palette, cx);
@@ -3194,15 +3369,12 @@ mod tests {
         );
     }
 
-    /// ↵ on a graph offered adds it to the list and opens it.
+    /// ↵ on a graph offered opens it, and keeps it in the list: no step of adding comes first.
     #[gpui::test]
-    async fn an_offered_graph_is_added_and_opened(cx: &mut TestAppContext) {
+    async fn an_offered_graph_is_opened_and_kept(cx: &mut TestAppContext) {
         listed_server(false, cx);
         let session = session(cx);
         let (palette, cx) = palette(Scope::Graphs, session, cx);
-        palette.update_in(cx, |palette, window, cx| {
-            palette.show_view(graphs::View::Add, window, cx)
-        });
         type_text(&palette, "notes", cx);
         assert_eq!(
             listed(&palette, cx).first().map(String::as_str),
@@ -3324,10 +3496,10 @@ mod tests {
         assert!(!Scope::Types.includes(Group::Graph));
     }
 
-    /// By cluster lists each organization's clusters under its name, says why an organization
+    /// Connections lists each organization's clusters under its name, says why an organization
     /// shows none, and draws a cluster's panel.
     #[gpui::test]
-    async fn by_cluster_lists_clusters_and_manages_one(cx: &mut TestAppContext) {
+    async fn connections_lists_clusters_and_manages_one(cx: &mut TestAppContext) {
         listed_server(false, cx);
         let plane = cx.update(|cx| {
             ConnectionRegistry::global(cx).update(cx, |registry, cx| {
@@ -3388,37 +3560,1322 @@ mod tests {
         let session = session(cx);
         let (palette, cx) = palette(Scope::Graphs, session, cx);
         palette.update_in(cx, |palette, window, cx| {
-            palette.show_view(graphs::View::Clusters, window, cx)
+            palette.show_view(graphs::View::Connections, window, cx)
         });
         cx.run_until_parked();
         let rows = listed(&palette, cx);
-        assert_eq!(rows.len(), 4, "{rows:?}");
+        // The picker looked into the cluster by itself, and its server does not answer here: it
+        // is a connection to look at, before the clusters.
+        assert_eq!(rows.len(), 6, "{rows:?}");
         assert_eq!(rows[0], "show:graphs");
+        assert_eq!(rows[1], "server:https://acme.test");
         assert!(
-            rows[1].starts_with("cluster:") && rows[1].ends_with("/org_1/01C"),
+            rows[2].starts_with("cluster:") && rows[2].ends_with("/org_1/01C"),
             "{rows:?}"
         );
-        assert_eq!(rows[2], "note:Quiet:No clusters yet");
+        assert_eq!(rows[3], "note:Quiet:No clusters yet");
         // A read the control plane refused offers what ends it.
-        assert_eq!(rows[3], "note:Refused:Refused's clusters could not be read");
-        palette.update_in(cx, |palette, _, cx| palette.select(3, cx));
+        assert_eq!(rows[4], "note:Refused:Refused's clusters could not be read");
+        assert_eq!(
+            rows[5], "local-graph",
+            "a graph on this computer stays reachable"
+        );
+        palette.update_in(cx, |palette, _, cx| palette.select(4, cx));
         cx.run_until_parked();
         assert_eq!(
             palette.update_in(cx, |palette, window, cx| palette.enter_says(window, cx)),
             Some(("Sign in with another account", false))
         );
-        palette.update_in(cx, |palette, _, cx| palette.select(2, cx));
+        palette.update_in(cx, |palette, _, cx| palette.select(3, cx));
         cx.run_until_parked();
         assert_eq!(
             palette.update_in(cx, |palette, window, cx| palette.enter_says(window, cx)),
             None,
             "a note with nothing to run runs nothing"
         );
-        palette.update_in(cx, |palette, _, cx| palette.select(1, cx));
+        palette.update_in(cx, |palette, _, cx| palette.select(2, cx));
         cx.run_until_parked();
         assert!(
             cx.debug_bounds("palette-graph-panel").is_some(),
             "the cluster's panel is drawn"
         );
+    }
+    /// The keys of the graph rows in the order listed, with the title each takes.
+    fn sections(
+        palette: &Entity<CommandPalette>,
+        cx: &mut VisualTestContext,
+    ) -> Vec<(String, String)> {
+        palette.read_with(cx, |palette, cx| {
+            palette
+                .matches
+                .iter()
+                .filter_map(|ranked| match &palette.rows[ranked.index] {
+                    Row::Graph(row) if row.pinnable().is_some() => Some((
+                        palette.candidates[ranked.index].key.clone(),
+                        row.title(graphs::View::Graphs, true, cx)
+                            .map(|title| title.to_string())
+                            .unwrap_or_default(),
+                    )),
+                    _ => None,
+                })
+                .collect()
+        })
+    }
+
+    /// A pinned graph leads the list in its own section, once, whether the list holds it or a
+    /// source only offers it; a graph opened lately follows in Recent; the rest keep their
+    /// place order. Unpinning puts a graph back and removes nothing.
+    #[gpui::test]
+    async fn pinned_then_recent_then_the_rest_each_graph_once(cx: &mut TestAppContext) {
+        listed_server(false, cx);
+        let session = session(cx);
+        let (palette, cx) = palette(Scope::Graphs, session, cx);
+        let notes =
+            graph_store::graph_list::Address::server("https://server.test", "notes").unwrap();
+        let knowledge =
+            graph_store::graph_list::Address::server("https://server.test", "knowledge").unwrap();
+        // `notes` is only offered; it can be pinned all the same.
+        palette.update_in(cx, |palette, _, cx| palette.select(1, cx));
+        palette.update_in(cx, |palette, window, cx| {
+            palette.toggle_pinned_graph(&TogglePinnedGraph, window, cx)
+        });
+        assert_eq!(
+            sections(&palette, cx),
+            [
+                (
+                    "offer:server:https://server.test/notes".to_owned(),
+                    "Pinned".to_owned()
+                ),
+                (
+                    "graph:server:https://server.test/knowledge".to_owned(),
+                    "server.test".to_owned()
+                ),
+            ]
+        );
+        // Opened lately and pinned is one row, in Pinned.
+        cx.update(|_, cx| {
+            graph_prefs::record_open(&notes.key(), cx);
+            graph_prefs::record_open(&knowledge.key(), cx);
+        });
+        palette.update_in(cx, |palette, _, cx| palette.refresh_graphs(cx));
+        assert_eq!(
+            sections(&palette, cx),
+            [
+                (
+                    "offer:server:https://server.test/notes".to_owned(),
+                    "Pinned".to_owned()
+                ),
+                (
+                    "graph:server:https://server.test/knowledge".to_owned(),
+                    "Recent".to_owned()
+                ),
+            ]
+        );
+        // The highlight followed the graph it was on.
+        let key = palette.read_with(cx, |palette, _| palette.selected_key());
+        assert_eq!(
+            key.as_deref(),
+            Some("offer:server:https://server.test/notes")
+        );
+        // Unpin: it falls back among the rest, and is still offered; nothing was added or removed.
+        palette.update_in(cx, |palette, window, cx| {
+            palette.toggle_pinned_graph(&TogglePinnedGraph, window, cx)
+        });
+        assert_eq!(
+            sections(&palette, cx),
+            [
+                (
+                    "graph:server:https://server.test/knowledge".to_owned(),
+                    "Recent".to_owned()
+                ),
+                (
+                    "offer:server:https://server.test/notes".to_owned(),
+                    "Recent".to_owned()
+                ),
+            ]
+        );
+        let registry = cx.update(|_, cx| ConnectionRegistry::global(cx));
+        cx.update(|_, cx| {
+            let registry = registry.read(cx);
+            assert!(registry.lists(&knowledge));
+            assert!(
+                !registry.lists(&notes),
+                "pinning and unpinning added nothing"
+            );
+            assert_eq!(registry.entries().len(), 1);
+        });
+    }
+
+    /// Recent holds the last few graphs opened and no more, each by its full address.
+    #[test]
+    fn recent_graphs_are_bounded() {
+        assert_eq!(graph_prefs::RECENT_CAP, 8);
+        let cx = gpui::TestAppContext::single();
+        cx.update(|cx| {
+            for n in 0..graph_prefs::RECENT_CAP + 4 {
+                graph_prefs::record_open(&format!("server:https://h.test/g{n}"), cx);
+            }
+            let recent = graph_prefs::recent(cx);
+            assert_eq!(recent.len(), graph_prefs::RECENT_CAP);
+            assert_eq!(
+                recent[0],
+                format!("server:https://h.test/g{}", graph_prefs::RECENT_CAP + 3)
+            );
+            // A graph removed from the list takes its pin and its place with it.
+            graph_prefs::toggle_pin(&recent[0], cx);
+            graph_prefs::forget(&recent[0], cx);
+            assert!(!graph_prefs::pinned(cx).contains(&recent[0]));
+            assert!(!graph_prefs::recent(cx).contains(&recent[0]));
+        });
+    }
+
+    /// A search finds a graph by its name, by where it lives, and by the name the operator file
+    /// gives it, and the alias is said in the row.
+    #[gpui::test]
+    async fn a_graph_is_found_by_name_place_or_alias(cx: &mut TestAppContext) {
+        let operator = graph_store::operator_file::OperatorFile::parse(
+            std::env::temp_dir()
+                .join("omnigraph-home")
+                .join("config.yaml"),
+            "version: 1\ntargets:\n  staging:\n    kind: server\n    endpoint: https://server.test/\n    \
+             auth: {provider: anonymous}\n    default_graph: notes\n",
+        );
+        listed_server_with(false, operator, cx);
+        let session = session(cx);
+        let (palette, cx) = palette(Scope::Graphs, session, cx);
+        for (text, found) in [
+            ("knowledge", "graph:server:https://server.test/knowledge"),
+            ("staging", "offer:server:https://server.test/notes"),
+        ] {
+            type_text(&palette, text, cx);
+            assert_eq!(
+                listed(&palette, cx).first().map(String::as_str),
+                Some(found),
+                "{text}"
+            );
+        }
+        // Where a graph lives finds every graph there.
+        type_text(&palette, "server.test", cx);
+        let rows = listed(&palette, cx);
+        assert!(rows.contains(&"graph:server:https://server.test/knowledge".to_owned()));
+        assert!(rows.contains(&"offer:server:https://server.test/notes".to_owned()));
+        type_text(&palette, "staging", cx);
+        let label = palette.read_with(cx, |palette, _| {
+            palette.candidates[palette.matches[0].index].label.clone()
+        });
+        assert_eq!(label, "notes · server.test · staging");
+        // The environment's... a name that matches nothing leaves only the way to Connections
+        // or nothing at all, never a guess.
+        type_text(&palette, "zzzz", cx);
+        assert!(listed(&palette, cx).is_empty());
+    }
+
+    /// The same graph offered by the operator file and listed by its server is one row, by its
+    /// canonical address; the same name on two servers is two rows that say where each lives.
+    #[gpui::test]
+    async fn a_graph_is_listed_once_by_address_and_the_same_name_says_where(
+        cx: &mut TestAppContext,
+    ) {
+        let operator = graph_store::operator_file::OperatorFile::parse(
+            std::env::temp_dir()
+                .join("omnigraph-home")
+                .join("config.yaml"),
+            "version: 1\ntargets:\n  a:\n    kind: server\n    endpoint: HTTPS://Server.test:443/\n    \
+             auth: {provider: anonymous}\n    default_graph: notes\n  b:\n    kind: server\n    \
+             endpoint: https://other.test/\n    auth: {provider: anonymous}\n    default_graph: notes\n",
+        );
+        listed_server_with(false, operator, cx);
+        let session = session(cx);
+        let (palette, cx) = palette(Scope::Graphs, session, cx);
+        let rows = listed(&palette, cx);
+        assert_eq!(
+            rows.iter()
+                .filter(|key| key.ends_with("server.test/notes"))
+                .count(),
+            1,
+            "{rows:?}"
+        );
+        let notes: Vec<String> = palette.read_with(cx, |palette, _| {
+            palette
+                .matches
+                .iter()
+                .map(|ranked| palette.candidates[ranked.index].label.clone())
+                .filter(|label| label.starts_with("notes"))
+                .collect()
+        });
+        assert!(
+            notes
+                .iter()
+                .any(|label| label.starts_with("notes · server.test")),
+            "{notes:?}"
+        );
+        assert!(
+            notes
+                .iter()
+                .any(|label| label.starts_with("notes · other.test")),
+            "{notes:?}"
+        );
+    }
+
+    /// A server whose credential may neither list nor discover graphs: it answers its health and
+    /// refuses the rest.
+    fn locked_server(cx: &mut TestAppContext) {
+        let http = FakeHttpClient::create(move |request| {
+            let path = request.uri().path().to_owned();
+            async move {
+                let (status, body) = if path.ends_with("/healthz") {
+                    (
+                        200,
+                        json!({"status": "ok", "version": "0.14.0", "internal_schema_version": 16})
+                            .to_string(),
+                    )
+                } else {
+                    (
+                        403,
+                        json!({"error": "forbidden", "code": "forbidden"}).to_string(),
+                    )
+                };
+                Ok(Response::builder()
+                    .status(status)
+                    .header(graph_client::CONTRACT_HEADER, graph_client::CONTRACT)
+                    .body(AsyncBody::from(body))
+                    .unwrap())
+            }
+        });
+        cx.update(|cx| {
+            let registry = ConnectionRegistry::init_with_for_tests(
+                http,
+                Arc::new(graph_store::sign_in::MemoryKeychain::default()),
+                graph_store::graph_list::GraphList::new(),
+                graph_store::operator_file::OperatorFile::default(),
+                cx,
+            );
+            registry.update(cx, |registry, cx| {
+                let connection = registry
+                    .add_server("https://locked.test", cx)
+                    .expect("a usable server address");
+                connection.update(cx, |c, cx| c.connect(cx));
+            });
+        });
+        cx.run_until_parked();
+    }
+
+    /// A server that lists no graphs to the person's credential is asked for a graph by its ID,
+    /// in Connections, and opening it keeps it in the list.
+    #[gpui::test]
+    async fn a_graph_is_opened_by_id_where_listing_is_denied(cx: &mut TestAppContext) {
+        locked_server(cx);
+        cx.run_until_parked();
+        let session = session(cx);
+        let (palette, cx) = palette(Scope::Graphs, session, cx);
+        palette.update_in(cx, |palette, window, cx| {
+            palette.show_view(graphs::View::Connections, window, cx)
+        });
+        cx.run_until_parked();
+        assert!(
+            listed(&palette, cx).contains(&"open-by-id:https://locked.test".to_owned()),
+            "{:?}",
+            listed(&palette, cx)
+        );
+        type_text(&palette, "secrets", cx);
+        assert_eq!(
+            listed(&palette, cx),
+            ["open-by-id:https://locked.test"],
+            "what is typed names the graph"
+        );
+        assert_eq!(
+            palette.update_in(cx, |palette, window, cx| palette.enter_says(window, cx)),
+            Some(("Open", true))
+        );
+        palette.update_in(cx, |palette, window, cx| {
+            palette.run_selected(false, window, cx)
+        });
+        cx.run_until_parked();
+        let address =
+            graph_store::graph_list::Address::server("https://locked.test", "secrets").unwrap();
+        cx.update(|_, cx| {
+            let registry = ConnectionRegistry::global(cx).read(cx);
+            assert!(
+                !registry.lists(&address),
+                "an ID nothing says exists is not saved before a window opens it"
+            );
+            assert!(registry.tried(&address.key()).is_some(), "it is tried");
+        });
+    }
+
+    /// What is typed to find a cluster also reads as an ID: the cluster takes the highlight, and
+    /// the way to open it by ID follows the rows that name something.
+    #[gpui::test]
+    async fn a_cluster_found_by_name_outranks_opening_it_by_id(cx: &mut TestAppContext) {
+        locked_server(cx);
+        plane_with_cluster_names(&["prod", "staging"], cx);
+        let session = session(cx);
+        let (palette, cx) = palette(Scope::Graphs, session, cx);
+        palette.update_in(cx, |palette, window, cx| {
+            palette.show_view(graphs::View::Connections, window, cx)
+        });
+        type_text(&palette, "prod", cx);
+        let rows = listed(&palette, cx);
+        assert_eq!(
+            rows.last().map(String::as_str),
+            Some("open-by-id:https://locked.test"),
+            "{rows:?}"
+        );
+        assert!(rows.len() > 1, "the cluster is listed too: {rows:?}");
+        let selected = palette.read_with(cx, |palette, _| palette.selected_key());
+        assert_ne!(
+            selected.as_deref(),
+            Some("open-by-id:https://locked.test"),
+            "the cluster is highlighted, not a guess at an ID"
+        );
+    }
+
+    /// The scope opens on the list of graphs, whatever was typed in Connections, and Esc on a
+    /// highlighted row never opens another: a row that arrives after the highlight does not
+    /// take it.
+    #[gpui::test]
+    async fn a_row_arriving_later_does_not_take_the_highlight(cx: &mut TestAppContext) {
+        listed_server(false, cx);
+        let session = session(cx);
+        let (palette, cx) = palette(Scope::Graphs, session, cx);
+        palette.update_in(cx, |palette, _, cx| palette.select(1, cx));
+        let before = palette.read_with(cx, |palette, _| palette.selected_key());
+        // A new server lists a graph that sorts before every other.
+        let registry = cx.update(|_, cx| ConnectionRegistry::global(cx));
+        registry.update(cx, |registry, cx| {
+            let c = registry.add_server_for_tests("aaa", "https://aaa.test", None, cx);
+            c.update(cx, |c, cx| c.connect(cx));
+        });
+        cx.run_until_parked();
+        let after = palette.read_with(cx, |palette, _| palette.selected_key());
+        assert_eq!(before, after, "the highlight stays on its graph");
+    }
+    /// Signs a control plane in to one organization of `n` ready clusters, `c0.test` and on.
+    fn plane_with_clusters(n: usize, cx: &mut TestAppContext) -> Entity<graph_store::ControlPlane> {
+        let names: Vec<String> = (0..n).map(|n| format!("c{n}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        plane_with_cluster_names(&names, cx)
+    }
+
+    /// Signs a control plane in to one organization of ready clusters called `names`, whose
+    /// endpoints are `c0.test` and on.
+    fn plane_with_cluster_names(
+        names: &[&str],
+        cx: &mut TestAppContext,
+    ) -> Entity<graph_store::ControlPlane> {
+        let plane = cx.update(|cx| {
+            ConnectionRegistry::global(cx).update(cx, |registry, cx| {
+                registry.hold_cloud_for_tests("https://control.test", cx)
+            })
+        });
+        let clusters: Vec<Value> = names
+            .iter()
+            .enumerate()
+            .map(|(n, name)| {
+                json!({
+                    "cluster_id": format!("01C{n:03}"), "name": name,
+                    "incarnation": "01I", "canonical_root": "s3://b/c",
+                    "binding": {"mode": "github", "repository": "a/g", "ref": "main"},
+                    "state": "ready", "cell": {"namespace": "ns", "cluster": "cell"},
+                    "created_by": "u", "created_at": "2026-11-01T00:00:00Z",
+                    "data_endpoint": format!("https://c{n}.test"),
+                    "mcp_url": format!("https://c{n}.test/mcp"),
+                })
+            })
+            .collect();
+        let listed: control_client::Envelope<control_client::ClusterList> =
+            serde_json::from_value(json!({
+                "data": {"clusters": clusters},
+                "meta": {"provenance": "service_db", "assurance": "observed", "stale": false,
+                         "observed_at": "2026-11-05T00:00:00Z"},
+            }))
+            .unwrap();
+        plane.update(cx, |plane, cx| {
+            plane.signed_in_for_test(
+                vec![control_client::OrganizationSummary {
+                    organization_id: "org_1".into(),
+                    name: Some("Acme".into()),
+                }],
+                vec![("org_1".into(), graph_store::Listing::Listed(listed))],
+                cx,
+            )
+        });
+        plane
+    }
+
+    fn discovery(palette: &Entity<CommandPalette>, cx: &mut VisualTestContext) -> (usize, usize) {
+        palette.read_with(cx, |palette, _| {
+            palette
+                .graphs
+                .as_ref()
+                .map_or((0, 0), |graphs| graphs.discovery())
+        })
+    }
+
+    /// Clusters that fail at once (here, no sign-in to get their token with) hold no place: every
+    /// cluster is looked into, without the person opening one, and each once.
+    #[gpui::test]
+    async fn clusters_that_fail_do_not_stall_the_rest(cx: &mut TestAppContext) {
+        listed_server(false, cx);
+        let total = graphs::DISCOVERY_WINDOW * 2 + 3;
+        plane_with_clusters(total, cx);
+        let session = session(cx);
+        let (palette, cx) = palette(Scope::Graphs, session, cx);
+        cx.run_until_parked();
+        assert_eq!(
+            discovery(&palette, cx),
+            (0, total),
+            "all started, none waiting"
+        );
+        palette.update_in(cx, |palette, _, cx| palette.refresh_graphs(cx));
+        cx.run_until_parked();
+        assert_eq!(discovery(&palette, cx).1, total, "each once");
+    }
+
+    /// Clusters that never answer hold places for their time and no longer, so no more than the
+    /// window are in flight, and every cluster is looked into in the end.
+    #[gpui::test]
+    async fn silent_clusters_hold_the_window_only_for_their_time(cx: &mut TestAppContext) {
+        listed_server(false, cx);
+        let total = graphs::DISCOVERY_WINDOW * 2 + 3;
+        let plane = plane_with_clusters(total, cx);
+        // Their connections are made and left waiting, as a cluster that does not answer is.
+        cx.update(|cx| {
+            let registry = ConnectionRegistry::global(cx);
+            let clusters = match plane.read(cx).listing("org_1") {
+                Some(graph_store::Listing::Listed(listed)) => listed.data.clusters.clone(),
+                _ => panic!("the clusters"),
+            };
+            for cluster in clusters {
+                let connection = registry
+                    .update(cx, |registry, cx| {
+                        registry.open_cluster(&plane, "org_1", &cluster, cx)
+                    })
+                    .expect("a cluster's connection");
+                connection.update(cx, |c, _| {
+                    c.state = graph_store::ConnectionState::Connecting
+                });
+            }
+        });
+        let session = session(cx);
+        let (palette, cx) = palette(Scope::Graphs, session, cx);
+        cx.run_until_parked();
+        assert_eq!(
+            discovery(&palette, cx),
+            (graphs::DISCOVERY_WINDOW, graphs::DISCOVERY_WINDOW)
+        );
+        let mut rounds = 0;
+        while discovery(&palette, cx).1 < total && rounds < 5 {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_secs(21));
+            cx.run_until_parked();
+            let (in_window, _) = discovery(&palette, cx);
+            assert!(in_window <= graphs::DISCOVERY_WINDOW, "{in_window}");
+            rounds += 1;
+        }
+        assert_eq!(
+            discovery(&palette, cx).1,
+            total,
+            "every cluster was looked into"
+        );
+        assert_eq!(rounds, 2, "a window at a time: 8, 16, then the last 3");
+    }
+
+    /// A picker closed before a cluster is started never starts it.
+    #[gpui::test]
+    async fn a_closed_picker_starts_no_more_clusters(cx: &mut TestAppContext) {
+        listed_server(false, cx);
+        let total = graphs::DISCOVERY_WINDOW * 2;
+        let plane = plane_with_clusters(total, cx);
+        cx.update(|cx| {
+            let registry = ConnectionRegistry::global(cx);
+            let clusters = match plane.read(cx).listing("org_1") {
+                Some(graph_store::Listing::Listed(listed)) => listed.data.clusters.clone(),
+                _ => panic!("the clusters"),
+            };
+            for cluster in clusters {
+                let connection = registry
+                    .update(cx, |registry, cx| {
+                        registry.open_cluster(&plane, "org_1", &cluster, cx)
+                    })
+                    .expect("a cluster's connection");
+                connection.update(cx, |c, _| {
+                    c.state = graph_store::ConnectionState::Connecting
+                });
+            }
+        });
+        let session = session(cx);
+        let (palette, cx) = palette(Scope::Graphs, session, cx);
+        cx.run_until_parked();
+        let watched = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                ConnectionRegistry::global(cx)
+                    .read(cx)
+                    .connections
+                    .iter()
+                    .filter(|c| c.read(cx).watched())
+                    .count()
+            })
+        };
+        assert!(watched(cx) >= graphs::DISCOVERY_WINDOW);
+        // Closed: the host lets go of it, and so does the test.
+        let host = cx.update(|window, _| window.root::<Host>().flatten().expect("the host"));
+        host.update(cx, |host, cx| {
+            host.palette = None;
+            cx.notify();
+        });
+        drop(palette);
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(60));
+        cx.run_until_parked();
+        assert_eq!(
+            watched(cx),
+            0,
+            "no place is held and nothing is watched after it closes"
+        );
+    }
+
+    /// The watched connections of the registry.
+    fn watched_count(cx: &mut VisualTestContext) -> usize {
+        cx.update(|_, cx| {
+            ConnectionRegistry::global(cx)
+                .read(cx)
+                .connections
+                .iter()
+                .filter(|c| c.read(cx).watched())
+                .count()
+        })
+    }
+
+    /// Clusters an earlier picker discovered stay in the registry, and a later picker, of any
+    /// scope, watches none of them beyond its window: the bound holds for every picker, not only
+    /// the first of the run.
+    #[gpui::test]
+    async fn a_reopened_picker_watches_no_more_than_its_window(cx: &mut TestAppContext) {
+        listed_server(false, cx);
+        let total = graphs::DISCOVERY_WINDOW * 2 + 3;
+        let plane = plane_with_clusters(total, cx);
+        // Ready clusters of an earlier picker, all held by the registry.
+        cx.update(|cx| {
+            let registry = ConnectionRegistry::global(cx);
+            let clusters = match plane.read(cx).listing("org_1") {
+                Some(graph_store::Listing::Listed(listed)) => listed.data.clusters.clone(),
+                _ => panic!("the clusters"),
+            };
+            for cluster in clusters {
+                registry
+                    .update(cx, |registry, cx| {
+                        registry.open_cluster(&plane, "org_1", &cluster, cx)
+                    })
+                    .expect("a cluster's connection")
+                    .update(cx, |c, _| {
+                        c.state = graph_store::ConnectionState::Connecting
+                    });
+            }
+        });
+        let session = session(cx);
+        let (first, vcx) = palette(Scope::Graphs, session.clone(), cx);
+        let host = vcx.update(|window, _| window.root::<Host>().flatten().expect("the host"));
+        host.update(vcx, |host, cx| {
+            host.palette = None;
+            cx.notify();
+        });
+        drop(first);
+        vcx.run_until_parked();
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_secs(60));
+        vcx.run_until_parked();
+        assert_eq!(watched_count(vcx), 0, "the first picker let go of all");
+        // Any picker opens, as P and B do: the listed server, and a window of clusters.
+        let (_second, vcx) = palette(Scope::Nodes, session, cx);
+        vcx.run_until_parked();
+        let watched = watched_count(vcx);
+        assert!(
+            watched <= 1 + graphs::DISCOVERY_WINDOW,
+            "{watched} watched of {total} held"
+        );
+    }
+
+    /// A graph's pins and recents do not move a command's recency: a command run last still
+    /// ranks first, with graphs pinned and opened, and the bonus is the same with none.
+    #[test]
+    fn graph_use_leaves_a_commands_recency_alone() {
+        use crate::matching::{Candidate, Group, Recency};
+        let mut candidates = vec![
+            Candidate {
+                label: "Studio: toggle sidebar".into(),
+                key: "studio::ToggleSidebar".into(),
+                group: Group::Studio,
+                also: String::new(),
+            },
+            Candidate {
+                label: "Studio: toggle theme".into(),
+                key: "studio::ToggleTheme".into(),
+                group: Group::Studio,
+                also: String::new(),
+            },
+        ];
+        let graph_keys: Vec<String> = (0..20)
+            .map(|n| format!("server:https://h.test/s{n}"))
+            .collect();
+        for key in &graph_keys {
+            candidates.push(Candidate {
+                label: format!("{key} · h.test"),
+                key: format!("graph:{key}"),
+                group: Group::Graph,
+                also: String::new(),
+            });
+        }
+        let actions = vec!["studio::ToggleSidebar".to_owned()];
+        let with = Recency {
+            actions: &actions,
+            graphs: &graph_keys,
+        };
+        let without = Recency {
+            actions: &actions,
+            graphs: &[],
+        };
+        let order = |recency: &Recency, query: &str| -> Vec<String> {
+            rank(&candidates, query, recency, |c| c.group == Group::Studio)
+                .iter()
+                .map(|r| candidates[r.index].key.clone())
+                .collect()
+        };
+        for query in ["", "toggle", "s"] {
+            assert_eq!(order(&with, query), order(&without, query), "{query:?}");
+            assert_eq!(order(&with, query)[0], "studio::ToggleSidebar", "{query:?}");
+        }
+        // Nothing typed, every kind: the command run still leads what was pinned or opened.
+        let all = rank(&candidates, "", &with, |_| true);
+        assert_eq!(candidates[all[0].index].key, "studio::ToggleSidebar");
+        assert!(candidates[all[1].index].key.starts_with("graph:"));
+    }
+
+    /// In the palette: with eight graphs opened and two pinned, a type run last is the first row
+    /// with nothing typed in All.
+    #[gpui::test]
+    async fn graphs_pinned_and_opened_do_not_outrank_what_was_run(cx: &mut TestAppContext) {
+        listed_server(false, cx);
+        cx.update(|cx| {
+            for n in 0..graph_prefs::RECENT_CAP {
+                graph_prefs::record_open(&format!("server:https://server.test/g{n}"), cx);
+            }
+            graph_prefs::toggle_pin("server:https://server.test/knowledge", cx);
+            graph_prefs::toggle_pin("server:https://server.test/notes", cx);
+            recent::record("type:Person", cx);
+        });
+        let session = session(cx);
+        let (palette, cx) = palette(Scope::All, session, cx);
+        assert_eq!(
+            listed(&palette, cx).first().map(String::as_str),
+            Some("type:Person")
+        );
+    }
+
+    /// With nothing typed in All, the graphs are one group among the rest, however many places
+    /// they live in: one heading, and no panel per place.
+    #[gpui::test]
+    async fn all_lists_graphs_under_one_heading(cx: &mut TestAppContext) {
+        let operator = graph_store::operator_file::OperatorFile::parse(
+            std::env::temp_dir()
+                .join("omnigraph-home")
+                .join("config.yaml"),
+            "version: 1\ntargets:\n  b:\n    kind: server\n    endpoint: https://other.test/\n    \
+             auth: {provider: anonymous}\n    default_graph: notes\n",
+        );
+        listed_server_with(false, operator, cx);
+        let session = session(cx);
+        let (palette, cx) = palette(Scope::All, session, cx);
+        let graph_rows = listed(&palette, cx)
+            .iter()
+            .filter(|key| key.starts_with("graph:") || key.starts_with("offer:"))
+            .count();
+        assert!(graph_rows >= 3, "graphs on two servers: {graph_rows}");
+        let labels: Vec<String> = palette.read_with(cx, |palette, cx| {
+            palette
+                .layout(cx)
+                .into_iter()
+                .filter_map(|shown| match shown {
+                    Shown::Label { text, .. } => Some(text.to_string()),
+                    Shown::Row { .. } => None,
+                })
+                .collect()
+        });
+        assert_eq!(
+            labels.iter().filter(|label| *label == "Graphs").count(),
+            1,
+            "{labels:?}"
+        );
+        assert!(
+            !labels.iter().any(|label| label.contains("test")),
+            "no heading per place: {labels:?}"
+        );
+    }
+
+    /// Tab from another scope to Graphs starts looking into clusters at once.
+    #[gpui::test]
+    async fn entering_graphs_by_tab_starts_discovery(cx: &mut TestAppContext) {
+        listed_server(false, cx);
+        plane_with_clusters(3, cx);
+        let session = session(cx);
+        let (palette, cx) = palette(Scope::Nodes, session, cx);
+        cx.run_until_parked();
+        assert_eq!(
+            discovery(&palette, cx).1,
+            0,
+            "no graphs scope, no discovery"
+        );
+        palette.update_in(cx, |palette, window, cx| {
+            palette.set_scope(Scope::Graphs, window, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(discovery(&palette, cx).1, 3);
+    }
+
+    /// A refused pin says so, and a pin that was made or undone says that.
+    #[gpui::test]
+    async fn a_full_pin_list_says_why_a_graph_is_not_pinned(cx: &mut TestAppContext) {
+        listed_server(false, cx);
+        cx.update(|cx| {
+            for n in 0..graph_prefs::PIN_CAP {
+                graph_prefs::toggle_pin(&format!("server:https://old.test/g{n}"), cx);
+            }
+        });
+        let session = session(cx);
+        let (palette, cx) = palette(Scope::Graphs, session, cx);
+        palette.update_in(cx, |palette, _, cx| palette.select(0, cx));
+        palette.update_in(cx, |palette, window, cx| {
+            palette.toggle_pinned_graph(&TogglePinnedGraph, window, cx)
+        });
+        let said = palette.read_with(cx, |palette, _| {
+            palette
+                .graphs
+                .as_ref()
+                .and_then(|graphs| graphs.said_for_tests())
+        });
+        let said = said.expect("it says something");
+        assert!(!said.contains("Unpinned"), "{said}");
+        assert!(said.contains("Not pinned"), "{said}");
+        assert_eq!(
+            cx.update(|_, cx| graph_prefs::pinned(cx).len()),
+            graph_prefs::PIN_CAP
+        );
+    }
+
+    /// A registry whose servers answer `/healthz` and refuse the rest, and the count of the
+    /// health checks they were asked.
+    fn counting_registry(cx: &mut TestAppContext) -> Arc<std::sync::atomic::AtomicUsize> {
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = asked.clone();
+        let http = FakeHttpClient::create(move |request| {
+            let path = request.uri().path().to_owned();
+            let healthy = path.ends_with("/healthz");
+            if healthy {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }
+            async move {
+                let (status, body) = if healthy {
+                    (
+                        200,
+                        json!({"status": "ok", "version": "0.14.0", "internal_schema_version": 16})
+                            .to_string(),
+                    )
+                } else {
+                    (
+                        403,
+                        json!({"error": "forbidden", "code": "forbidden"}).to_string(),
+                    )
+                };
+                Ok(Response::builder()
+                    .status(status)
+                    .header(graph_client::CONTRACT_HEADER, graph_client::CONTRACT)
+                    .body(AsyncBody::from(body))
+                    .unwrap())
+            }
+        });
+        cx.update(|cx| {
+            ConnectionRegistry::init_with_for_tests(
+                http,
+                Arc::new(graph_store::sign_in::MemoryKeychain::default()),
+                graph_store::graph_list::GraphList::new(),
+                graph_store::operator_file::OperatorFile::default(),
+                cx,
+            );
+        });
+        asked
+    }
+
+    fn places_taken(palette: &Entity<CommandPalette>, cx: &mut VisualTestContext) -> usize {
+        palette.read_with(cx, |palette, _| {
+            palette
+                .graphs
+                .as_ref()
+                .map_or(0, |graphs| graphs.places_taken())
+        })
+    }
+
+    /// Opens the connections of `plane`'s clusters, the first `ready` of which an earlier
+    /// picker left answered and owing a health check, and the rest never started.
+    fn hold_clusters(
+        plane: &Entity<graph_store::ControlPlane>,
+        ready: usize,
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let registry = ConnectionRegistry::global(cx);
+            let clusters = match plane.read(cx).listing("org_1") {
+                Some(graph_store::Listing::Listed(listed)) => listed.data.clusters.clone(),
+                _ => panic!("the clusters"),
+            };
+            for (n, cluster) in clusters.into_iter().enumerate() {
+                let connection = registry
+                    .update(cx, |registry, cx| {
+                        registry.open_cluster(plane, "org_1", &cluster, cx)
+                    })
+                    .expect("a cluster's connection");
+                if n < ready {
+                    connection.update(cx, |c, _| c.ready_and_owing_a_check_for_tests());
+                }
+            }
+        });
+    }
+
+    /// Reopening the Graphs or All picker over clusters an earlier one left answered sends no
+    /// more health checks than the window holds: they take no place, and their answers free
+    /// none, so the window is not refilled by the same answers it was waiting for.
+    async fn reopened_picker_asks_no_more_than_its_window(scope: Scope, cx: &mut TestAppContext) {
+        let asked = counting_registry(cx);
+        let total = graphs::DISCOVERY_WINDOW * 2 + 3;
+        let plane = plane_with_clusters(total, cx);
+        hold_clusters(&plane, total, cx);
+        let session = session(cx);
+        let (palette, cx) = palette(scope, session, cx);
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(60));
+        cx.run_until_parked();
+        let asked = asked.load(Ordering::SeqCst);
+        assert!(
+            asked <= graphs::DISCOVERY_WINDOW,
+            "{asked} health checks for {total} clusters held"
+        );
+        assert_eq!(
+            places_taken(&palette, cx),
+            0,
+            "clusters already answered take no place and no watch"
+        );
+    }
+
+    #[gpui::test]
+    async fn a_reopened_graphs_picker_asks_no_more_than_its_window(cx: &mut TestAppContext) {
+        reopened_picker_asks_no_more_than_its_window(Scope::Graphs, cx).await;
+    }
+
+    #[gpui::test]
+    async fn a_reopened_all_picker_asks_no_more_than_its_window(cx: &mut TestAppContext) {
+        reopened_picker_asks_no_more_than_its_window(Scope::All, cx).await;
+    }
+
+    /// Entering Graphs by Tab from another scope, over the same clusters, asks no more either.
+    #[gpui::test]
+    async fn tabbing_into_graphs_over_answered_clusters_asks_no_more_than_its_window(
+        cx: &mut TestAppContext,
+    ) {
+        let asked = counting_registry(cx);
+        let total = graphs::DISCOVERY_WINDOW * 2 + 3;
+        let plane = plane_with_clusters(total, cx);
+        hold_clusters(&plane, total, cx);
+        let session = session(cx);
+        let (palette, cx) = palette(Scope::Nodes, session, cx);
+        palette.update_in(cx, |palette, window, cx| {
+            palette.set_scope(Scope::Graphs, window, cx)
+        });
+        cx.run_until_parked();
+        let asked = asked.load(Ordering::SeqCst);
+        assert!(asked <= graphs::DISCOVERY_WINDOW, "{asked}");
+        assert_eq!(places_taken(&palette, cx), 0);
+    }
+
+    /// Clusters passed over as answered do not starve the ones that were never looked into:
+    /// more than a window of the first, and each of the rest is started, once.
+    #[gpui::test]
+    async fn answered_clusters_do_not_hold_back_those_not_yet_looked_into(cx: &mut TestAppContext) {
+        counting_registry(cx);
+        let answered = graphs::DISCOVERY_WINDOW + 4;
+        let total = answered + 5;
+        let plane = plane_with_clusters(total, cx);
+        hold_clusters(&plane, answered, cx);
+        let session = session(cx);
+        let (palette, cx) = palette(Scope::Graphs, session, cx);
+        cx.run_until_parked();
+        assert_eq!(
+            discovery(&palette, cx).1,
+            total,
+            "every cluster accounted for once"
+        );
+        let started = cx.update(|_, cx| {
+            ConnectionRegistry::global(cx)
+                .read(cx)
+                .connections
+                .iter()
+                .filter(|c| c.read(cx).server.cluster.is_some())
+                .filter(|c| !matches!(c.read(cx).state, graph_store::ConnectionState::Idle))
+                .count()
+        });
+        assert_eq!(started, total, "the five never looked into were started");
+        assert_eq!(
+            places_taken(&palette, cx),
+            5,
+            "a place for each of those, none for the answered"
+        );
+    }
+
+    /// However many ways reach a connection (the registry's at start, a cluster discovery
+    /// starts, one asked for again), the picker holds one observer of it, and one watch.
+    #[gpui::test]
+    async fn a_connection_is_observed_and_watched_once(cx: &mut TestAppContext) {
+        counting_registry(cx);
+        let total = graphs::DISCOVERY_WINDOW * 2 + 3;
+        let plane = plane_with_clusters(total, cx);
+        // Never started: discovery starts them, and each is already in the registry.
+        hold_clusters(&plane, 0, cx);
+        let session = session(cx);
+        let (palette, cx) = palette(Scope::Graphs, session, cx);
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(60));
+        cx.run_until_parked();
+        palette.update_in(cx, |palette, _, cx| palette.refresh_graphs(cx));
+        let (connections, planes) = cx.update(|_, cx| {
+            let registry = ConnectionRegistry::global(cx).read(cx);
+            (registry.connections.clone(), registry.control_planes.len())
+        });
+        let held = |cx: &mut VisualTestContext| {
+            palette.read_with(cx, |palette, _| palette.graphs.as_ref().unwrap().held())
+        };
+        assert_eq!(
+            held(cx).0,
+            1 + connections.len() + planes,
+            "the registry, each connection and each control plane, once"
+        );
+        // Asked for again, as expanding the same cluster twice does: one watch, the first time.
+        let before = held(cx).1;
+        for _ in 0..3 {
+            palette.update(cx, |palette, cx| {
+                let state = palette.graphs.as_mut().unwrap();
+                state.watch_for_tests(&connections[0], cx);
+            });
+        }
+        let after = held(cx).1;
+        assert!(after <= before + 1, "{before} then {after}");
+    }
+
+    /// A registry whose servers answer `/healthz` and list one graph, `knowledge`, and every
+    /// request made to them, as (host, path).
+    fn recording_registry(cx: &mut TestAppContext) -> Arc<std::sync::Mutex<Vec<(String, String)>>> {
+        recording_registry_holding(false, cx)
+    }
+
+    /// [`recording_registry`], whose servers never answer a list of graphs when `silent`.
+    fn recording_registry_holding(
+        silent: bool,
+        cx: &mut TestAppContext,
+    ) -> Arc<std::sync::Mutex<Vec<(String, String)>>> {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = seen.clone();
+        let http = FakeHttpClient::create(move |request| {
+            let path = request.uri().path().to_owned();
+            let host = request.uri().host().unwrap_or_default().to_owned();
+            recorded.lock().unwrap().push((host, path.clone()));
+            async move {
+                if silent && path.ends_with("/graphs") {
+                    futures::future::pending::<()>().await;
+                }
+                let (status, body) = if path.ends_with("/healthz") {
+                    (
+                        200,
+                        json!({"status": "ok", "version": "0.14.0", "internal_schema_version": 16})
+                            .to_string(),
+                    )
+                } else if path.ends_with("/graphs") {
+                    (
+                        200,
+                        json!({"graphs": [graph_info("knowledge")]}).to_string(),
+                    )
+                } else {
+                    (
+                        403,
+                        json!({"error": "forbidden", "code": "forbidden"}).to_string(),
+                    )
+                };
+                Ok(Response::builder()
+                    .status(status)
+                    .header(graph_client::CONTRACT_HEADER, graph_client::CONTRACT)
+                    .body(AsyncBody::from(body))
+                    .unwrap())
+            }
+        });
+        cx.update(|cx| {
+            ConnectionRegistry::init_with_for_tests(
+                http,
+                Arc::new(graph_store::sign_in::MemoryKeychain::default()),
+                graph_store::graph_list::GraphList::new(),
+                graph_store::operator_file::OperatorFile::default(),
+                cx,
+            );
+        });
+        seen
+    }
+
+    /// The first request of a kind to `host`, counted.
+    fn asked(
+        seen: &Arc<std::sync::Mutex<Vec<(String, String)>>>,
+        host: &str,
+        route: &str,
+    ) -> usize {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|(h, path)| h == host && path.ends_with(route))
+            .count()
+    }
+
+    /// A reopened picker over more clusters than its window, as a network failure left them:
+    /// some answered and listed (left alone), some ready with a graph list that failed (their
+    /// list read again, nothing else asked), some unreachable (connected again), and some never
+    /// started (looked into). Each is recovered once, no more than a window is in flight, and
+    /// the ones left alone are asked nothing.
+    #[gpui::test]
+    async fn a_reopened_picker_recovers_what_a_network_failure_left(cx: &mut TestAppContext) {
+        use graph_store::{ConnectionState, GraphListing};
+        let seen = recording_registry(cx);
+        let (clean, failed_lists, unreachable, idle) = (4, 4, 4, 8);
+        let total = clean + failed_lists + unreachable + idle;
+        assert!(total > graphs::DISCOVERY_WINDOW * 2);
+        let plane = plane_with_clusters(total, cx);
+        hold_clusters(&plane, 0, cx);
+        cx.update(|cx| {
+            let connections: Vec<_> = ConnectionRegistry::global(cx)
+                .read(cx)
+                .connections
+                .iter()
+                .filter(|c| c.read(cx).server.cluster.is_some())
+                .cloned()
+                .collect();
+            assert_eq!(connections.len(), total);
+            let host = |c: &Entity<Connection>, cx: &App| c.read(cx).server.url.clone();
+            let mut by_host: Vec<_> = connections
+                .iter()
+                .map(|c| (host(c, cx), c.clone()))
+                .collect();
+            by_host.sort_by(|a, b| a.0.cmp(&b.0));
+            // Hosts sort as c0, c1, c10…, so name them by the number in the host.
+            for (url, connection) in by_host {
+                let n: usize = url
+                    .trim_start_matches("https://c")
+                    .trim_end_matches(".test")
+                    .parse()
+                    .unwrap();
+                connection.update(cx, |c, _| {
+                    if n < clean {
+                        c.state = ConnectionState::Ready;
+                        c.graphs = GraphListing::Listed(Vec::new());
+                    } else if n < clean + failed_lists {
+                        c.state = ConnectionState::Ready;
+                        c.graphs = GraphListing::Failed("unreachable".into());
+                    } else if n < clean + failed_lists + unreachable {
+                        c.state = ConnectionState::Unreachable("down".into());
+                    }
+                });
+            }
+        });
+        let session = session(cx);
+        let (palette, cx) = palette(Scope::Graphs, session, cx);
+        let mut most = 0;
+        for _ in 0..6 {
+            cx.run_until_parked();
+            most = most.max(discovery(&palette, cx).0);
+            cx.executor()
+                .advance_clock(std::time::Duration::from_secs(21));
+        }
+        cx.run_until_parked();
+        assert!(most <= graphs::DISCOVERY_WINDOW, "{most} in flight");
+        let state_of = |n: usize, cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                let registry = ConnectionRegistry::global(cx).read(cx);
+                let url = format!("https://c{n}.test");
+                let c = registry
+                    .connections
+                    .iter()
+                    .find(|c| c.read(cx).server.url == url)
+                    .unwrap()
+                    .read(cx);
+                (c.state.clone(), matches!(c.graphs, GraphListing::Listed(_)))
+            })
+        };
+        let host = |n: usize| format!("c{n}.test");
+        for n in 0..clean {
+            assert_eq!(state_of(n, cx), (ConnectionState::Ready, true), "clean {n}");
+            assert_eq!(
+                seen.lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(h, _)| *h == host(n))
+                    .count(),
+                0,
+                "left alone {n}"
+            );
+        }
+        for n in clean..clean + failed_lists {
+            assert_eq!(
+                state_of(n, cx),
+                (ConnectionState::Ready, true),
+                "relisted {n}"
+            );
+            assert_eq!(asked(&seen, &host(n), "/graphs"), 1, "its list, once: {n}");
+            assert_eq!(
+                asked(&seen, &host(n), "/healthz"),
+                0,
+                "no health check: {n}"
+            );
+        }
+        for n in clean + failed_lists..clean + failed_lists + unreachable {
+            let (state, _) = state_of(n, cx);
+            assert!(
+                !matches!(
+                    state,
+                    ConnectionState::Unreachable(_) | ConnectionState::Idle
+                ),
+                "connected again {n}: {state:?}"
+            );
+        }
+        for n in clean + failed_lists + unreachable..total {
+            assert_ne!(state_of(n, cx).0, ConnectionState::Idle, "looked into {n}");
+        }
+        // Each once: no place was taken twice, and later turns of the clock take none.
+        let taken = places_taken(&palette, cx);
+        assert_eq!(taken, failed_lists + unreachable + idle);
+        let requests = seen.lock().unwrap().len();
+        palette.update_in(cx, |palette, _, cx| palette.refresh_graphs(cx));
+        for _ in 0..3 {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_secs(60));
+            cx.run_until_parked();
+        }
+        assert_eq!(places_taken(&palette, cx), taken, "no repeated retries");
+        // Passed over or not, each connection is observed, once.
+        let (connections, planes) = cx.update(|_, cx| {
+            let registry = ConnectionRegistry::global(cx).read(cx);
+            (registry.connections.len(), registry.control_planes.len())
+        });
+        let observers =
+            palette.read_with(cx, |palette, _| palette.graphs.as_ref().unwrap().held().0);
+        assert_eq!(observers, 1 + connections + planes);
+        assert_eq!(seen.lock().unwrap().len(), requests, "no further requests");
+    }
+
+    /// A list read that is under way holds its place until it answers or has had its time, so a
+    /// window of such clusters is a window of reads and the rest wait their turn.
+    #[gpui::test]
+    async fn a_list_read_under_way_holds_its_place(cx: &mut TestAppContext) {
+        use graph_store::{ConnectionState, GraphListing};
+        let seen = recording_registry_holding(true, cx);
+        let total = graphs::DISCOVERY_WINDOW + 4;
+        let plane = plane_with_clusters(total, cx);
+        hold_clusters(&plane, 0, cx);
+        cx.update(|cx| {
+            for c in ConnectionRegistry::global(cx).read(cx).connections.clone() {
+                if c.read(cx).server.cluster.is_some() {
+                    c.update(cx, |c, _| {
+                        c.state = ConnectionState::Ready;
+                        c.graphs = GraphListing::Failed("down".into());
+                    });
+                }
+            }
+        });
+        let session = session(cx);
+        let (palette, cx) = palette(Scope::Graphs, session, cx);
+        cx.run_until_parked();
+        assert_eq!(discovery(&palette, cx).0, graphs::DISCOVERY_WINDOW);
+        assert_eq!(places_taken(&palette, cx), graphs::DISCOVERY_WINDOW);
+        let reads = |seen: &Arc<std::sync::Mutex<Vec<(String, String)>>>| {
+            seen.lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, p)| p.ends_with("/graphs"))
+                .count()
+        };
+        assert_eq!(
+            reads(&seen),
+            graphs::DISCOVERY_WINDOW,
+            "a window of reads, no health checks"
+        );
+        assert!(
+            !seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, p)| p.ends_with("/healthz"))
+        );
+        // Another answer, or any change, comes: the reads under way still hold their places.
+        palette.update_in(cx, |palette, _, cx| palette.refresh_graphs(cx));
+        cx.run_until_parked();
+        assert_eq!(discovery(&palette, cx).0, graphs::DISCOVERY_WINDOW);
+        assert_eq!(places_taken(&palette, cx), graphs::DISCOVERY_WINDOW);
+        assert_eq!(
+            reads(&seen),
+            graphs::DISCOVERY_WINDOW,
+            "no read started past the window"
+        );
+        // Never answered: each place ends at its time, and the rest start, once.
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(21));
+        cx.run_until_parked();
+        assert_eq!(places_taken(&palette, cx), total);
+        assert!(discovery(&palette, cx).0 <= graphs::DISCOVERY_WINDOW);
+        assert_eq!(reads(&seen), total, "each read once");
+    }
+
+    /// A connection that appears after the picker opened, and that discovery passes over because
+    /// it was answered, is observed (once) all the same: a change to it refreshes the rows.
+    #[gpui::test]
+    async fn a_passed_over_connection_is_observed(cx: &mut TestAppContext) {
+        use graph_store::{ConnectionState, GraphListing};
+        recording_registry(cx);
+        let plane = plane_with_clusters(3, cx);
+        let session = session(cx);
+        let (palette, cx) = palette(Scope::Nodes, session, cx);
+        // The connections come after the picker started, and are answered.
+        cx.update(|_, cx| {
+            let registry = ConnectionRegistry::global(cx);
+            let clusters = match plane.read(cx).listing("org_1") {
+                Some(graph_store::Listing::Listed(listed)) => listed.data.clusters.clone(),
+                _ => panic!("the clusters"),
+            };
+            for cluster in clusters {
+                registry
+                    .update(cx, |registry, cx| {
+                        registry.open_cluster(&plane, "org_1", &cluster, cx)
+                    })
+                    .expect("a cluster's connection")
+                    .update(cx, |c, _| {
+                        c.state = ConnectionState::Ready;
+                        c.graphs = GraphListing::Listed(Vec::new());
+                    });
+            }
+        });
+        let held = |cx: &mut VisualTestContext| {
+            palette.read_with(cx, |palette, _| palette.graphs.as_ref().unwrap().held().0)
+        };
+        let before = held(cx);
+        palette.update_in(cx, |palette, window, cx| {
+            palette.set_scope(Scope::Graphs, window, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(places_taken(&palette, cx), 0, "answered: no place");
+        assert_eq!(held(cx), before + 3, "each observed, once");
+        palette.update_in(cx, |palette, _, cx| palette.refresh_graphs(cx));
+        assert_eq!(held(cx), before + 3);
     }
 }

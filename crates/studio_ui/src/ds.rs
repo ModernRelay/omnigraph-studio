@@ -20,12 +20,20 @@ use studio_settings::{StudioSettings, WindowStyle};
 use ui::prelude::*;
 use ui::rems_from_px;
 
+mod arrange;
 mod button;
 pub(crate) mod cell_text;
 pub mod menu;
 mod modal;
 mod tooltip;
 
+pub use arrange::{
+    ColumnChoice, ColumnCommand, ColumnHeader, ColumnMenu, ColumnsControl, ColumnsState,
+    DraftChoice, DraggedColumn, FiltersControl, GroupControl, MakeMenu, MenuChip, OnClick,
+    OnColumn, SetGroup, SortControl, chip_tip, column_header, column_menu, columns_chip,
+    compact_toolbar, filter_draft_pill, filters_chip, group_chip, group_menu_head, measure_width,
+    menu_chip, sort_chip, sort_label,
+};
 pub use button::{Button, IconButton, Shape, Variant};
 pub use menu::{MenuRow, menu_header, menu_separator, menu_surface};
 pub use modal::{
@@ -219,6 +227,8 @@ pub mod size {
     /// The slot a sidebar row's icon or type mark sits in, so every label of a list starts on
     /// one edge whatever leads it.
     pub const ROW_ICON: f32 = 16.;
+    /// An [`icon::meta`](super::icon::meta) icon's side (Zed's `IconSize::XSmall`).
+    pub const META_ICON: f32 = 12.;
     /// A control: a field, a segmented track, a floating bar, a tile.
     pub const CONTROL: f32 = 28.;
     /// A [`super::control_button`]'s least width: field rows stacked in a panel (a token with
@@ -1625,6 +1635,23 @@ pub fn toolbar(cx: &App) -> Div {
         .flex_none()
         .px(px(space::EDGE))
         .gap(px(space::CONTROLS))
+        .items_center()
+        .border_b_1()
+        .border_color(surface::rule(cx))
+}
+
+/// A [`toolbar`] that wraps: at least its height, and what does not fit a narrow pane goes on a
+/// line of its own, so no control is clipped off the edge. Where room is short its host leaves
+/// labels out first (`compact_toolbar`).
+pub fn toolbar_wrapping(cx: &App) -> Div {
+    h_flex()
+        .min_h(px(size::TOOLBAR))
+        .flex_none()
+        .flex_wrap()
+        .px(px(space::EDGE))
+        .py(px(space::XS))
+        .gap_x(px(space::CONTROLS))
+        .gap_y(px(space::XS))
         .items_center()
         .border_b_1()
         .border_color(surface::rule(cx))
@@ -4073,6 +4100,9 @@ pub fn inset_label(label: impl Into<SharedString>, height: f32) -> Div {
 pub fn cell_rule<E: Styled>(cell: E, cx: &App) -> E {
     cell.border_r_1().border_color(surface::rule(cx))
 }
+
+/// What a [`header_cell`]'s icon takes of its width: the icon and the gap after it.
+pub const HEADER_ICON_WIDTH: f32 = size::META_ICON + space::SM;
 
 /// A grid's header cell, after the reference table: the property's kind icon, then its name,
 /// muted, or in ink while it is `active` (the column the rows are ordered by), [`size::HEADER`]

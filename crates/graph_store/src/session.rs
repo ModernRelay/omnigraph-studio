@@ -1620,6 +1620,14 @@ impl GraphSession {
 
     /// [`Self::reload_stored_queries`], keeping the catalog held while it is read, and when the
     /// read fails, with `keep_held`.
+    /// Reads the catalog again when it failed, at the person's asking (a "Try again"): one that
+    /// is read, being read, or not wanted yet is left as it is.
+    pub fn retry_stored_queries(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.stored_queries, Loadable::Failed(_)) {
+            self.read_stored_queries(false, cx);
+        }
+    }
+
     fn read_stored_queries(&mut self, keep_held: bool, cx: &mut Context<Self>) {
         let keep_held = keep_held && matches!(self.stored_queries, Loadable::Loaded(_));
         if !keep_held {

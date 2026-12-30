@@ -17,6 +17,7 @@ mod filter_bar;
 mod grouping;
 mod masonry;
 mod model;
+mod new_view;
 mod node_page;
 mod offers;
 mod pdf;
@@ -123,6 +124,22 @@ pub fn init(cx: &mut App) {
         workspace.register_action(|workspace, action: &OpenSavedView, window, cx| {
             open_saved_view(workspace, action, window, cx);
         });
+        workspace.register_action(
+            |workspace, _: &studio_actions::graph::NewView, window, cx| {
+                let Some(session) = workspace.session().cloned() else {
+                    workspace.show_toast(
+                        ToastKind::Info,
+                        "Open a graph first; views belong to one.",
+                        cx,
+                    );
+                    return;
+                };
+                let handle = cx.entity().downgrade();
+                workspace.toggle_modal(window, cx, move |window, cx| {
+                    new_view::NewViewModal::new(handle, session, window, cx)
+                });
+            },
+        );
         workspace.register_action(|workspace, action: &RestoreSavedView, _window, cx| {
             restore_saved_view(workspace, action, cx);
         });
@@ -567,43 +584,66 @@ fn open_saved_view(
         workspace.show_toast(ToastKind::Error, "That view was deleted.", cx);
         return None;
     };
-    // A view of a file's query opens in the file's tab, which runs it (spec 024).
-    if let Some(query) = view.query.as_ref().filter(|query| query.is_file()) {
-        window.dispatch_action(
-            Box::new(studio_actions::graph::OpenQueryFile {
-                path: Some(query.file.clone()),
-                view: Some(view.key()),
-                preview: false,
-            }),
-            cx,
-        );
-        return None;
-    }
-    // A view of a stored query opens in the query editor's tab for it (spec 024).
+    // A view of a query opens in the tab its source says (spec 024, 065), and runs only when the
+    // person asked for the answer. A view whose settings name no one source opens nothing.
     if let Some(query) = &view.query {
-        let gone = session
-            .read(cx)
-            .stored_queries
-            .loaded()
-            .is_some_and(|queries| !queries.iter().any(|q| q.name == query.stored));
-        if gone {
-            workspace.show_toast(
-                ToastKind::Error,
-                format!(
-                    "“{}” runs the stored query {}, which this graph no longer serves.",
-                    view.name, query.stored
-                ),
-                cx,
-            );
-        } else {
-            window.dispatch_action(
-                Box::new(studio_actions::graph::OpenStoredQuery {
-                    name: query.stored.clone(),
+        use studio_settings::ViewSource;
+        match &query.source {
+            ViewSource::File(path) => window.dispatch_action(
+                Box::new(studio_actions::graph::OpenQueryFile {
+                    path: Some(path.clone()),
                     view: Some(view.key()),
                     preview: action.preview,
+                    run: action.run,
                 }),
                 cx,
-            );
+            ),
+            ViewSource::Inline(_) => window.dispatch_action(
+                Box::new(studio_actions::graph::OpenScratchView {
+                    id: view.key(),
+                    preview: action.preview,
+                    run: action.run,
+                }),
+                cx,
+            ),
+            ViewSource::Stored(name) => {
+                let gone = session
+                    .read(cx)
+                    .stored_queries
+                    .loaded()
+                    .is_some_and(|queries| !queries.iter().any(|q| &q.name == name));
+                if gone {
+                    workspace.show_toast(
+                        ToastKind::Error,
+                        format!(
+                            "“{}” runs the stored query {name}, which this graph no longer serves.",
+                            view.name
+                        ),
+                        cx,
+                    );
+                } else {
+                    window.dispatch_action(
+                        Box::new(studio_actions::graph::OpenStoredQuery {
+                            name: name.clone(),
+                            view: Some(view.key()),
+                            preview: action.preview,
+                            run: action.run,
+                            node: None,
+                            at_commit: None,
+                        }),
+                        cx,
+                    );
+                }
+            }
+            ViewSource::Unusable(fault) => workspace.show_toast(
+                ToastKind::Error,
+                format!(
+                    "“{}” was not opened: {}.",
+                    view.name,
+                    fault.why(&query.name)
+                ),
+                cx,
+            ),
         }
         return None;
     }
@@ -623,7 +663,8 @@ fn open_saved_view(
     }
     let handle = cx.entity().downgrade();
     let opening = view_opening(&view);
-    workspace.open_item_with::<TypeTable>(
+    let shape = view.shape;
+    let table = workspace.open_item_with::<TypeTable>(
         view_key(&view.key(), None),
         action.preview,
         window,
@@ -631,7 +672,23 @@ fn open_saved_view(
         move |window, cx| {
             TypeTable::opening(handle, session, view.type_name, None, opening, window, cx)
         },
-    )
+    );
+    // Opened to be looked at, a view goes to the mode it was last shown in (spec 061). Its tree
+    // is the same rows; nothing is read that the table did not read. A click only looks, and
+    // a restored tab never comes here.
+    if action.run
+        && shape == studio_settings::ViewShape::Tree
+        && let Some(table) = &table
+    {
+        use studio_workspace::Item as _;
+        if let Some(tree) = table
+            .read(cx)
+            .view_action(studio_actions::ViewKind::Tree, cx)
+        {
+            window.dispatch_action(tree, cx);
+        }
+    }
+    table
 }
 
 /// Deletes the view `id` of `graph`, with Undo on the toast, wherever it is deleted from: a view

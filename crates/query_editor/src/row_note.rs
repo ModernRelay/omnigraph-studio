@@ -254,6 +254,9 @@ mod tests {
                 .to_vec(),
             types: vec![None; 6],
             node_types: vec![Some("Person".into()), None, None, None, None, None],
+            icons: vec![None; 6],
+            numeric: vec![false; 6],
+            kinds: vec![studio_ui::projection::Kind::Unknown; 6],
             rows: vec![
                 vec![json!(null); 6],
                 vec![

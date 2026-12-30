@@ -22,37 +22,48 @@ use gpui::{
 };
 use gq_language::check::{Destroys, Publication};
 use gq_language::{QueryInfo, ResultColumn, SchemaModel};
+#[cfg(test)]
+use graph_client::Unauthorized;
 use graph_client::api::{
-    ChangeRequest, ParamDescriptor, ParamKind, QueryCatalogEntry, QueryRequest, ReadOutput,
-    ReadPageOutput,
+    ChangeRequest, ParamDescriptor, ParamKind, QueryCatalogEntry, QueryRequest, ReadPageOutput,
 };
-use graph_client::api::{ErrorCode, RankingOutput};
-use graph_client::{ReadError, Unauthorized, WriteOutcome};
+#[cfg(test)]
+use graph_client::api::{ErrorCode, ReadOutput};
+use graph_client::{ReadError, WriteOutcome};
 use graph_store::{GraphSession, SessionEvent};
 use serde_json::{Map, Value};
+use studio_actions::NodeId;
 use studio_actions::query::{
-    ApplyFix, CopyCell, CopyRow, Explain, NextPage, NextProblem, PreviousProblem, Run, Save,
-    SaveAs, SelectNextColumn, SelectPreviousColumn, ToggleResultsFocus,
+    ApplyFix, CopyCell, CopyRow, Explain, LinkNodes, NextPage, NextProblem, OpenRowNode,
+    PreviousProblem, ResetArrangement, Run, Save, SaveAs, SelectNextColumn, SelectPreviousColumn,
+    ToggleResultsFocus, ToggleReviewView, ToggleSource,
 };
 use studio_actions::table::RevertView;
 use studio_actions::workspace::Refresh;
 use studio_ui::ds::Tipped;
 use studio_ui::ds::menu::{ContextMenu, ContextMenuEntry};
-use studio_ui::ds::{Dotted as _, space};
+use studio_ui::ds::space;
+use studio_ui::projection::{Line, Whole};
 use studio_ui::{
-    ColumnDrag, ColumnEdge, ColumnResize, GridColumn, GridPlace, ROW_HEIGHT, columns_in_view,
-    format_elapsed, format_value, grid_cell, grid_header, grid_places, is_numeric,
+    ColumnDrag, ColumnEdge, ColumnResize, GridColumn, GridPlace, columns_in_view, format_elapsed,
+    format_value, grid_cell, grid_gutter, grid_header, grid_line, grid_places,
     resizable_grid_header, short_commit_id, value_text,
 };
 use studio_workspace::{Inspected, InspectedNode, Item, ItemEvent, ItemStatus, KeyHint, SavedItem};
 use ui::prelude::*;
-use ui::{KeyBinding, PopoverMenu};
+use ui::{KeyBinding, PopoverMenu, PopoverMenuHandle};
+
+mod arrange;
 
 use crate::analysis::Analysis;
 use crate::completion::GqCompletionProvider;
+use crate::result_workspace::{
+    Answer, AnswerKey, Ask, Asked, Bound, BuiltRows, Failure, GraphKey, Output, Picked, PlanOutput,
+    Presentation, RanFrom, ReadAt, ReadContext, ResultWorkspace, RowsOutput, WriteResult,
+};
 use crate::results::{
     PlanItem, ResultGraph, ResultTable, ServerDiagnostic, SourceMap, WriteEffect, diff_page_text,
-    is_branch_diff, is_plan, plan_items, ranking_fact, rows_label, server_diagnostic, type_label,
+    is_branch_diff, plan_items, ranking_fact, rows_label, server_diagnostic, type_label,
 };
 use crate::row_note::RowNote;
 
@@ -70,63 +81,34 @@ const PLAN_KEY: usize = 0x6751_0200;
 
 /// A run that is ready to send.
 #[derive(Clone, Default)]
-struct Prepared {
-    text: String,
-    name: Option<String>,
+pub(crate) struct Prepared {
+    pub(crate) text: String,
+    pub(crate) name: Option<String>,
     /// The query's name, or the statement, for status lines.
-    label: String,
-    write: bool,
-    statement: bool,
-    params: Option<Value>,
-    columns: Option<Vec<ResultColumn>>,
-    map: SourceMap,
+    pub(crate) label: String,
+    pub(crate) write: bool,
+    pub(crate) statement: bool,
+    pub(crate) params: Option<Value>,
+    pub(crate) columns: Option<Vec<ResultColumn>>,
+    pub(crate) map: SourceMap,
     /// The editor's text as it was sent, which `map` maps into: a place the answer names is
     /// anchored in it, so the anchor follows every edit made since.
-    sent: Option<MultiBufferSnapshot>,
+    pub(crate) sent: Option<MultiBufferSnapshot>,
     /// The stored query to invoke by name instead of sending `text` (spec 007).
-    stored: Option<String>,
+    pub(crate) stored: Option<String>,
     /// What the write destroys that Studio cannot put back, which the confirm bar says.
-    destroys: Option<Destroys>,
+    pub(crate) destroys: Option<Destroys>,
     /// Where the write's result goes: the branch, or held off it (`as commit`, `as unattached
     /// branch`), which the confirm bar says. A stored query's text is the server's, so it is
     /// taken to publish.
-    publication: Publication,
+    pub(crate) publication: Publication,
     /// Which page of a paged read (`branch diff`) this asks for, from 1; 0 for any other run.
-    page: usize,
+    pub(crate) page: usize,
     /// It asks for a plan (`explain`): only its answer is shown as one, whatever another
     /// read's columns are called.
-    explain: bool,
-}
-
-/// Where a read's rows came from, as its answer says.
-/// What the inspector shows of a result's selected cell (spec 020).
-#[derive(Debug, Clone, PartialEq)]
-enum Picked {
-    /// The cell holds a whole node: that node, read where the rows were.
-    Node(InspectedNode),
-    /// The cell holds a value: its row, by its place in the result, every column in full
-    /// ([`RowNote`]).
-    Row(usize),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ReadAt {
-    Branch(String),
-    Commit(String),
-    /// A statement, which names its own branches: no branch or commit of the tab's. A diff's
-    /// page names the commits it compared.
-    Statement,
-}
-
-impl ReadAt {
-    /// ` on main`, ` on commit 01JABC`, or nothing for a statement, which names its own.
-    fn suffix(&self) -> String {
-        match self {
-            ReadAt::Branch(branch) => format!(" on {branch}"),
-            ReadAt::Commit(commit) => format!(" on commit {}", short_commit_id(commit)),
-            ReadAt::Statement => String::new(),
-        }
-    }
+    pub(crate) explain: bool,
+    /// Where it is sent (spec 066): the graph, branch and commit the tab reads.
+    pub(crate) context: ReadContext,
 }
 
 /// The stored query a tab runs: the server serves it by name and never sends its text, so the
@@ -143,6 +125,12 @@ struct Stored {
     /// Whether the tab showed other values than the view as saved when it last said so, so a
     /// keystroke in a parameter redraws the tab only when that changes.
     view_changed: bool,
+    /// `entry` is the graph's catalog's own, not the placeholder a tab opened before the catalog
+    /// was read holds: only then is it known whether the query changes data and what it takes.
+    known: bool,
+    /// The parameter a node's key was put in ([`QueryEditor::show_node`]), so the form says
+    /// which of several linked to the same type holds it.
+    from_node: Option<String>,
 }
 
 /// The saved view (spec 024) a file's tab shows: one of its queries, run with the view's values.
@@ -152,8 +140,6 @@ struct FileView {
     name: String,
     /// The tab showed other values than the view as saved when it last said so.
     changed: bool,
-    /// Run the query once its parameters are in: the view was just opened.
-    run: bool,
 }
 
 /// A write waiting for the person to confirm it (constitution III, IV, VII).
@@ -163,296 +149,6 @@ struct PendingWrite {
     /// What a write Studio cannot put back destroys, in full, and that it cannot be undone
     /// (IV); it is confirmed with ↵ as any write is.
     destroys: Option<String>,
-}
-
-enum Output {
-    /// Nothing has run yet.
-    Empty,
-    Running {
-        label: SharedString,
-    },
-    /// Boxed: its table and its next page's run make it many times the others' size.
-    Rows(Box<RowsOutput>),
-    Plan(PlanOutput),
-    Written(WriteResult),
-    Failed(Failure),
-}
-
-struct RowsOutput {
-    label: String,
-    table: ResultTable,
-    /// The result's nodes and links for the canvas, built once when the result arrived.
-    graph: Option<Arc<ResultGraph>>,
-    widths: Vec<f32>,
-    right_aligned: Vec<bool>,
-    /// What each row's cells show, made the first time the row is drawn rather than every
-    /// frame it is.
-    shown: Vec<std::cell::OnceCell<Box<[SharedString]>>>,
-    row_count: i64,
-    elapsed: Duration,
-    read_at: ReadAt,
-    commit: Option<String>,
-    /// A paged read's page (`branch diff`): the commits it compares and its continuation.
-    page: Option<ReadPageOutput>,
-    /// How a read ordered by a search ranked its rows (Omnigraph 0.15); `None` for any other
-    /// read, and from an earlier server, which does not say.
-    ranking: Option<RankingOutput>,
-    /// Which page this is, from 1; 0 for a read that is not paged.
-    page_number: usize,
-    /// The run that reads the next page, when the server says there is one.
-    next: Option<Prepared>,
-    /// The read that made these rows, which Refresh sends again; none for a statement, which
-    /// names its own branches, or a read at a pinned commit, which never moves.
-    rerun: Option<Prepared>,
-    /// The branch the rows were read at moved past the commit they were read at
-    /// (constitution II): while it is the session's branch, the tab offers Refresh, and it
-    /// never reads again by itself. Kept when the session moves to another branch and back.
-    newer: bool,
-    /// The head of that branch the session knew when the rows were shown, which may lag the
-    /// commit they were read at: a later head other than both is a newer one.
-    head_seen: Option<String>,
-}
-
-impl RowsOutput {
-    /// The commit the rows were read at when the tab held its query at one; `None` for rows
-    /// read at a branch head, and for a statement, which names its own branches.
-    fn held_at(&self) -> Option<&str> {
-        match &self.read_at {
-            ReadAt::Commit(commit) => Some(commit),
-            ReadAt::Branch(_) | ReadAt::Statement => None,
-        }
-    }
-
-    /// What the views of the result's nodes are opened from, for rows that hold some: their
-    /// title, the nodes, and the commit the views hold. Read at a commit the tab was held at,
-    /// they hold it, and what they open reads there (constitution XIII), whatever the tab is
-    /// pinned to since; read at the branch head, they follow it.
-    fn views(&self) -> Option<ResultViews> {
-        Some(ResultViews {
-            title: format!("{} · result", self.label),
-            graph: self.graph.clone()?,
-            at_commit: self.held_at().map(str::to_owned),
-        })
-    }
-}
-
-/// A result's views as its status bar offers them ([`RowsOutput::views`]). Cheap to make each
-/// frame: the nodes are shared, and copied into an action only when a button is pressed.
-#[derive(Clone)]
-struct ResultViews {
-    title: String,
-    graph: Arc<ResultGraph>,
-    at_commit: Option<String>,
-}
-
-impl ResultViews {
-    /// Its nodes as a tree, each opening to its relationships.
-    fn tree(&self) -> studio_actions::graph::ShowSetInTree {
-        results_set(
-            self.title.clone(),
-            self.graph.0.clone(),
-            self.at_commit.clone(),
-        )
-    }
-
-    /// Whether any of its nodes share a row, which the canvas draws.
-    fn links(&self) -> bool {
-        !self.graph.1.is_empty()
-    }
-
-    /// Its nodes on a canvas of their own, linking those in the same row.
-    fn canvas(&self) -> studio_actions::graph::ShowResultsOnCanvas {
-        studio_actions::graph::ShowResultsOnCanvas {
-            title: self.title.clone(),
-            nodes: self.graph.0.clone(),
-            links: self.graph.1.clone(),
-            at_commit: self.at_commit.clone(),
-        }
-    }
-}
-
-/// A read's rows made ready to show: the table, each column's width from its content, which
-/// columns align right, the graph the node columns make, and a place for each row's cells.
-struct BuiltRows {
-    table: ResultTable,
-    widths: Vec<f32>,
-    right_aligned: Vec<bool>,
-    graph: Option<Arc<ResultGraph>>,
-    shown: Vec<std::cell::OnceCell<Box<[SharedString]>>>,
-}
-
-/// A read's answer as a run shows it, made off the main thread: a plan, rows built into the
-/// table, or the refusal.
-enum Answer {
-    Plan(ReadOutput),
-    Rows(ReadOutput, BuiltRows),
-    Refused(ReadError),
-}
-
-impl Answer {
-    fn of(
-        result: Result<ReadOutput, ReadError>,
-        columns: Option<&[ResultColumn]>,
-        schema: Option<Arc<SchemaModel>>,
-        explain: bool,
-    ) -> Self {
-        match result {
-            Ok(output) if explain && is_plan(&output.columns) => Answer::Plan(output),
-            Ok(mut output) => {
-                let built = BuiltRows::new(&mut output, columns, schema);
-                Answer::Rows(output, built)
-            }
-            Err(error) => Answer::Refused(error),
-        }
-    }
-}
-
-impl BuiltRows {
-    /// Takes the answer's rows into the table.
-    fn new(
-        output: &mut ReadOutput,
-        columns: Option<&[ResultColumn]>,
-        schema: Option<Arc<SchemaModel>>,
-    ) -> Self {
-        let rows = Arc::unwrap_or_clone(std::mem::take(&mut output.rows));
-        let table = ResultTable::new(output.columns.clone(), rows, columns);
-        let widths = (0..table.columns.len())
-            .map(|i| table.column_width(i))
-            .collect();
-        let right_aligned = (0..table.columns.len())
-            .map(|i| {
-                table
-                    .rows
-                    .iter()
-                    .find(|row| !row[i].is_null())
-                    .is_some_and(|row| is_numeric(&row[i]))
-            })
-            .collect();
-        let graph = schema.and_then(|schema| table.graph(&schema)).map(Arc::new);
-        let shown = table.rows.iter().map(|_| Default::default()).collect();
-        Self {
-            table,
-            widths,
-            right_aligned,
-            graph,
-            shown,
-        }
-    }
-}
-
-struct PlanOutput {
-    label: String,
-    /// The planned declaration's name, to find it again in the text as it is now.
-    name: Option<String>,
-    items: Vec<PlanItem>,
-    elapsed: Duration,
-    commit: Option<String>,
-}
-
-enum WriteResult {
-    /// The server committed the write: what it did ([`WriteEffect`]), and a mutation's or a
-    /// load's counts (`None` for a branch or commit statement, which reports none).
-    Done {
-        effect: WriteEffect,
-        counts: Option<(i64, i64)>,
-        elapsed: Duration,
-    },
-    Refused {
-        status: u16,
-        message: String,
-        diagnostic: Option<ServerDiagnostic>,
-    },
-    /// The write was never sent (its connection retired, the server refusing the connection,
-    /// or the request not made): nothing was written.
-    NotSent {
-        reason: String,
-    },
-    Unknown {
-        reason: String,
-    },
-}
-
-struct Failure {
-    title: String,
-    hint: Option<String>,
-    diagnostic: Option<ServerDiagnostic>,
-}
-
-impl Failure {
-    fn new(title: impl Into<String>) -> Self {
-        Self {
-            title: title.into(),
-            hint: None,
-            diagnostic: None,
-        }
-    }
-
-    /// A failed read; a refusal's diagnostic is placed in the editor through `map`, from the
-    /// text `sent`, which its position and edits count in.
-    fn from_read(error: &ReadError, map: SourceMap, sent: &str) -> Self {
-        let (title, hint) = match error {
-            ReadError::Refused(summary) => {
-                let hint = match (summary.unauthorized, summary.code) {
-                    // What became of the token, as the Open dialog says it: one that never
-                    // arrived would be dropped again, and none sent was not refused.
-                    (Some(Unauthorized::TokenRefused), _) => {
-                        "The server refused the token. Sign in again or update it, then run the \
-                         query again."
-                    }
-                    (Some(unauthorized), _) => unauthorized.reason(),
-                    (None, Some(ErrorCode::Forbidden)) => {
-                        "Your token may not read this graph or branch."
-                    }
-                    (None, Some(ErrorCode::NotAdmitted)) => {
-                        "The server has not admitted your sign-in, and signing in again will not \
-                         help. Ask the server's operator to admit you."
-                    }
-                    (None, Some(ErrorCode::BadRequest)) => {
-                        "Fix the query (the problems list shows what the compiler sees) and run it again."
-                    }
-                    (None, Some(ErrorCode::GraphUnavailable | ErrorCode::ServiceUnavailable)) => {
-                        "The graph is not serving right now. Try again in a moment."
-                    }
-                    (None, Some(ErrorCode::TooManyRequests)) => {
-                        "The server is busy. Try again in a moment."
-                    }
-                    _ => "Check the query and the server, then run it again.",
-                };
-                (
-                    format!(
-                        "The server refused the read ({}): {}",
-                        summary.status, summary.message
-                    ),
-                    hint,
-                )
-            }
-            ReadError::Transport(_) => (
-                error.to_string(),
-                "Check the connection in the status bar, then run it again.",
-            ),
-            ReadError::ContractMismatch { .. } | ReadError::Decode(_) => (
-                error.to_string(),
-                "This server speaks a different Omnigraph contract than Studio.",
-            ),
-            // Nothing of it is shown: a part would read as the whole answer.
-            ReadError::TooLarge { .. } => (
-                format!("{error}."),
-                "Add a `limit` to the query, or return fewer properties, then run it again.",
-            ),
-        };
-        let diagnostic = match error {
-            ReadError::Refused(summary) => summary
-                .diagnostic
-                .as_deref()
-                .and_then(|d| server_diagnostic(d, sent, map)),
-            _ => None,
-        };
-        Self {
-            title,
-            hint: Some(hint.into()),
-            diagnostic,
-        }
-    }
 }
 
 /// A file tab's text as a remembered tab brings it back, and a hash of the file's text it was
@@ -601,6 +297,13 @@ pub fn next_number() -> usize {
     NEXT_NUMBER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+static NEXT_ARRANGEMENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// A number for one arrangement of an answer's rows, to tell the graph made of it from others.
+pub(crate) fn next_arrangement() -> u64 {
+    NEXT_ARRANGEMENT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 pub struct QueryEditor {
     number: usize,
     session: Entity<GraphSession>,
@@ -686,18 +389,27 @@ pub struct QueryEditor {
     analysis: Option<Arc<Analysis>>,
     cursor: usize,
     params: HashMap<String, Entity<Editor>>,
-    output: Output,
+    /// The answer shown, who owns it, how it is arranged, the selected cell and what is being
+    /// run for it (spec 066). The tab holds a draft; this holds what the draft was run as.
+    ws: ResultWorkspace,
     /// The plan row under the pointer; its parts of the query are lit.
     plan_hovered: Option<usize>,
     pending_write: Option<PendingWrite>,
+    /// The toolbar's "Link nodes" menu (spec 060).
+    link_menu: PopoverMenuHandle<ContextMenu>,
+    /// The filter being written, the controls' menus and the bar's width (spec 063).
+    arrange_ui: arrange::ArrangeUi,
     writing: bool,
-    selected: Option<(usize, usize)>,
     /// What the selected cell shows in the inspector, as the workspace was last told of it
     /// ([`ItemEvent::Selected`]).
     inspected: Option<Picked>,
     /// The inspector's view of the selected value's row, made when the inspector asks and kept
     /// while that row stays selected.
     row_note: Option<Entity<RowNote>>,
+    /// The window is narrow: set as the tab is drawn, and read by the toolbar it draws.
+    compact: std::cell::Cell<bool>,
+    /// How wide the toolbar was laid out, which decides `compact`.
+    toolbar_width: std::rc::Rc<std::cell::Cell<f32>>,
     /// Result columns dragged to a width, by name: they keep it in later results and come back
     /// with the tab.
     column_widths: BTreeMap<String, f32>,
@@ -710,8 +422,10 @@ pub struct QueryEditor {
     results_hscroll: ScrollHandle,
     results_focus: FocusHandle,
     confirm_focus: FocusHandle,
-    run_task: Option<Task<()>>,
     check_task: Option<Task<()>>,
+    /// The source of the view this tab is, a file's query or a scratch query, is shown beside its
+    /// answer: Edit source (spec 066). A view's tab shows its answer first, without the editor.
+    source_shown: bool,
     /// A stored query's tab (spec 007); `None` for a query written in the editor.
     stored: Option<Stored>,
     /// The saved view of one of the file's queries this tab shows (spec 024).
@@ -765,6 +479,15 @@ impl Render for Part {
     }
 }
 
+/// A toolbar narrower than this (in pixels, as laid out: beside a sidebar and the inspector it is
+/// far less than the window) shows its text buttons as icons. What still does not fit goes on a
+/// line of its own, never off the edge.
+const COMPACT_BELOW: f32 = 800.;
+
+/// The most nodes a result hands to its tree and its canvas (spec 061): the rest stay in its
+/// table, and the mode's tooltip says how many were left out.
+const MAX_RESULT_NODES: usize = 5_000;
+
 /// How many problem rows show before the list scrolls.
 const PROBLEM_ROWS: usize = 4;
 
@@ -795,7 +518,7 @@ impl Item for QueryEditor {
                 let note = match &self.row_note {
                     Some(note) => note.clone(),
                     None => {
-                        let Output::Rows(output) = &self.output else {
+                        let Output::Rows(output) = &self.ws.output else {
                             return None;
                         };
                         let (held, _) = self.rows_read_at(output, cx);
@@ -819,9 +542,9 @@ impl Item for QueryEditor {
             (Some(stored), _) => self
                 .saved_self(_cx)
                 .map(|view| view.name)
-                .unwrap_or_else(|| stored.entry.name.clone()),
-            // A file showing a view is named by the view.
-            (None, Some(_)) if let Some(view) = self.saved_self(_cx) => view.name,
+                .unwrap_or_else(|| stored.entry.title()),
+            // A file or a scratch tab showing a view is named by the view.
+            (None, _) if let Some(view) = self.saved_self(_cx) => view.name,
             (None, path) => match path {
                 Some(path) => path
                     .file_stem()
@@ -853,7 +576,7 @@ impl Item for QueryEditor {
     /// The rows shown were read at a commit their branch, the one shown, has moved past.
     fn is_stale(&self, cx: &App) -> bool {
         let branch = &self.session.read(cx).branch;
-        matches!(&self.output, Output::Rows(rows)
+        matches!(&self.ws.output, Output::Rows(rows)
             if rows.newer && matches!(&rows.read_at, ReadAt::Branch(read) if read == branch))
     }
 
@@ -861,6 +584,22 @@ impl Item for QueryEditor {
     fn link(&self, cx: &App) -> Option<studio_actions::Link> {
         let text = self.editor.read(cx).text(cx);
         (!text.trim().is_empty()).then_some(studio_actions::Link::Query { text })
+    }
+
+    fn views(&self, cx: &App) -> Vec<studio_actions::ViewLink> {
+        self.result_views(cx)
+    }
+
+    fn select_result_node(&mut self, node: &NodeId, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_node(node, window, cx);
+    }
+
+    fn view_action(
+        &self,
+        kind: studio_actions::ViewKind,
+        cx: &App,
+    ) -> Option<Box<dyn gpui::Action>> {
+        self.result_view_action(kind, cx)
     }
 
     fn tab_icon(&self, _cx: &App) -> Option<IconName> {
@@ -876,15 +615,31 @@ impl Item for QueryEditor {
             return Some(
                 match &stored.view {
                     Some(id) => view_key(id, self.at_commit.as_deref()),
-                    None => stored_key(&stored.entry.name),
+                    None => stored_key(&stored.entry.name, self.at_commit.as_deref()),
                 }
                 .into(),
             );
         }
-        Some(match &self.path {
-            Some(path) => file_key(path).into(),
-            None => format!("query:{}", self.number).into(),
+        Some(match (&self.path, &self.file_view) {
+            // A saved view is its own tab, whichever source it is (spec 066): the file it runs a
+            // query of has a tab of its own, and so has every other view of it.
+            (_, Some(view)) => view_key(&view.id, self.at_commit.as_deref()).into(),
+            (Some(path), None) => file_key(path).into(),
+            (None, None) => format!("query:{}", self.number).into(),
         })
+    }
+
+    /// A saved view's key, whichever it is the tab of, so a mode chosen in its strip is the
+    /// view's (spec 061, 065).
+    fn view_family(&self, cx: &App) -> Option<SharedString> {
+        match self.view_id() {
+            Some(id) if !self.shows_other_answer() => {
+                Some(view_key(id, self.at_commit.as_deref()).into())
+            }
+            // Another query's answer is a result of its own: named by the tab, never the view.
+            Some(_) => Some(self.plain_key()),
+            None => self.dedupe_key(cx),
+        }
     }
 
     /// The tab's part of the status bar, as the table's: the result's facts on the leading
@@ -925,6 +680,9 @@ impl Item for QueryEditor {
         });
         if let Some(view) = &self.file_view {
             data["view"] = Value::String(view.id.clone());
+            if self.source_shown {
+                data["source"] = Value::Bool(true);
+            }
         }
         let draft = match (&self.loading, &self.path) {
             // Still being read: what was remembered, as it was.
@@ -1038,10 +796,22 @@ impl QueryEditor {
             pending: Map::new(),
             view,
             view_changed: false,
+            known: false,
+            from_node: None,
         };
         // A restored tab is made before anything asked for the catalog it reads its query from.
         session.update(cx, |session, cx| session.want_stored_queries(cx));
         let mut this = Self::build(number, session, Some(stored), None, window, cx);
+        // A view's tab opens arranged as the view says; the stored question's own tab, as it
+        // came.
+        if let Some(saved) = this.saved_self(cx) {
+            this.ws.presentation.own(
+                crate::result_workspace::AnswerKey::Query(
+                    this.stored_name().unwrap_or_default().to_owned(),
+                ),
+                saved.arrangement(),
+            );
+        }
         this.sync_stored_params(window, cx);
         // Opened before the catalog was read, or after the query left it.
         this.catalog_changed(window, cx);
@@ -1103,6 +873,10 @@ impl QueryEditor {
                         // was asked for. So are the commits offered to pin to: none until the
                         // new branch's are read, when the picker opens.
                         this.pending_write = None;
+                        // So is a read asked for and not yet run: the branch it was asked on is
+                        // no longer the tab's, and it is dropped, not run on this one (spec 066).
+                        let now = this.read_context(cx);
+                        this.ws.execution.held_ask(|ask| ask.context == now);
                         this.commits.clear();
                         this.commits_stale(window, cx);
                         // Rows of the branch left name it in the footer, and offer Refresh
@@ -1181,13 +955,16 @@ impl QueryEditor {
             analysis: None,
             cursor: 0,
             params: HashMap::new(),
-            output: Output::Empty,
+            ws: ResultWorkspace::new(),
             plan_hovered: None,
             pending_write: None,
+            link_menu: PopoverMenuHandle::default(),
+            arrange_ui: Default::default(),
             writing: false,
-            selected: None,
             inspected: None,
             row_note: None,
+            compact: Default::default(),
+            toolbar_width: Default::default(),
             column_widths: BTreeMap::new(),
             resizing: None,
             filled_example: false,
@@ -1195,8 +972,8 @@ impl QueryEditor {
             results_hscroll: ScrollHandle::new(),
             results_focus: cx.focus_handle(),
             confirm_focus: cx.focus_handle(),
-            run_task: None,
             check_task: None,
+            source_shown: false,
             stored,
             file_view: None,
             view_values: Map::new(),
@@ -1378,6 +1155,7 @@ impl QueryEditor {
         let editor = cx.entity().downgrade();
         let label = match &pinned {
             Some(commit) => format!("Read only · {}", short_commit_id(commit)),
+            None if self.compact.get() => String::new(),
             None => format!("Head of {branch}"),
         };
         PopoverMenu::new("snapshot-picker")
@@ -1389,7 +1167,9 @@ impl QueryEditor {
                     } else {
                         IconName::GitBranch
                     }))
-                    .end_icon(Icon::new(IconName::ChevronDown))
+                    .when(!self.compact.get(), |button| {
+                        button.end_icon(Icon::new(IconName::ChevronDown))
+                    })
                     .tip(studio_ui::ds::tooltip(match &pinned {
                         Some(commit) => {
                             format!("Reads run at commit {commit}; writes are refused")
@@ -1406,6 +1186,336 @@ impl QueryEditor {
                     .ok();
                 Some(menu)
             })
+    }
+
+    /// The toolbar's "Link nodes" menu: which node type each result column and each `String`
+    /// parameter of this stored query holds the key of (spec 060). Only the person's pick makes
+    /// a link, and only types whose key can hold the value are offered.
+    fn render_link_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let editor = cx.entity().downgrade();
+        let focus = self.main_focus(cx);
+        PopoverMenu::new("link-nodes")
+            .anchor(gpui::Anchor::TopRight)
+            .with_handle(self.link_menu.clone())
+            .trigger(
+                studio_ui::ds::button(
+                    "link-nodes-button",
+                    if self.compact.get() { "" } else { "Link nodes" },
+                )
+                .style(ButtonStyle::Subtle)
+                .start_icon(Icon::new(IconName::ArrowUpRight))
+                .when(!self.compact.get(), |button| {
+                    button.end_icon(Icon::new(IconName::ChevronDown))
+                })
+                .tip_fn(move |_window, cx| {
+                    studio_ui::ds::tooltip_for_action_in_view(
+                        "Say which nodes a result column or a parameter holds the key of, \
+                             so rows open their node and nodes offer this query",
+                        &LinkNodes,
+                        &focus,
+                        cx,
+                    )
+                }),
+            )
+            .menu(move |window, cx| {
+                let editor = editor.clone();
+                Some(ContextMenu::build_persistent(
+                    window,
+                    cx,
+                    move |menu, _, cx| match editor.upgrade() {
+                        Some(this) => this.read(cx).link_entries(menu, editor.clone(), cx),
+                        None => menu,
+                    },
+                ))
+            })
+    }
+
+    fn link_nodes(&mut self, _: &LinkNodes, window: &mut Window, cx: &mut Context<Self>) {
+        if self.stored.is_some() {
+            // The menu reads the tab as it opens: after this handler, not inside it.
+            let menu = self.link_menu.clone();
+            window.defer(cx, move |window, cx| menu.show(window, cx));
+        }
+    }
+
+    /// The menu's entries: a submenu of the node types for each column and parameter that can
+    /// hold a key, the one linked checked.
+    fn link_entries(
+        &self,
+        mut menu: ContextMenu,
+        editor: WeakEntity<Self>,
+        cx: &App,
+    ) -> ContextMenu {
+        let Some(stored) = &self.stored else {
+            return menu;
+        };
+        let session = self.session.read(cx);
+        let query = stored.entry.name.clone();
+        let graph = session.overrides_key();
+        if !stored.entry.mutation {
+            let links = session.row_nodes(&query, cx);
+            menu = menu.header("A result column opens a node");
+            let columns: Vec<(String, Vec<String>)> = match &self.ws.output {
+                Output::Rows(rows) => rows
+                    .table
+                    .columns
+                    .iter()
+                    .enumerate()
+                    .filter(|(at, _)| {
+                        // Text, never a whole node, which already is one.
+                        rows.table.node_types[*at].is_none()
+                            && rows
+                                .table
+                                .rows
+                                .iter()
+                                .filter_map(|row| row.get(*at))
+                                .filter(|value| !value.is_null())
+                                .all(Value::is_string)
+                    })
+                    .map(|(_, column)| {
+                        let candidates = session
+                            .link_candidates(graph_store::stored_links::column_property(column));
+                        (column.clone(), candidates)
+                    })
+                    .filter(|(_, candidates)| !candidates.is_empty())
+                    .collect(),
+                _ => Vec::new(),
+            };
+            if columns.is_empty() {
+                menu = menu.item(
+                    ContextMenuEntry::new(if matches!(self.ws.output, Output::Rows(_)) {
+                        "No column holds a node's key"
+                    } else {
+                        "Run it to link its columns"
+                    })
+                    .disabled(true),
+                );
+            }
+            // The text columns that could name the nodes of a linked one (spec 061), and what
+            // each linked column is shown as now.
+            let text_columns: Vec<String> = match &self.ws.output {
+                Output::Rows(rows) => rows
+                    .table
+                    .columns
+                    .iter()
+                    .enumerate()
+                    .filter(|(at, _)| {
+                        rows.table.node_types[*at].is_none()
+                            && rows
+                                .table
+                                .rows
+                                .iter()
+                                .filter_map(|row| row.get(*at))
+                                .filter(|value| !value.is_null())
+                                .all(Value::is_string)
+                    })
+                    .map(|(_, column)| column.clone())
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let labels = session.row_label_choices(&query, cx);
+            for (column, candidates) in columns {
+                let linked = links.get(&column).cloned();
+                let names = linked.is_some().then(|| {
+                    (
+                        text_columns
+                            .iter()
+                            .filter(|other| **other != column)
+                            .cloned()
+                            .collect::<Vec<_>>(),
+                        labels.get(&column).cloned(),
+                    )
+                });
+                let label = match &linked {
+                    Some(type_name) => format!("{column} · {type_name}"),
+                    None => column.clone(),
+                };
+                let (editor, graph, query) = (editor.clone(), graph.clone(), query.clone());
+                menu = menu.submenu(label, move |menu, _, _| {
+                    type_choices(
+                        menu,
+                        &candidates,
+                        linked.clone(),
+                        Link {
+                            editor: editor.clone(),
+                            graph: graph.clone(),
+                            query: query.clone(),
+                            name: column.clone(),
+                            kind: LinkKind::Column,
+                        },
+                        names.clone(),
+                    )
+                });
+            }
+            menu = menu.separator();
+        }
+        menu = menu.header("A parameter takes a node's key");
+        let links = session.node_params(&query, cx);
+        let candidates = session.link_candidates(None);
+        let params: Vec<&ParamDescriptor> = stored
+            .entry
+            .params
+            .iter()
+            .filter(|param| graph_store::stored_links::can_take_key(param))
+            .collect();
+        if params.is_empty() || candidates.is_empty() {
+            menu = menu.item(ContextMenuEntry::new("No text parameter to link").disabled(true));
+        }
+        if !candidates.is_empty() {
+            for param in params {
+                let linked = links.get(&param.name).cloned();
+                let label = match &linked {
+                    Some(type_name) => format!("{} · {type_name}", param.label()),
+                    None => param.label(),
+                };
+                let (editor, graph, query) = (editor.clone(), graph.clone(), query.clone());
+                let (name, candidates) = (param.name.clone(), candidates.clone());
+                menu = menu.submenu(label, move |menu, _, _| {
+                    type_choices(
+                        menu,
+                        &candidates,
+                        linked.clone(),
+                        Link {
+                            editor: editor.clone(),
+                            graph: graph.clone(),
+                            query: query.clone(),
+                            name: name.clone(),
+                            kind: LinkKind::Param,
+                        },
+                        None,
+                    )
+                });
+            }
+        }
+        menu
+    }
+
+    /// Puts this tab's saved view in or out of branch review (spec 060). A view of a read only,
+    /// and the saved values are what a review runs, not what the tab shows unsaved.
+    fn toggle_review_view(
+        &mut self,
+        _: &ToggleReviewView,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = self.review_view_id(cx) else {
+            self.say(
+                studio_workspace::ToastKind::Info,
+                "Save this question as a view first; a branch review runs saved views.".into(),
+                window,
+                cx,
+            );
+            return;
+        };
+        let graph = self.session.read(cx).overrides_key();
+        let on = !studio_settings::StudioSettings::get(cx)
+            .view(&graph, &id)
+            .is_some_and(|view| view.in_review);
+        studio_settings::update(cx, |settings| {
+            settings.set_view_in_review(&graph, &id, on);
+        });
+        cx.notify();
+    }
+
+    /// This tab's saved view's id, when it is the view of a stored read.
+    fn review_view_id(&self, _cx: &App) -> Option<String> {
+        let stored = self
+            .stored
+            .as_ref()
+            .filter(|stored| !stored.entry.mutation)?;
+        stored.view.clone()
+    }
+
+    /// The toolbar's controls for the answers a stored read keeps (spec 060): Link nodes, and
+    /// either Save as view… or the view's place in branch review.
+    fn render_workflow_controls(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let Some(stored) = self.stored.as_ref() else {
+            // A file's query or a scratch query becomes a view the same way (spec 065); one that
+            // already is a view is saved and reverted by its changes' buttons.
+            if self.file_view.is_some() || self.compact.get() && self.view_changed(cx) {
+                return None;
+            }
+            let can = matches!(self.ws.output, Output::Rows(_))
+                || self
+                    .current_query()
+                    .is_some_and(|(_, info)| info.is_some_and(|info| !info.is_mutation));
+            return can.then(|| {
+                studio_ui::ds::button(
+                    "save-as-view",
+                    if self.compact.get() {
+                        ""
+                    } else {
+                        "Save as view…"
+                    },
+                )
+                .style(ButtonStyle::Subtle)
+                .start_icon(Icon::new(IconName::Copy))
+                .tip(studio_ui::ds::tooltip(
+                    "Keep this query, its values and how its answer is arranged in the sidebar's \
+                     views"
+                        .to_owned(),
+                ))
+                .on_click(cx.listener(|this, _, window, cx| this.open_name_view(window, cx)))
+                .into_any_element()
+            });
+        };
+        let focus = self.main_focus(cx);
+        let mut controls = h_flex().gap(px(space::XS)).child(self.render_link_menu(cx));
+        if !stored.entry.mutation {
+            controls = match &stored.view {
+                Some(id) => {
+                    let graph = self.session.read(cx).overrides_key();
+                    let on = studio_settings::StudioSettings::get(cx)
+                        .view(&graph, id)
+                        .is_some_and(|view| view.in_review);
+                    controls.child(
+                        studio_ui::ds::button(
+                            "review-view",
+                            match (self.compact.get(), on) {
+                                (true, _) => "",
+                                (false, true) => "In branch review",
+                                (false, false) => "Add to branch review",
+                            },
+                        )
+                        .style(if on {
+                            ButtonStyle::Tinted(ui::TintColor::Accent)
+                        } else {
+                            ButtonStyle::Subtle
+                        })
+                        .start_icon(Icon::new(IconName::GitBranch))
+                        .tip_fn(move |_window, cx| {
+                            studio_ui::ds::tooltip_for_action_in_view(
+                                if on {
+                                    "A branch's review shows how this answer changes between the \
+                                     commits reviewed. Click to take it out"
+                                } else {
+                                    "Show how this answer changes between the commits of a branch \
+                                     under review, with the values saved in this view"
+                                },
+                                &ToggleReviewView,
+                                &focus,
+                                cx,
+                            )
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_review_view(&ToggleReviewView, window, cx)
+                        })),
+                    )
+                }
+                None => controls.child(
+                    studio_ui::ds::button("save-as-view", "Save as view…")
+                        .style(ButtonStyle::Subtle)
+                        .tip(studio_ui::ds::tooltip(
+                            "Keep this question with the values below in the sidebar's views"
+                                .to_owned(),
+                        ))
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.open_name_view(window, cx)),
+                        ),
+                ),
+            };
+        }
+        Some(controls.into_any_element())
     }
 
     /// Result columns' dragged widths, by name, from a remembered tab.
@@ -1600,7 +1710,7 @@ impl QueryEditor {
             window,
             cx,
         );
-        window.focus(&self.editor_focus, cx);
+        self.focus_source(window, cx);
     }
 
     /// The bar's Use the file's text: the draft is replaced by what the file holds now, an
@@ -1614,7 +1724,7 @@ impl QueryEditor {
         }
         self.set_text(&disk, window, cx);
         self.sync_unsaved(cx);
-        window.focus(&self.editor_focus, cx);
+        self.focus_source(window, cx);
         cx.emit(ItemEvent::UpdateTab);
         cx.notify();
     }
@@ -1672,10 +1782,23 @@ impl QueryEditor {
         // saved into its view, or as a new one (spec 024).
         if self.stored.is_some() {
             if self.saved_self(cx).is_some() {
-                self.save_into_view(cx);
+                self.save_into_view(window, cx);
             } else {
                 self.open_name_view(window, cx);
             }
+            return;
+        }
+        // A scratch view's query is the view's, kept in settings: ⌘S saves it there, never to a
+        // file, which would make the tab a file's and orphan the view. Save As is the way to a
+        // file (spec 066).
+        if self.path.is_none() && self.file_view.is_some() {
+            self.save_into_view(window, cx);
+            return;
+        }
+        // A file's view without its source shown has no edit of the file to save: ⌘S saves the
+        // view (spec 066).
+        if self.data_first() && !self.unsaved {
+            self.save_into_view(window, cx);
             return;
         }
         // A file still being read has no text yet.
@@ -1841,6 +1964,12 @@ impl QueryEditor {
                 this.saving = false;
                 match result {
                     Ok(Saved::Written(path)) => {
+                        // A tab saved to another file than its view's is that file's tab, no
+                        // longer the view's (spec 066).
+                        if this.path.as_ref() != Some(&path) {
+                            this.file_view = None;
+                            this.ws.presentation.disown();
+                        }
                         this.path = Some(path);
                         this.set_saved(text);
                         this.disk_change = None;
@@ -1960,6 +2089,7 @@ impl QueryEditor {
         self.sync_server_fix(cx);
         self.schedule_check(window, cx);
         self.cursor_moved(window, cx);
+        self.guard_ask(cx);
     }
 
     fn cursor_moved(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1972,6 +2102,7 @@ impl QueryEditor {
             .head()
             .to_offset(&snapshot)
             .0;
+        self.guard_ask(cx);
         self.sync_params(window, cx);
         // A problem chosen by the keyboard or a click is let go once the cursor leaves it, or
         // moves at all when the problem has no place in the text.
@@ -2037,7 +2168,7 @@ impl QueryEditor {
     /// Draws the result area again when it shows what the query under the cursor will return,
     /// which follows the cursor, the check and the branch.
     fn redraw_expected(&self, cx: &mut Context<Self>) {
-        if matches!(self.output, Output::Empty) {
+        if matches!(self.ws.output, Output::Empty) {
             self.redraw_results(cx);
         }
     }
@@ -2296,7 +2427,7 @@ impl QueryEditor {
     fn view_query(&self, cx: &App) -> Option<studio_settings::ViewQuery> {
         let Some(stored) = self.stored.as_ref() else {
             let view = self.file_view.as_ref()?;
-            return Some(self.file_query(&view.name, cx));
+            return self.file_query(&view.name, cx);
         };
         let mut params = stored.pending.clone();
         for param in &stored.entry.params {
@@ -2314,11 +2445,7 @@ impl QueryEditor {
                 }
             }
         }
-        Some(studio_settings::ViewQuery {
-            stored: stored.entry.name.clone(),
-            params,
-            ..Default::default()
-        })
+        Some(studio_settings::ViewQuery::stored(stored.entry.name.clone()).with_params(params))
     }
 
     /// The saved view this tab is, by id: a stored query's view, or a file's.
@@ -2330,9 +2457,11 @@ impl QueryEditor {
         }
     }
 
-    /// The file's query `name` and the values its parameters' inputs hold, as a view keeps
-    /// them, the way [`Self::view_query`] keeps a stored query's.
-    fn file_query(&self, name: &str, cx: &App) -> studio_settings::ViewQuery {
+    /// The query `name` of this tab and the values its parameters' inputs hold, as a view keeps
+    /// them, the way [`Self::view_query`] keeps a stored query's: the file's query when the tab
+    /// edits a file, and else the one declaration written here, with what it needs ahead of it
+    /// and nothing else of the editor's text (spec 065).
+    fn file_params(&self, name: &str, cx: &App) -> Map<String, Value> {
         let mut params = self.view_values.clone();
         let declared = self
             .analysis
@@ -2357,20 +2486,39 @@ impl QueryEditor {
                 }
             }
         }
-        studio_settings::ViewQuery {
-            file: self
-                .path
-                .as_ref()
-                .map(|path| path.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-            name: name.to_owned(),
-            params,
-            ..Default::default()
-        }
+        params
     }
 
-    /// Shows the saved view `id` of the file's query `name`, with `values` in its parameters;
-    /// with `run`, runs it once the file is read and checked (spec 024).
+    /// The query `name` of this tab as a view keeps it: by the file when the tab edits one, else
+    /// the declaration itself. `None` when the editor has no such declaration.
+    fn file_query(&self, name: &str, cx: &App) -> Option<studio_settings::ViewQuery> {
+        let params = self.file_params(name, cx);
+        let query = match &self.path {
+            Some(path) => {
+                studio_settings::ViewQuery::file(path.to_string_lossy().into_owned(), name)
+            }
+            None => studio_settings::ViewQuery::inline(self.declaration_text(name, cx)?, name),
+        };
+        Some(query.with_params(params))
+    }
+
+    /// The text that runs the query `name` of the editor on its own: its declaration and the
+    /// settings ahead of it.
+    fn declaration_text(&self, name: &str, cx: &App) -> Option<String> {
+        let source = self.editor.read(cx).text(cx);
+        let outline = gq_language::outline(&source);
+        let declaration = outline.declarations.iter().find(|d| d.name == name)?;
+        Some(outline.runnable_text(&source, declaration))
+    }
+
+    /// Makes this tab the saved view `id` of the query `name` it holds, with `values` in its
+    /// parameters; with `run`, asks for its answer, which runs once the file is read and checked
+    /// (spec 024, 065, 066).
+    ///
+    /// A tab is one view of one thing. It is made the view's, once: showing the view it already
+    /// is changes nothing (the person's unsaved changes stay) beyond asking for its answer, and
+    /// another view is another tab (`view:<id>`), never this one. Nothing the tab held before it
+    /// took its view stays: its answer, selection, values and arrangement.
     pub fn show_view(
         &mut self,
         id: String,
@@ -2379,23 +2527,94 @@ impl QueryEditor {
         run: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Result<(), String> {
+        if let Some(current) = &self.file_view {
+            if current.id == id {
+                if run {
+                    self.show_answer_of_view(window, cx);
+                }
+                return Ok(());
+            }
+            return Err(format!(
+                "This tab is the view “{}”. Another view opens in a tab of its own.",
+                self.saved_self(cx)
+                    .map(|view| view.name)
+                    .unwrap_or_else(|| current.name.clone())
+            ));
+        }
+        self.pending_write = None;
+        let replaced = self.ws.clear();
+        if matches!(replaced, Output::Rows(_)) {
+            cx.background_spawn(async move { drop(replaced) }).detach();
+        }
+        self.redraw_results(cx);
+        for input in self.params.values() {
+            input.update(cx, |input, cx| input.set_text("", window, cx));
+        }
+        self.view_values.clear();
+        // Arranged as the view says, over the answer when it comes (spec 065).
+        let graph = self.session.read(cx).overrides_key();
+        let arrangement = cx
+            .try_global::<studio_settings::StudioSettings>()
+            .and_then(|settings| settings.view(&graph, &id))
+            .map(|saved| saved.arrangement())
+            .unwrap_or_default();
+        self.ws.presentation = Presentation::unowned();
+        self.ws
+            .presentation
+            .own(AnswerKey::Query(name.clone()), arrangement);
+        self.arrange_ui.draft = None;
         self.file_view = Some(FileView {
             id,
             name,
             changed: false,
-            run,
         });
         self.fill_params(&values, window, cx);
+        if run {
+            self.ask_view_answer(cx);
+        }
         if self.loading.is_none() {
             self.start_file_view(window, cx);
         }
         cx.emit(ItemEvent::UpdateTab);
         cx.notify();
+        Ok(())
+    }
+
+    /// Asks for the answer of the view this tab is, as the tab stands: it runs when the check
+    /// finds the tab so (`run_file_view`) and is dropped if the graph, branch or snapshot, or
+    /// the view, has changed by then.
+    fn ask_view_answer(&mut self, cx: &App) {
+        let Some(view) = &self.file_view else {
+            return;
+        };
+        let ask = Ask {
+            what: Asked::View {
+                id: view.id.clone(),
+                query: view.name.clone(),
+            },
+            context: self.read_context(cx),
+            bound: None,
+        };
+        self.ws.execution.ask(ask);
+    }
+
+    /// The person asked for the answer of the view this tab shows, which was opened only to look:
+    /// it runs once, if nothing is shown yet.
+    pub fn show_answer_of_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.ws.output, Output::Empty)
+            || self.ws.execution.is_running()
+            || self.file_view.is_none()
+        {
+            return;
+        }
+        self.ask_view_answer(cx);
+        // The cursor goes to the view's query, which the check then runs, wherever it was.
+        self.start_file_view(window, cx);
     }
 
     /// The file's text is in: the cursor goes to the view's query, which the next check gives
-    /// its parameters and, when the view was just opened, runs.
+    /// its parameters and, when the view's answer was asked for, runs.
     fn start_file_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(view) = &self.file_view else {
             return;
@@ -2407,38 +2626,178 @@ impl QueryEditor {
                 "This file no longer declares the query {}, which the view runs.",
                 view.name
             );
-            if let Some(view) = &mut self.file_view {
-                view.run = false;
-            }
+            // What was asked for cannot run: drop it rather than keep it for a later query of
+            // that name.
+            self.ws.execution.held_ask(|_| false);
             self.say(studio_workspace::ToastKind::Error, text, window, cx);
             return;
         };
         let start = declaration.range.start;
+        let range = declaration.range.clone();
         self.jump_to(start, window, cx);
         self.cursor = start;
+        // A view's ask is for this draft and this declaration, as the person left the inputs:
+        // anything after it that moves off them takes the ask back (`guard_ask`).
+        let params = self.param_texts(cx);
+        self.ws.execution.bind_ask(Bound {
+            text: source.into(),
+            range,
+            params,
+        });
         self.schedule_check(window, cx);
     }
 
-    /// After a check: a view just opened runs, once its query is the one under the cursor and
-    /// its parameters have inputs.
+    /// A parameter input was edited: an input the ask was not bound with, or one that no longer
+    /// holds its text, is the person's, and the ask is taken back.
+    fn param_edited(&mut self, name: &str, cx: &App) {
+        let text = self.params.get(name).map(|input| input.read(cx).text(cx));
+        self.ws.execution.held_ask(|ask| {
+            ask.bound
+                .as_ref()
+                .is_none_or(|bound| bound.params.get(name) == text.as_ref())
+        });
+    }
+
+    /// Each parameter input's text.
+    fn param_texts(&self, cx: &App) -> BTreeMap<String, String> {
+        self.params
+            .iter()
+            .map(|(name, input)| (name.clone(), input.read(cx).text(cx)))
+            .collect()
+    }
+
+    /// Takes back a bound ask the tab no longer is: the text is not the draft it was made
+    /// against, the cursor is outside its declaration, or an input changed. Called at every
+    /// edit and cursor move, so a change undone before the check still cancels.
+    fn guard_ask(&mut self, cx: &App) {
+        let Some(bound) = self.ws.execution.bound().cloned() else {
+            return;
+        };
+        let params = self.param_texts(cx);
+        let holds = self.holds_text(&bound.text, cx)
+            && (bound.range.start..=bound.range.end).contains(&self.cursor)
+            && bound
+                .params
+                .iter()
+                .all(|(name, text)| params.get(name) == Some(text));
+        self.ws.execution.held_ask(|_| holds);
+    }
+
+    /// After a check: the view's answer, when asked for, runs once the tab is still as it was
+    /// asked (the same graph, branch and snapshot, the same view), its query is the one under the
+    /// cursor and its parameters have inputs, and only after it is checked to be a read (spec
+    /// 065): a view is made of reads, but a file changed since, or a setting edited by hand, can
+    /// name a query that writes, and opening a view never asks for a write. An ask the tab no
+    /// longer matches is dropped here, not run.
     fn run_file_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(view) = &self.file_view else {
             return;
         };
-        if !view.run || self.current_query().map(|(name, _)| name) != Some(view.name.as_str()) {
+        let (id, name) = (view.id.clone(), view.name.clone());
+        let context = self.read_context(cx);
+        let held = self.ws.execution.held_ask(|ask| {
+            matches!(&ask.what, Asked::View { id: asked, .. } if *asked == id)
+                && ask.context == context
+        });
+        // An ask not yet bound waits for the text; one bound runs only on its own draft.
+        let Some(bound) = held.and_then(|ask| ask.bound) else {
+            return;
+        };
+        if !self.holds_text(&bound.text, cx)
+            || self.current_query().map(|(name, _)| name) != Some(name.as_str())
+        {
             return;
         }
-        if let Some(view) = &mut self.file_view {
-            view.run = false;
+        self.ws.execution.take_ask();
+        // What a scratch view keeps is one read, whatever else its tab holds as a draft: the
+        // view's own saved text is checked, and `not_a_read` the one declaration that runs.
+        let kept = self
+            .saved_self(cx)
+            .and_then(|view| match view.query?.source {
+                studio_settings::ViewSource::Inline(text) => {
+                    gq_language::single_read(&text, &name).err()
+                }
+                _ => None,
+            });
+        if let Some(why) = kept.or_else(|| self.not_a_read(&name, cx)) {
+            let text = format!("The view was not run: {why}.");
+            return self.say(studio_workspace::ToastKind::Error, text, window, cx);
         }
+        // Opened to be looked at, it goes to the mode it was last shown in once the rows are in
+        // and hold nodes (spec 061).
+        self.ws.present = self
+            .saved_self(cx)
+            .map(|view| view.shape)
+            .filter(|shape| *shape != studio_settings::ViewShape::Table)
+            .map(|shape| (shape, window.window_handle()));
         self.note_view_changed(cx);
         self.run(&Run, window, cx);
     }
 
+    /// Why the query `name` of this tab is not one read that a view may run, or `None` when it
+    /// is: judged from its words, and by the compiler when the check has said (spec 065). A
+    /// scratch tab's text must be that one query and nothing else.
+    fn not_a_read(&self, name: &str, cx: &App) -> Option<String> {
+        let source = self.editor.read(cx).text(cx);
+        let text = self.declaration_text(name, cx)?;
+        // The one declaration is what a view keeps, whatever else the editor holds.
+        if let Err(why) = gq_language::single_read(&text, name) {
+            return Some(format!("{name} is not one read ({why})"));
+        }
+        let checked = self.schema(cx).and_then(|schema| {
+            self.analysis
+                .as_ref()
+                .filter(|analysis| analysis.is_of(&source, &schema))
+                .and_then(|analysis| analysis.query_named(name))
+                .map(|info| info.is_mutation)
+        });
+        let mutation = checked.unwrap_or_else(|| gq_language::looks_like_mutation(&text));
+        mutation.then(|| format!("{name} changes data, and a view only reads"))
+    }
+
+    /// Whether the answer shown was read with other than what the tab holds now: another
+    /// query, text or values (spec 065). A view made then would keep what the person sees only
+    /// by chance, so saving says to run again first.
+    fn answer_differs_from_tab(&self, cx: &App) -> Option<String> {
+        let Output::Rows(rows) = &self.ws.output else {
+            return None;
+        };
+        // A tab that cannot be run as it stands differs from what was run: fail closed.
+        let live = match self.prepare(false, cx) {
+            Ok(live) => live,
+            Err(why) => {
+                return Some(format!(
+                    "This tab cannot be run as it stands ({}), so the answer shown cannot be \
+                     checked against it. Fix it, run it again, then save.",
+                    why.trim_end_matches('.')
+                ));
+            }
+        };
+        (RanFrom::new(&live) != rows.ran).then(|| {
+            "The answer shown was read with another query or other values than this tab holds \
+             now. Run it again, then save, so the view keeps what you see."
+                .to_owned()
+        })
+    }
+
+    /// Why the answer shown cannot be saved into this view: it is another query's (spec 066).
+    fn other_answer_refusal(&self, view: &str) -> Option<String> {
+        self.shows_other_answer().then(|| {
+            format!(
+                "The answer shown is of another query than “{view}”. Run the view's query \
+                 again, then save, or save this answer as a new view."
+            )
+        })
+    }
+
     /// Whether this view's tab shows other values than the view as saved.
     fn view_changed(&self, cx: &App) -> bool {
-        self.saved_self(cx)
-            .is_some_and(|saved| saved.query != self.view_query(cx))
+        self.saved_self(cx).is_some_and(|saved| {
+            !match (&saved.query, self.view_query(cx)) {
+                (Some(saved), Some(shown)) => saved.same_as(&shown),
+                (saved, shown) => saved.is_none() && shown.is_none(),
+            } || !saved.arrangement().same_as(&self.ws.presentation.owners())
+        })
     }
 
     /// Redraws the tab when whether it differs from its view changed since it last said so.
@@ -2456,21 +2815,66 @@ impl QueryEditor {
         }
     }
 
-    /// What a view saved from this tab does: the tab becomes it.
-    fn becoming_view(&self, cx: &mut Context<Self>) -> impl Fn(String, &mut App) + 'static {
+    /// What a view saved from this tab does: the tab becomes it, or, for a file's tab, a tab of
+    /// the view opens beside it. It runs after the modal that saved it has finished (`defer`), in
+    /// the window it was saved in.
+    fn becoming_view(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl Fn(String, &mut App) + 'static + use<> {
         let editor = cx.entity().downgrade();
+        let handle = window.window_handle();
         move |id, cx| {
-            editor
-                .update(cx, |editor, cx| editor.become_view(id, cx))
-                .ok();
+            let editor = editor.clone();
+            cx.defer(move |cx| {
+                handle
+                    .update(cx, |_, window, cx| {
+                        let opens = editor
+                            .update(cx, |editor, cx| editor.become_view(id.clone(), window, cx))
+                            .ok()
+                            .flatten();
+                        // A file's tab stays the file's: its view opens beside it, with the answer
+                        // it hands over, once the tab is no longer being changed (the workspace
+                        // reads every tab to find the one a key names).
+                        if let (Some((path, answer)), Some(workspace)) =
+                            (opens, studio_workspace::workspace_for(window))
+                        {
+                            workspace.update(cx, |workspace, cx| {
+                                crate::open_file_view(
+                                    workspace,
+                                    path,
+                                    &id,
+                                    None,
+                                    false,
+                                    false,
+                                    Some(answer),
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }
+                    })
+                    .ok();
+            });
         }
     }
 
-    /// The tab becomes the saved view `id`: one just saved from it.
-    fn become_view(&mut self, id: String, cx: &mut Context<Self>) {
+    /// A view was just saved from this tab (spec 066). A stored question's tab and a scratch
+    /// tab become it, as before. A file's tab does not: the file stays open as it is, and the view
+    /// opens in a tab of its own, `view:<id>`, which takes the answer shown (it is the view's
+    /// own) and shows it without reading the graph again. The file is never written.
+    fn become_view(
+        &mut self,
+        id: String,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<(std::path::PathBuf, ResultWorkspace)> {
         if let Some(stored) = &mut self.stored {
             stored.view = Some(id);
             stored.view_changed = false;
+            let owner = AnswerKey::Query(stored.entry.name.clone());
+            self.ws.presentation.adopt_owner(owner);
         } else {
             let graph = self.session.read(cx).overrides_key();
             let name = cx
@@ -2479,30 +2883,79 @@ impl QueryEditor {
                 .and_then(|view| view.query.as_ref())
                 .map(|query| query.name.clone())
                 .unwrap_or_default();
+            if let Some(path) = self.path.clone() {
+                let handed = self.ws.hand_over();
+                self.redraw_results(cx);
+                cx.notify();
+                return Some((path, handed));
+            }
             self.file_view = Some(FileView {
                 id,
-                name,
+                name: name.clone(),
                 changed: false,
-                run: false,
             });
+            self.ws.presentation.adopt_owner(AnswerKey::Query(name));
+            // The text the person was writing stays in front of them: nothing moves under them
+            // (constitution V).
+            self.source_shown = true;
         }
+        cx.emit(ItemEvent::UpdateTab);
+        cx.notify();
+        None
+    }
+
+    /// Takes the answer another tab had of this view's query, with its selection and arrangement:
+    /// a view saved from a file's tab shows the answer it was saved from.
+    pub(crate) fn adopt_answer(&mut self, handed: ResultWorkspace, cx: &mut Context<Self>) {
+        let owner = self
+            .file_view
+            .as_ref()
+            .map(|view| AnswerKey::Query(view.name.clone()));
+        self.ws.output = handed.output;
+        self.ws.selected = handed.selected;
+        self.ws.presentation = handed.presentation;
+        if let Some(owner) = owner {
+            self.ws.presentation.adopt_owner(owner);
+        }
+        self.redraw_results(cx);
         cx.emit(ItemEvent::UpdateTab);
         cx.notify();
     }
 
     /// Saves the values this view's tab shows into the view.
-    fn save_into_view(&mut self, cx: &mut Context<Self>) {
+    fn save_into_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(saved), Some(query)) = (self.saved_self(cx), self.view_query(cx)) else {
             return;
         };
-        if saved.query.as_ref() == Some(&query) {
+        // The view keeps what the answer was read with, and a view only reads (spec 065).
+        let refusal = self
+            .other_answer_refusal(&saved.name)
+            .or_else(|| self.answer_differs_from_tab(cx))
+            .or_else(|| {
+                let name = (!query.name.is_empty()).then_some(query.name.as_str())?;
+                self.not_a_read(name, cx)
+            });
+        if let Some(why) = refusal {
+            return self.say(studio_workspace::ToastKind::Info, why, window, cx);
+        }
+        // The arrangement of the answer shown is the view's own: any other answer was refused.
+        let arrangement = self.ws.presentation.owners();
+        if saved
+            .query
+            .as_ref()
+            .is_some_and(|saved| saved.same_as(&query))
+            && saved.arrangement().same_as(&arrangement)
+        {
             return;
         }
         let graph = self.session.read(cx).overrides_key();
+        // Only this view takes it: the stored question, and every other view of it, stay as
+        // they are (spec 063).
         let shown = studio_settings::SavedView {
             query: Some(query),
             ..saved.clone()
-        };
+        }
+        .arranged(arrangement);
         let id = saved.key();
         studio_settings::update(cx, move |settings| {
             settings.update_view(&graph, &id, &shown);
@@ -2515,7 +2968,18 @@ impl QueryEditor {
         let Some(saved) = self.saved_self(cx).filter(|_| self.view_changed(cx)) else {
             return;
         };
-        let values = saved.query.map(|query| query.params).unwrap_or_default();
+        let arrangement = saved.arrangement();
+        let query = saved.query;
+        let values = query.as_ref().map(|q| q.params.clone()).unwrap_or_default();
+        // A scratch view holds its query: it comes back as saved too.
+        if self.path.is_none()
+            && let Some(studio_settings::ViewSource::Inline(text)) =
+                query.as_ref().map(|query| &query.source)
+        {
+            self.set_text(text, window, cx);
+        }
+        self.ws.presentation.set_owners(arrangement);
+        self.reproject(cx);
         // A parameter the view keeps no value for is emptied.
         for (name, input) in &self.params {
             if !values.contains_key(name) {
@@ -2549,46 +3013,150 @@ impl QueryEditor {
         let Some(query) = self.view_query(cx) else {
             return;
         };
+        if let Some(why) = self.answer_differs_from_tab(cx) {
+            return self.say(studio_workspace::ToastKind::Info, why, window, cx);
+        }
+        let arrangement = self.arrangement_in_use();
         let graph = self.session.read(cx).overrides_key();
-        let become_view = self.becoming_view(cx);
+        let become_view = self.becoming_view(window, cx);
         workspace.update(cx, |workspace, cx| {
             workspace.toggle_modal(window, cx, |window, cx| {
-                crate::name_view::NameViewModal::new(graph, query, become_view, window, cx)
+                crate::name_view::NameViewModal::new(
+                    graph,
+                    query,
+                    arrangement,
+                    become_view,
+                    window,
+                    cx,
+                )
             });
         });
     }
 
-    /// Asks for a name and saves the file's query under the cursor, with the values its
-    /// parameters hold, as a new view, which this tab becomes. A query that changes data, or
-    /// one of a file not saved yet, is no view's source.
+    /// The query a new view of this tab keeps, or why none can be: the one the answer shown was
+    /// read with (never what the editor, the cursor or the inputs hold since), a file's query by
+    /// the file when it is saved, and else the declaration itself, held by the view (spec 065).
+    fn source_to_keep(&self, cx: &App) -> Result<studio_settings::ViewQuery, String> {
+        if self.loading.is_some() {
+            return Err("The file is still being read.".into());
+        }
+        if let Some(why) = self.answer_differs_from_tab(cx) {
+            return Err(why);
+        }
+        let (name, text, params) = match &self.ws.output {
+            Output::Rows(rows) => {
+                let ran = &rows.ran;
+                match (&ran.name, ran.statement) {
+                    (Some(name), false) if ran.stored.is_none() => {
+                        (name.clone(), ran.text.clone(), ran.params.clone())
+                    }
+                    _ => {
+                        return Err(
+                            "Only the answer of a query can be a view, not a statement's or a \
+                             plan."
+                                .into(),
+                        );
+                    }
+                }
+            }
+            _ => {
+                // Nothing is shown: the declaration under the cursor, as the text says now.
+                let source = self.editor.read(cx).text(cx);
+                let outline = gq_language::outline(&source);
+                let Some(declaration) = outline
+                    .declaration_at(self.cursor)
+                    .filter(|declaration| !declaration.name.is_empty())
+                else {
+                    return Err("Put the cursor in the query to save as a view.".into());
+                };
+                let name = declaration.name.clone();
+                let text = outline.runnable_text(&source, declaration);
+                (name.clone(), text, self.file_params(&name, cx))
+            }
+        };
+        if let Some(why) = self.not_a_read(&name, cx) {
+            return Err(format!("{why}."));
+        }
+        match &self.path {
+            Some(path) => {
+                if self.unsaved || self.file_gone.is_some() || self.disk_change.is_some() {
+                    return Err(
+                        "Save the file first: a view of a file's query runs the file as saved."
+                            .into(),
+                    );
+                }
+                Ok(
+                    studio_settings::ViewQuery::file(path.to_string_lossy().into_owned(), name)
+                        .with_params(params),
+                )
+            }
+            None => Ok(studio_settings::ViewQuery::inline(text, name).with_params(params)),
+        }
+    }
+
+    /// Asks for a name and saves the query this tab's answer was read with as a new view, which
+    /// this tab becomes: a file's query by its file, and a scratch tab's by the query itself, so
+    /// it needs no file (spec 065). A query that changes data is no view's source.
     fn open_name_file_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         use studio_workspace::ToastKind;
-        if self.path.is_none() {
-            let text = "Save the query to a file first: a view runs a file's query.".to_owned();
-            return self.say(ToastKind::Info, text, window, cx);
-        }
-        let Some((name, info)) = self
-            .current_query()
-            .map(|(name, info)| (name.to_owned(), info.cloned()))
-        else {
-            let text = "Put the cursor in the query to save as a view.".to_owned();
-            return self.say(ToastKind::Info, text, window, cx);
+        let query = match self.source_to_keep(cx) {
+            Ok(query) => query,
+            Err(why) => return self.say(ToastKind::Info, why, window, cx),
         };
-        if info.as_ref().is_some_and(|info| info.is_mutation) {
-            let text = format!("{name} changes data, so it cannot be a view; a view only reads.");
-            return self.say(ToastKind::Info, text, window, cx);
-        }
         let Some(workspace) = studio_workspace::workspace_for(window) else {
             return;
         };
-        let query = self.file_query(&name, cx);
+        let arrangement = self.arrangement_in_use();
         let graph = self.session.read(cx).overrides_key();
-        let become_view = self.becoming_view(cx);
+        let become_view = self.becoming_view(window, cx);
         workspace.update(cx, |workspace, cx| {
             workspace.toggle_modal(window, cx, |window, cx| {
-                crate::name_view::NameViewModal::new(graph, query, become_view, window, cx)
+                crate::name_view::NameViewModal::new(
+                    graph,
+                    query,
+                    arrangement,
+                    become_view,
+                    window,
+                    cx,
+                )
             });
         });
+    }
+
+    /// This tab is a saved view of a file's query or a scratch query: the views whose source is
+    /// text, which Edit source shows.
+    fn is_source_view(&self) -> bool {
+        self.stored.is_none() && self.file_view.is_some()
+    }
+
+    /// The tab shows the view's answer and its controls, and not the text of its query: a saved
+    /// view of a file's or a scratch query until Edit source (spec 066). A stored question and a
+    /// tab that is no view show what they always did.
+    fn data_first(&self) -> bool {
+        self.is_source_view() && !self.source_shown
+    }
+
+    /// Edit source: shows the view's query beside its answer, or hides it again. What was typed
+    /// stays in the tab either way, and a file edited is protected as it is in any file's tab.
+    fn toggle_source(&mut self, _: &ToggleSource, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_source_view() {
+            return;
+        }
+        self.source_shown = !self.source_shown;
+        let focus = if self.source_shown {
+            self.editor_focus.clone()
+        } else {
+            self.results_focus.clone()
+        };
+        window.focus(&focus, cx);
+        cx.emit(ItemEvent::UpdateTab);
+        self.redraw_results(cx);
+        cx.notify();
+    }
+
+    /// Shows the query of this view beside its answer, as it is restored.
+    pub(crate) fn set_source_shown(&mut self, shown: bool) {
+        self.source_shown = shown && self.is_source_view();
     }
 
     /// Save, Save as new view and Revert, while a view's tab shows other values than the view
@@ -2597,9 +3165,13 @@ impl QueryEditor {
         if !self.view_changed(cx) {
             return None;
         }
+        // Save, Save as new view… and Revert keep their words until the tab is narrow: it is the
+        // other buttons that make room for them (`compact`), not these that make room.
+        let narrow = studio_ui::ds::compact_toolbar(self.toolbar_width.get(), COMPACT_BELOW);
         let focus = self.main_focus(cx);
-        // In a file's tab ⌘S saves the file: the view's buttons name no key there.
-        let keys = self.stored.is_some();
+        // In a file's tab with its source shown ⌘S saves the file: the view's buttons name no key
+        // there.
+        let keys = self.stored.is_some() || self.path.is_none() || self.data_first();
         let tip = move |text: &'static str, action: Box<dyn gpui::Action>| {
             let focus = focus.clone();
             move |_: &mut Window, cx: &mut App| {
@@ -2617,22 +3189,27 @@ impl QueryEditor {
                     studio_ui::ds::button("save-view", "Save")
                         .style(ButtonStyle::Tinted(ui::TintColor::Accent))
                         .tip_fn(tip("Save these values into the view", Box::new(Save)))
-                        .on_click(cx.listener(|this, _, _, cx| this.save_into_view(cx))),
-                )
-                .child(
-                    studio_ui::ds::button("save-view-as", "Save as new view…")
-                        .style(ButtonStyle::Subtle)
-                        .tip_fn(tip(
-                            "Keep the view as it was and save these values as another",
-                            Box::new(SaveAs),
-                        ))
                         .on_click(
-                            cx.listener(|this, _, window, cx| this.open_name_view(window, cx)),
+                            cx.listener(|this, _, window, cx| this.save_into_view(window, cx)),
                         ),
                 )
                 .child(
-                    studio_ui::ds::button("revert-view", "Revert")
+                    studio_ui::ds::button(
+                        "save-view-as",
+                        if narrow { "" } else { "Save as new view…" },
+                    )
+                    .style(ButtonStyle::Subtle)
+                    .start_icon(Icon::new(IconName::Copy))
+                    .tip_fn(tip(
+                        "Keep the view as it was and save these values as another",
+                        Box::new(SaveAs),
+                    ))
+                    .on_click(cx.listener(|this, _, window, cx| this.open_name_view(window, cx))),
+                )
+                .child(
+                    studio_ui::ds::button("revert-view", if narrow { "" } else { "Revert" })
                         .style(ButtonStyle::Subtle)
+                        .start_icon(Icon::new(IconName::RotateCcw))
                         .tip_fn(tip(
                             "Show the view's values as they were saved",
                             Box::new(RevertView),
@@ -2653,6 +3230,13 @@ impl QueryEditor {
     /// parameter, else the results.
     fn main_focus(&self, cx: &App) -> FocusHandle {
         match &self.stored {
+            None if self.data_first() => self
+                .shown_params()
+                .into_iter()
+                .flatten()
+                .find_map(|(name, _, _)| self.params.get(&name))
+                .map(|input| input.focus_handle(cx))
+                .unwrap_or_else(|| self.results_focus.clone()),
             None => self.editor.focus_handle(cx),
             Some(stored) => stored
                 .entry
@@ -2673,23 +3257,29 @@ impl QueryEditor {
             if self.params.contains_key(&param.name) {
                 continue;
             }
+            // What it takes, in words: "a whole number", "a date, like 2026-12-31" (spec 060).
             let placeholder = if param.nullable {
-                "empty leaves it out"
+                format!("{}, or leave empty", param.expects())
             } else {
-                "value"
+                param.expects().to_owned()
             };
+            let placeholder = placeholder.as_str();
             let text = stored
                 .pending
                 .remove(&param.name)
                 .map(|value| gq_language::input::edit_text(&value));
             let input = param_input(placeholder, text, window, cx);
             // A view's tab says when its values differ from the view's.
-            self._subscriptions
-                .push(cx.subscribe(&input, |this, _, event: &EditorEvent, cx| {
+            let key = param.name.clone();
+            self._subscriptions.push(cx.subscribe(
+                &input,
+                move |this, _, event: &EditorEvent, cx| {
                     if let EditorEvent::BufferEdited = event {
+                        this.param_edited(&key, cx);
                         this.note_view_changed(cx);
                     }
-                }));
+                },
+            ));
             self.params.insert(param.name, input);
         }
     }
@@ -2735,6 +3325,7 @@ impl QueryEditor {
         let entry = session.stored_query(&name);
         if let Some(stored) = &mut self.stored {
             stored.gone = entry.is_none();
+            stored.known = entry.is_some();
             if let Some(entry) = entry {
                 stored.entry = entry;
             }
@@ -2742,7 +3333,106 @@ impl QueryEditor {
         self.sync_stored_params(window, cx);
         // Before a run, the result area says whether the query writes.
         self.redraw_expected(cx);
+        self.show_pending_answer(window, cx);
         cx.notify();
+    }
+
+    /// The person asked for this stored query's answer as its tab opened (spec 060). A read
+    /// with every value it needs runs now, or as soon as the catalog says it is one. Nothing
+    /// runs before the catalog is read, since only it says whether the query changes data;
+    /// a query that does is never run from here without its confirm bar, which asks which
+    /// branch. A read still missing a value waits for the person, with the keyboard on its
+    /// first field.
+    pub fn show_when_ready(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(stored) = &self.stored {
+            // Asked here, and run when the catalog says it is a read: an ask that no longer
+            // matches the graph and branch it was made on is dropped (spec 066).
+            let ask = Ask {
+                what: Asked::Stored(stored.entry.name.clone()),
+                context: self.read_context(cx),
+                bound: None,
+            };
+            self.ws.execution.ask(ask);
+        }
+        self.ws.present = self
+            .saved_self(cx)
+            .map(|view| view.shape)
+            .filter(|shape| *shape != studio_settings::ViewShape::Table)
+            .map(|shape| (shape, window.window_handle()));
+        self.show_pending_answer(window, cx);
+    }
+
+    fn show_pending_answer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(stored) = &self.stored else {
+            return;
+        };
+        if !stored.known || stored.gone {
+            return;
+        }
+        let (asked, context) = (
+            Asked::Stored(stored.entry.name.clone()),
+            self.read_context(cx),
+        );
+        if self
+            .ws
+            .execution
+            .held_ask(|ask| ask.what == asked && ask.context == context)
+            .is_none()
+        {
+            return;
+        }
+        self.ws.execution.take_ask();
+        let Some(stored) = &self.stored else {
+            return;
+        };
+        let ready = self.prepare_stored(stored, false, cx).is_ok();
+        if ready {
+            self.run(&Run, window, cx);
+        } else {
+            // Not asked for yet: a later run is the person's own and goes where it likes.
+            self.ws.present = None;
+            let focus = self.main_focus(cx);
+            window.focus(&focus, cx);
+        }
+    }
+
+    /// Shows the stored query for one node (spec 060): `key` fills `param` and every other
+    /// parameter is cleared, so no value of another node, or of an earlier look, stays in the
+    /// tab. What the tab showed of an earlier node goes too: its rows, its error and a write
+    /// waiting for its confirmation, and a read still out lands nowhere. False, and nothing
+    /// changed, while a write is in flight, whose outcome belongs to the values it was sent
+    /// with.
+    pub fn show_node(
+        &mut self,
+        param: &str,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.writing {
+            return false;
+        }
+        let Some(stored) = &mut self.stored else {
+            return false;
+        };
+        self.ws.execution.stop();
+        self.pending_write = None;
+        stored.pending.clear();
+        stored.from_node = Some(param.to_owned());
+        for (name, input) in &self.params {
+            let text = if name == param { key } else { "" };
+            input.update(cx, |input, cx| input.set_text(text, window, cx));
+        }
+        // Before the catalog is read the inputs do not exist yet: the value waits for its own.
+        if !self.params.contains_key(param) {
+            stored
+                .pending
+                .insert(param.to_owned(), Value::String(key.to_owned()));
+        }
+        self.replace_output(Output::Empty, cx);
+        cx.emit(ItemEvent::UpdateTab);
+        cx.notify();
+        true
     }
 
     fn prepare_stored(&self, stored: &Stored, explain: bool, cx: &App) -> Result<Prepared, String> {
@@ -2794,7 +3484,19 @@ impl QueryEditor {
             publication: Publication::Branch,
             page: 0,
             explain: false,
+            context: self.read_context(cx),
         })
+    }
+
+    /// Where a read from this tab goes now: the graph, the branch and the pinned commit
+    /// (spec 066).
+    fn read_context(&self, cx: &App) -> ReadContext {
+        let session = self.session.read(cx);
+        ReadContext {
+            graph: session.overrides_key(),
+            branch: session.branch.clone(),
+            at_commit: self.at_commit.clone(),
+        }
     }
 
     /// The parameters the form shows, `(name, type, nullable)`: the stored query's, else the
@@ -2881,12 +3583,16 @@ impl QueryEditor {
                 .map(|value| gq_language::input::edit_text(&value));
             let input = param_input(placeholder, text, window, cx);
             // A view's tab says when its values differ from the view's.
-            self._subscriptions
-                .push(cx.subscribe(&input, |this, _, event: &EditorEvent, cx| {
+            let key = name.clone();
+            self._subscriptions.push(cx.subscribe(
+                &input,
+                move |this, _, event: &EditorEvent, cx| {
                     if let EditorEvent::BufferEdited = event {
+                        this.param_edited(&key, cx);
                         this.note_view_changed(cx);
                     }
-                }));
+                },
+            ));
             self.params.insert(name, input);
         }
     }
@@ -2899,7 +3605,7 @@ impl QueryEditor {
     /// anchored in the text the run sent (`sent`, else the text now), so a jump to it lands
     /// there, and its edits where they were meant, after any edit.
     fn hold_diagnostic(&mut self, sent: Option<&MultiBufferSnapshot>, cx: &App) {
-        let diagnostic = match &self.output {
+        let diagnostic = match &self.ws.output {
             Output::Failed(Failure {
                 diagnostic: Some(diagnostic),
                 ..
@@ -2995,7 +3701,7 @@ impl QueryEditor {
         self.server_fix_holds = false;
         placed.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
         self.editor.update(cx, |editor, cx| editor.edit(placed, cx));
-        window.focus(&self.editor_focus, cx);
+        self.focus_source(window, cx);
         self.redraw_results(cx);
         cx.notify();
     }
@@ -3018,7 +3724,17 @@ impl QueryEditor {
                 |s| s.select_ranges([MultiBufferOffset(offset)..MultiBufferOffset(offset)]),
             );
         });
-        let focus = self.editor.focus_handle(cx);
+        self.focus_source(window, cx);
+    }
+
+    /// The keyboard goes to the query's text, or, while a view shows its answer first (the text
+    /// is not drawn), to what is: a focus on a part that is not drawn takes every key away.
+    fn focus_source(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let focus = if self.data_first() {
+            self.main_focus(cx)
+        } else {
+            self.editor_focus.clone()
+        };
         window.focus(&focus, cx);
     }
 
@@ -3072,6 +3788,7 @@ impl QueryEditor {
                 },
                 sent: Some(self.snapshot(cx)),
                 stored: None,
+                context: self.read_context(cx),
             });
         }
         let declaration = outline
@@ -3144,6 +3861,7 @@ impl QueryEditor {
             publication,
             page: 0,
             explain: explained,
+            context: self.read_context(cx),
         })
     }
 
@@ -3170,7 +3888,7 @@ impl QueryEditor {
         }
         // A read still out from an earlier run would land over what this one shows; a read
         // this one sends replaces it.
-        self.run_task = None;
+        self.ws.execution.stop();
         match self.prepare(false, cx) {
             Err(message) => self.replace_output(Output::Failed(Failure::new(message)), cx),
             Ok(prepared) if prepared.write && self.at_commit.is_some() => {
@@ -3189,7 +3907,7 @@ impl QueryEditor {
             }
             Ok(prepared) if prepared.write => {
                 // A read stopped for it says nothing more.
-                if matches!(self.output, Output::Running { .. }) {
+                if matches!(self.ws.output, Output::Running { .. }) {
                     self.replace_output(Output::Empty, cx);
                 }
                 // Never on ⌘↵ alone: the person confirms the branch first, with what it
@@ -3259,7 +3977,7 @@ impl QueryEditor {
         if self.writing {
             return;
         }
-        self.run_task = None;
+        self.ws.execution.stop();
         match self.prepare(true, cx) {
             Err(message) => self.replace_output(Output::Failed(Failure::new(message)), cx),
             Ok(prepared) => self.send_read(prepared, cx),
@@ -3308,7 +4026,7 @@ impl QueryEditor {
             },
             cx,
         );
-        self.selected = None;
+        self.ws.selected = None;
         let schema = self.session.read(cx).schema_model();
         // The head the session knew when the read went: one it learns while the read is out is
         // compared with the commit the answer was read at.
@@ -3318,7 +4036,7 @@ impl QueryEditor {
             .head(&self.session.read(cx).branch)
             .map(str::to_owned);
         // Replacing the task cancels an earlier read still in flight.
-        self.run_task = Some(cx.spawn(async move |this, cx| {
+        let task = cx.spawn(async move |this, cx| {
             let result = task.await;
             let elapsed = started.elapsed();
             // The rows are built off the main thread: a large answer would hold up frames.
@@ -3329,20 +4047,30 @@ impl QueryEditor {
                     async move { Answer::of(result, columns.as_deref(), schema, explain) },
                 )
                 .await;
-            this.update(cx, |this, cx| {
-                // A new output replaces the plan whose operator lit the text.
-                this.light_plan_parts(None, cx);
-                let sent = prepared.sent.clone();
-                this.show_read(prepared, read_at, answer, elapsed);
-                this.hold_diagnostic(sent.as_ref(), cx);
-                this.rows_against_head(head_before, cx);
-                cx.emit(ItemEvent::UpdateTab);
-                this.run_task = None;
-                this.redraw_results(cx);
-                cx.notify();
-            })
-            .ok();
-        }));
+            let present = this
+                .update(cx, |this, cx| {
+                    // A new output replaces the plan whose operator lit the text.
+                    this.light_plan_parts(None, cx);
+                    let sent = prepared.sent.clone();
+                    this.show_read(prepared, read_at, answer, elapsed);
+                    this.hold_diagnostic(sent.as_ref(), cx);
+                    this.rows_against_head(head_before, cx);
+                    cx.emit(ItemEvent::UpdateTab);
+                    this.ws.execution.finished();
+                    this.redraw_results(cx);
+                    cx.notify();
+                    this.take_presentation(cx)
+                })
+                .ok()
+                .flatten();
+            // The mode the view was last shown in, asked for as the strip asks for it.
+            if let Some((handle, action)) = present {
+                handle
+                    .update(cx, |_, window, cx| window.dispatch_action(action, cx))
+                    .ok();
+            }
+        });
+        self.ws.execution.start(task);
     }
 
     /// A read's answer built and shown in one step, as a run does across threads.
@@ -3385,14 +4113,15 @@ impl QueryEditor {
             },
         };
         self.note_run(prepared.name.as_deref(), note);
-        self.output = match answer {
-            Answer::Plan(output) => Output::Plan(PlanOutput {
+        let ran = RanFrom::new(&prepared);
+        let output = match answer {
+            Answer::Plan(output) => Some(Output::Plan(PlanOutput {
                 name: prepared.name.clone(),
                 label: prepared.label,
                 items: plan_items(&output.rows),
                 elapsed,
                 commit: output.graph_commit_id,
-            }),
+            })),
             Answer::Rows(output, built) => {
                 let BuiltRows {
                     table,
@@ -3400,13 +4129,15 @@ impl QueryEditor {
                     right_aligned,
                     graph,
                     shown,
-                } = built;
+                } = *built;
                 // A width the person dragged a column to wins over the one from its content.
                 let widths = widths
                     .into_iter()
                     .zip(&table.columns)
                     .map(|(width, column)| self.column_widths.get(column).copied().unwrap_or(width))
                     .collect();
+                // Whether the server says another page follows, read before the output is taken apart.
+                let more_pages = output.has_more_pages();
                 let to_branch = matches!(sent, ReadAt::Branch(_));
                 // A statement's answer names no branch or snapshot of the tab's; a read's names
                 // where it read, else it read where it was sent.
@@ -3435,30 +4166,64 @@ impl QueryEditor {
                 // a statement names its own branches, and a commit never moves.
                 let rerun = (to_branch && matches!(read_at, ReadAt::Branch(_)) && !prepared.write)
                     .then(|| prepared.clone());
-                Output::Rows(Box::new(RowsOutput {
-                    label: prepared.label,
-                    graph,
+                // Arranged as its owner says, over the answer as it came (spec 063): the view's own
+                // answer as the view is, any other as a plain table of its own (spec 065, 066).
+                // A page token means a page, whether or not Studio can ask for the next one.
+                let whole = Whole::from_counts(
+                    table.rows.len(),
+                    output.row_count,
+                    more_pages || next.is_some() || prepared.page > 1,
+                );
+                let label = prepared.label;
+                let (row_count, commit, page, ranking) = (
+                    output.row_count,
+                    output.graph_commit_id,
+                    output.page,
+                    output.ranking,
+                );
+                let page_number = prepared.page;
+                let fresh = self.ws.arrive_rows(
+                    ran.key(),
                     table,
-                    widths,
-                    right_aligned,
-                    shown,
-                    row_count: output.row_count,
-                    elapsed,
-                    read_at,
-                    commit: output.graph_commit_id,
-                    page: output.page,
-                    ranking: output.ranking,
-                    page_number: prepared.page,
-                    next,
-                    rerun,
-                    newer: false,
-                    head_seen: None,
-                }))
+                    whole,
+                    move |table, projection, arranged| RowsOutput {
+                        label,
+                        ran,
+                        graph: std::cell::RefCell::new((GraphKey::default(), graph)),
+                        table,
+                        widths,
+                        right_aligned,
+                        projection,
+                        whole,
+                        arranged,
+                        shown,
+                        row_count,
+                        elapsed,
+                        read_at,
+                        commit,
+                        page,
+                        ranking,
+                        page_number,
+                        next,
+                        rerun,
+                        newer: false,
+                        head_seen: None,
+                    },
+                );
+                if fresh {
+                    self.arrange_ui.draft = None;
+                }
+                None
             }
-            Answer::Refused(error) => {
-                Output::Failed(Failure::from_read(&error, prepared.map, &prepared.text))
-            }
+            Answer::Refused(error) => Some(Output::Failed(Failure::from_read(
+                &error,
+                prepared.map,
+                &prepared.text,
+            ))),
         };
+        if let Some(output) = output {
+            self.ws.output = output;
+        }
         self.results_scroll.scroll_to_item(0, ScrollStrategy::Top);
     }
 
@@ -3466,7 +4231,7 @@ impl QueryEditor {
     /// the read was out, other than the commit the answer was read at, is a newer one.
     fn rows_against_head(&mut self, head_before: Option<String>, cx: &mut Context<Self>) {
         let session = self.session.read(cx);
-        let Output::Rows(rows) = &mut self.output else {
+        let Output::Rows(rows) = &mut self.ws.output else {
             return;
         };
         let ReadAt::Branch(branch) = &rows.read_at else {
@@ -3488,7 +4253,7 @@ impl QueryEditor {
     /// session knew when they were shown is newer. One the session learns later comes as
     /// [`SessionEvent::HeadMoved`].
     fn compare_rows_with_head(&mut self, cx: &mut Context<Self>) {
-        let Output::Rows(rows) = &self.output else {
+        let Output::Rows(rows) = &self.ws.output else {
             return;
         };
         let (ReadAt::Branch(branch), Some(commit)) = (&rows.read_at, &rows.commit) else {
@@ -3507,7 +4272,7 @@ impl QueryEditor {
     /// one, which the tab offers to read while the branch is the session's (constitution II).
     /// Nothing is read again until the person asks, and a write's outcome is never run again.
     fn head_moved(&mut self, branch: &str, head: &str, cx: &mut Context<Self>) {
-        let Output::Rows(rows) = &mut self.output else {
+        let Output::Rows(rows) = &mut self.ws.output else {
             return;
         };
         let read_here = matches!(&rows.read_at, ReadAt::Branch(read) if read == branch);
@@ -3535,7 +4300,7 @@ impl QueryEditor {
         // Sent to the session's branch, as Run is: rows of another branch are read again
         // there, once the session is back on it.
         let branch = self.session.read(cx).branch.clone();
-        let Some(rerun) = (match &self.output {
+        let Some(rerun) = (match &self.ws.output {
             Output::Rows(rows) if matches!(&rows.read_at, ReadAt::Branch(read) if *read == branch) => {
                 rows.rerun.clone()
             }
@@ -3543,7 +4308,7 @@ impl QueryEditor {
         }) else {
             return;
         };
-        self.run_task = None;
+        self.ws.execution.stop();
         self.send_read(rerun, cx);
         cx.emit(ItemEvent::UpdateTab);
         cx.notify();
@@ -3556,13 +4321,13 @@ impl QueryEditor {
         if self.writing {
             return;
         }
-        let Some(next) = (match &self.output {
+        let Some(next) = (match &self.ws.output {
             Output::Rows(rows) => rows.next.clone(),
             _ => None,
         }) else {
             return;
         };
-        self.run_task = None;
+        self.ws.execution.stop();
         self.send_read(next, cx);
         cx.emit(ItemEvent::UpdateTab);
         cx.notify();
@@ -3624,7 +4389,7 @@ impl QueryEditor {
         };
         self.writing = true;
         // A read still out would land over the write's outcome.
-        self.run_task = None;
+        self.ws.execution.stop();
         self.replace_output(
             Output::Running {
                 label: format!("Writing {} to {branch}…", prepared.label).into(),
@@ -3722,8 +4487,8 @@ impl QueryEditor {
 
     /// What the inspector shows of the selected cell: the node it holds, or else its row.
     fn picked(&self, cx: &App) -> Option<Picked> {
-        let (row, column) = self.selected?;
-        let Output::Rows(output) = &self.output else {
+        let (row, column) = self.ws.selected?;
+        let Output::Rows(output) = &self.ws.output else {
             return None;
         };
         let values = output.table.rows.get(row)?;
@@ -3771,8 +4536,7 @@ impl QueryEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let first = self.selected.is_none();
-        self.selected = Some((row, column));
+        let first = self.ws.select(row, column);
         window.focus(&self.results_focus, cx);
         if first {
             // The status bar offers copying once a cell is selected.
@@ -3785,24 +4549,12 @@ impl QueryEditor {
     /// Moves the selected cell `rows` rows down and `columns` columns right, within the
     /// result; with nothing selected yet, the first step lands on the first cell.
     fn move_selection(&mut self, rows: isize, columns: isize, cx: &mut Context<Self>) {
-        let Output::Rows(output) = &self.output else {
+        // Steps go among the rows and columns shown, in the order shown (spec 063); the cell
+        // selected stays the answer's own row and column.
+        let Some((row, column, first)) = self.ws.step(rows, columns) else {
             return;
         };
-        let (count, width) = (output.table.rows.len(), output.table.columns.len());
-        if count == 0 || width == 0 {
-            return;
-        }
-        let first = self.selected.is_none();
-        let (row, column) = match self.selected {
-            None => (0, 0),
-            Some((row, column)) => (
-                (row as isize + rows).clamp(0, count as isize - 1) as usize,
-                (column as isize + columns).clamp(0, width as isize - 1) as usize,
-            ),
-        };
-        self.selected = Some((row, column));
-        self.results_scroll
-            .scroll_to_item(row, ScrollStrategy::Nearest);
+        self.scroll_row_into_view(row);
         self.scroll_column_into_view(column);
         if first {
             // The status bar offers copying once a cell is selected.
@@ -3815,10 +4567,14 @@ impl QueryEditor {
     /// Scrolls the results sideways so result column `column` is in view, at the widths drawn
     /// (fitted, or dragged); the row numbers scroll with the columns.
     fn scroll_column_into_view(&self, column: usize) {
-        let Output::Rows(rows) = &self.output else {
+        let Output::Rows(rows) = &self.ws.output else {
             return;
         };
-        let left = px(ROW_NUMBER_WIDTH + rows.widths[..column].iter().sum::<f32>());
+        let Some(place) = rows.projection.column_place(column) else {
+            return;
+        };
+        let before = &rows.projection.columns[..place];
+        let left = px(ROW_NUMBER_WIDTH + before.iter().map(|at| rows.widths[*at]).sum::<f32>());
         let right = left + px(rows.widths[column]);
         let handle = &self.results_hscroll;
         let view = handle.bounds().size.width;
@@ -3828,7 +4584,7 @@ impl QueryEditor {
         let offset = handle.offset();
         let shown = -offset.x;
         // The first column brings the row numbers back with it.
-        let left = if column == 0 { px(0.) } else { left };
+        let left = if place == 0 { px(0.) } else { left };
         if left < shown {
             handle.set_offset(gpui::point(-left, offset.y));
         } else if right > shown + view {
@@ -3846,17 +4602,376 @@ impl QueryEditor {
         if self.results_focus.is_focused(window) {
             let focus = self.main_focus(cx);
             window.focus(&focus, cx);
-        } else if matches!(self.output, Output::Rows(_)) {
+        } else if matches!(self.ws.output, Output::Rows(_)) {
             window.focus(&self.results_focus, cx);
             // The first cell is selected, so the keys that copy and move have one to act on.
-            if self.selected.is_none() {
+            if self.ws.selected.is_none() {
                 self.move_selection(0, 0, cx);
             }
         }
     }
 
+    /// The node type each column of this stored read holds the key of, by column index, where
+    /// the person linked it (spec 060). Nothing for a query written in the editor, whose
+    /// columns the compiler already types, and nothing for a write.
+    fn linked_columns(&self, table: &ResultTable, cx: &App) -> BTreeMap<usize, String> {
+        let Some(stored) = self.stored.as_ref().filter(|stored| !stored.entry.mutation) else {
+            return BTreeMap::new();
+        };
+        let links = self.session.read(cx).row_nodes(&stored.entry.name, cx);
+        table
+            .columns
+            .iter()
+            .enumerate()
+            .filter_map(|(at, column)| Some((at, links.get(column)?.clone())))
+            .collect()
+    }
+
+    /// What a saved view opened to see its answer does when the answer is in (spec 061): the
+    /// action for the mode it was last shown in, when the answer holds nodes to show there.
+    /// Otherwise the tab stays the table, which every answer can be, with nothing said: the
+    /// strip says why a mode is not offered.
+    fn take_presentation(
+        &mut self,
+        cx: &App,
+    ) -> Option<(gpui::AnyWindowHandle, Box<dyn gpui::Action>)> {
+        let (shape, handle) = self.ws.present.take()?;
+        let kind = match shape {
+            studio_settings::ViewShape::Table => return None,
+            studio_settings::ViewShape::Tree => studio_actions::ViewKind::Tree,
+            studio_settings::ViewShape::Canvas => studio_actions::ViewKind::Canvas,
+        };
+        let offered = self
+            .result_views(cx)
+            .into_iter()
+            .any(|link| link.kind == kind && link.disabled.is_none());
+        let action = offered
+            .then(|| self.result_view_action(kind, cx))
+            .flatten()?;
+        Some((handle, action))
+    }
+
+    /// The result's nodes and the links between those that share a row, for its tree and its
+    /// canvas (spec 061): the columns that return whole nodes and the key columns the person
+    /// linked to a node type (spec 060), as of now. Built again only when the links change.
+    fn result_graph(&self, cx: &App) -> Option<Arc<ResultGraph>> {
+        let Output::Rows(rows) = &self.ws.output else {
+            return None;
+        };
+        let linked = self.linked_columns(&rows.table, cx);
+        let shown_by = self.shown_columns(&rows.table, &linked, cx);
+        let key = GraphKey {
+            linked,
+            shown_by,
+            arranged: rows.arranged,
+        };
+        let mut cache = rows.graph.borrow_mut();
+        if cache.0 != key
+            && let Some(schema) = self.session.read(cx).schema_model()
+        {
+            // The rows a view shows, in the order it shows them, seed its tree and canvas; a
+            // hidden column still names its node (spec 063).
+            let only = (key.arranged != 0).then_some(rows.projection.rows.as_slice());
+            cache.1 = rows
+                .table
+                .graph_of(only, &schema, &key.linked, &key.shown_by)
+                .map(Arc::new);
+            cache.0 = key;
+        }
+        cache.1.clone()
+    }
+
+    /// The node the selected cell's row stands for: the cell's own when it holds one.
+    fn selected_node(&self, cx: &App) -> Option<NodeId> {
+        let (row, column) = self.ws.selected?;
+        let Output::Rows(rows) = &self.ws.output else {
+            return None;
+        };
+        let linked = self.linked_columns(&rows.table, cx);
+        rows.table.node_of_row(row, Some(column), &linked)
+    }
+
+    /// Selects the cell that holds `node`, scrolled into view: the node a tree or a canvas of
+    /// this result had selected, when it comes back to the table (spec 061). A node the rows do
+    /// not hold leaves the selection as it was.
+    fn select_node(&mut self, node: &NodeId, window: &mut Window, cx: &mut Context<Self>) {
+        let Output::Rows(rows) = &self.ws.output else {
+            return;
+        };
+        let linked = self.linked_columns(&rows.table, cx);
+        // Where the person can see it: a row filtered out or a hidden column holds no node here.
+        let projection = &rows.projection;
+        let Some((row, column)) = rows.table.find_node_in(
+            node,
+            &linked,
+            |row| projection.shows_row(row),
+            |column| projection.shows_column(column),
+        ) else {
+            return;
+        };
+        self.select_cell(row, column, window, cx);
+        self.scroll_row_into_view(row);
+        self.scroll_column_into_view(column);
+    }
+
+    /// The modes of the result this tab holds (spec 061): its table, which is this tab, and its
+    /// nodes as a tree and as a canvas, each in a tab of its own that shares the walk and
+    /// goes back here. Nothing before a read has answered; a mode that cannot show the result
+    /// stays, with why.
+    fn result_views(&self, cx: &App) -> Vec<studio_actions::ViewLink> {
+        use studio_actions::{ViewKind, ViewLink};
+        let Output::Rows(rows) = &self.ws.output else {
+            return Vec::new();
+        };
+        let graph = self.result_graph(cx);
+        let linked = self.linked_columns(&rows.table, cx);
+        let modes = [ViewKind::Tree, ViewKind::Canvas];
+        let why = match &graph {
+            // Link nodes is a stored question's: another read can only return whole nodes.
+            _ if !rows.table.has_node_columns(&linked) => Some(if self.stored.is_some() {
+                "This result holds no nodes: return whole nodes, or link a key column with Link nodes"
+            } else {
+                "This result holds no nodes: return whole nodes, as in `return { $p }`"
+            }),
+            Some(graph) if graph.0.is_empty() => Some("No row of this result holds a node"),
+            None => Some("The nodes of this result can be shown once the schema is read"),
+            Some(_) => None,
+        };
+        let shown = graph
+            .as_ref()
+            .map_or(0, |graph| graph.0.len().min(MAX_RESULT_NODES));
+        let total = graph.as_ref().map_or(0, |graph| graph.0.len());
+        let says = |what: &str| {
+            if total > shown {
+                format!("Show the first {shown} of {total} nodes {what}")
+            } else {
+                format!(
+                    "Show the {} {what}",
+                    studio_ui::plural(total, "node", "nodes")
+                )
+            }
+        };
+        std::iter::once(ViewLink::current(ViewKind::Table))
+            .chain(modes.into_iter().map(|kind| match why {
+                Some(reason) => ViewLink::disabled_because(kind, reason),
+                None => ViewLink::to(kind).saying(says(if kind == ViewKind::Tree {
+                    "as a tree"
+                } else {
+                    "on a canvas"
+                })),
+            }))
+            .collect()
+    }
+
+    /// What opens a mode of this result: its nodes, in the order its rows first name them,
+    /// the commit they were read at, the node selected here and this tab's key, which is what
+    /// every mode of it is named by.
+    fn result_view_action(
+        &self,
+        kind: studio_actions::ViewKind,
+        cx: &App,
+    ) -> Option<Box<dyn gpui::Action>> {
+        use studio_actions::graph::{ShowResultsOnCanvas, ShowSetInTree};
+        let Output::Rows(rows) = &self.ws.output else {
+            return None;
+        };
+        let graph = self.result_graph(cx)?;
+        let keep = graph.0.len().min(MAX_RESULT_NODES);
+        let nodes: Vec<_> = graph.0[..keep].to_vec();
+        let links: Vec<(usize, usize)> = graph
+            .1
+            .iter()
+            .copied()
+            .filter(|(from, to)| *from < keep && *to < keep)
+            .collect();
+        // The result's name: the saved view's, whichever tab shows it, or else the tab's own.
+        let from = Item::view_family(self, cx)?.to_string();
+        // Named as the tab is, in words: the view's name, or the question's title.
+        let name = match &self.stored {
+            Some(stored) => self
+                .saved_self(cx)
+                .map(|view| view.name)
+                .unwrap_or_else(|| stored.entry.title()),
+            None => rows.label.clone(),
+        };
+        let title = name;
+        let at_commit = rows.held_at().map(str::to_owned);
+        let (_, snapshot) = self.rows_read_at(rows, cx);
+        let selected = self.selected_node(cx);
+        match kind {
+            studio_actions::ViewKind::Tree => Some(Box::new(ShowSetInTree {
+                title,
+                nodes: Some(nodes),
+                at_commit,
+                snapshot,
+                select: selected.as_ref().map(|node| node.id.clone()),
+                select_type: selected.map(|node| node.type_name),
+                from: Some(from),
+                links,
+                ..Default::default()
+            })),
+            studio_actions::ViewKind::Canvas => Some(Box::new(ShowResultsOnCanvas {
+                title,
+                nodes,
+                links,
+                at_commit,
+                snapshot,
+                from: Some(from),
+                select: selected,
+            })),
+            _ => None,
+        }
+    }
+
+    /// The column that names the nodes of each linked key column, by column index (spec 061):
+    /// where the person chose one, and the result still has it, as a text column of its own. A
+    /// choice the result no longer holds is ignored and kept, as a link whose type left is.
+    fn shown_columns(
+        &self,
+        table: &ResultTable,
+        linked: &BTreeMap<usize, String>,
+        cx: &App,
+    ) -> BTreeMap<usize, usize> {
+        let Some(stored) = self.stored.as_ref().filter(|stored| !stored.entry.mutation) else {
+            return BTreeMap::new();
+        };
+        let graph = self.session.read(cx).overrides_key();
+        let Some(chosen) = cx
+            .try_global::<studio_settings::StudioSettings>()
+            .and_then(|settings| settings.row_label_links(&graph, &stored.entry.name))
+        else {
+            return BTreeMap::new();
+        };
+        let column_of = |name: &str| table.columns.iter().position(|column| column == name);
+        chosen
+            .iter()
+            .filter_map(|(key, display)| {
+                let (key, display) = (column_of(key)?, column_of(display)?);
+                (key != display && linked.contains_key(&key) && table.node_types[display].is_none())
+                    .then_some((key, display))
+            })
+            .collect()
+    }
+
+    /// Opens the page of the node the selected row names: through the selected cell when its
+    /// column is linked, else the row's first linked column (spec 060). A tab held at a commit
+    /// opens the page held at it, so the page and the rows agree.
+    fn open_row_node(&mut self, _: &OpenRowNode, window: &mut Window, cx: &mut Context<Self>) {
+        let (Output::Rows(rows), Some((row, column))) = (&self.ws.output, self.ws.selected) else {
+            return;
+        };
+        let links = self.linked_columns(&rows.table, cx);
+        let Some((column, type_name)) = links
+            .get_key_value(&column)
+            .or_else(|| links.iter().next())
+            .map(|(column, type_name)| (*column, type_name.clone()))
+        else {
+            return;
+        };
+        let key = rows
+            .table
+            .rows
+            .get(row)
+            .and_then(|values| values.get(column))
+            .and_then(Value::as_str)
+            .filter(|key| !key.is_empty())
+            .map(str::to_owned);
+        let held = rows.held_at().map(str::to_owned);
+        match key {
+            Some(key) => window.dispatch_action(
+                Box::new(studio_actions::graph::OpenNodePage::new(
+                    type_name, key, held, false,
+                )),
+                cx,
+            ),
+            None => self.say(
+                studio_workspace::ToastKind::Info,
+                "This row has no key in the linked column, so there is no node to open.".into(),
+                window,
+                cx,
+            ),
+        }
+    }
+
+    /// Scrolls the grid so the answer's row `row` is in view, on the line it is drawn on.
+    fn scroll_row_into_view(&self, row: usize) {
+        let Output::Rows(rows) = &self.ws.output else {
+            return;
+        };
+        if let Some(line) = rows.projection.line_of_row(row) {
+            self.results_scroll
+                .scroll_to_item(line, ScrollStrategy::Nearest);
+        }
+    }
+
+    /// The arrangement the answer shown is under (spec 066): the view's own for the view's own
+    /// query, and a plain one of its own for any other answer.
+    fn arrangement_in_use(&self) -> studio_settings::Arrangement {
+        self.ws.presentation.in_use().clone()
+    }
+
+    /// The arrangement the answer shown is under, by reference: the one every control draws
+    /// and edits, so none can show a view's arrangement over another query's answer.
+    fn arrangement_shown(&self) -> &studio_settings::Arrangement {
+        self.ws.presentation.in_use()
+    }
+
+    /// The answer shown is of another query than the view this tab is (spec 066): the tab's
+    /// own answer, whose arrangement, Save and mode are not the view's.
+    fn shows_other_answer(&self) -> bool {
+        self.ws.shows_other_answer()
+    }
+
+    /// The key of this tab without the view it is: its file's, or the scratch tab's own.
+    fn plain_key(&self) -> SharedString {
+        match &self.path {
+            Some(path) => file_key(path).into(),
+            None => format!("query:{}", self.number).into(),
+        }
+    }
+
+    /// Arranges the answer held as the tab's arrangement says, again. The table is untouched; a
+    /// selection the new arrangement does not show is let go, and the tree and canvas made of
+    /// the rows shown are made again when next asked for (`result_graph`).
+    fn reproject(&mut self, cx: &mut Context<Self>) {
+        if !self.ws.reproject() {
+            return;
+        }
+        self.results_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        cx.emit(ItemEvent::UpdateTab);
+        self.redraw_results(cx);
+        cx.notify();
+    }
+
+    /// Takes `arrangement` as the arrangement of the answer shown, which marks a view's tab
+    /// changed when it is the view's own and differs from the view as saved (spec 063).
+    fn set_arrangement(
+        &mut self,
+        arrangement: studio_settings::Arrangement,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ws.arrange(arrangement) {
+            self.results_scroll.scroll_to_item(0, ScrollStrategy::Top);
+            cx.emit(ItemEvent::UpdateTab);
+            self.redraw_results(cx);
+            self.note_view_changed(cx);
+            cx.notify();
+        }
+    }
+
+    /// Shows every row and column as the question returns them. A saved view keeps what it
+    /// saved until Save: the tab is changed, and Revert brings it back.
+    fn reset_arrangement(&mut self, _: &ResetArrangement, _: &mut Window, cx: &mut Context<Self>) {
+        self.set_arrangement(studio_settings::Arrangement::default(), cx);
+    }
+
+    /// Whether this tab's answer can be arranged: any read's, which has rows.
+    fn can_arrange(&self) -> bool {
+        matches!(self.ws.output, Output::Rows(_))
+    }
+
     fn copy_cell(&mut self, _: &CopyCell, _: &mut Window, cx: &mut Context<Self>) {
-        if let (Output::Rows(rows), Some((row, column))) = (&self.output, self.selected)
+        if let (Output::Rows(rows), Some((row, column))) = (&self.ws.output, self.ws.selected)
             && let Some(value) = rows.table.rows.get(row).and_then(|r| r.get(column))
         {
             cx.write_to_clipboard(ClipboardItem::new_string(value_text(value)));
@@ -3864,7 +4979,7 @@ impl QueryEditor {
     }
 
     fn copy_row(&mut self, _: &CopyRow, _: &mut Window, cx: &mut Context<Self>) {
-        if let (Output::Rows(rows), Some((row, _))) = (&self.output, self.selected)
+        if let (Output::Rows(rows), Some((row, _))) = (&self.ws.output, self.ws.selected)
             && let Some(json) = rows.table.row_json(row)
         {
             cx.write_to_clipboard(ClipboardItem::new_string(json));
@@ -3917,7 +5032,7 @@ impl QueryEditor {
                 ));
             }
         }
-        match &self.output {
+        match &self.ws.output {
             Output::Rows(rows) => {
                 // The commit it was read at is the count's tooltip, not a fact of its own.
                 start.push(
@@ -4010,56 +5125,7 @@ impl QueryEditor {
                     &ToggleResultsFocus,
                     &editor_focus,
                 ));
-                // A saved file's read becomes a view of its own (spec 024).
-                if self.stored.is_none() && self.path.is_some() && self.file_view.is_none() {
-                    end.push(
-                        ds::button("result-save-view", "Save as view…")
-                            .style(ButtonStyle::Subtle)
-                            .tip(studio_ui::ds::tooltip(
-                                "Keep this query and its values as a view in the sidebar",
-                            ))
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.open_name_view(window, cx)),
-                            )
-                            .into_any_element(),
-                    );
-                }
-
-                if let Some(views) = rows.views() {
-                    let tree = views.clone();
-                    end.push(
-                        ds::button("result-tree", "Tree")
-                            .style(ButtonStyle::Subtle)
-                            .start_icon(Icon::new(IconName::ListTree))
-                            .tip(studio_ui::ds::tooltip(format!(
-                                "Show the result's {} as a tree",
-                                studio_ui::plural(views.graph.0.len(), "node", "nodes")
-                            )))
-                            .on_click(move |_, window, cx| {
-                                window.dispatch_action(Box::new(tree.tree()), cx)
-                            })
-                            .into_any_element(),
-                    );
-                    // A picture only of what the result links: nodes that share a row. A result
-                    // with one node column links nothing, and has none to draw.
-                    if views.links() {
-                        let canvas = views.clone();
-                        end.push(
-                            ds::button("result-graph", "Graph")
-                                .style(ButtonStyle::Subtle)
-                                .start_icon(Icon::new(IconName::GitGraph))
-                                .tip(studio_ui::ds::tooltip(format!(
-                                    "Draw the result's {} nodes, linking those in the same row",
-                                    views.graph.0.len()
-                                )))
-                                .on_click(move |_, window, cx| {
-                                    window.dispatch_action(Box::new(canvas.canvas()), cx)
-                                })
-                                .into_any_element(),
-                        );
-                    }
-                }
-                if self.selected.is_some() {
+                if self.ws.selected.is_some() {
                     let focus = &self.results_focus;
                     keys.push(KeyHint::new("Copy cell", &CopyCell, focus));
                     keys.push(KeyHint::new("Copy row", &CopyRow, focus));
@@ -4134,15 +5200,23 @@ impl QueryEditor {
     /// under the cursor, or the stored query), the commit it reads and its actions on the
     /// trailing side, Run last.
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        // Save, Save as new view and Revert take the room the labels would: a view with changes
+        // draws the toolbar's other buttons as their icons, so Run stays in reach (spec 063).
+        if self.view_changed(cx) {
+            self.compact.set(true);
+        }
         let focus = self.main_focus(cx);
         let (icon, title, kind): (IconName, Option<String>, Option<&str>) = match &self.stored {
+            // Said in words; the technical name is in the tip (spec 060).
+            // The tab names it, so the toolbar does not say it again: it says what it is, and
+            // gives the name its room.
             Some(stored) => (
                 IconName::Server,
-                Some(stored.entry.name.clone()),
+                None,
                 Some(if stored.entry.mutation {
-                    "writes"
+                    "action · changes data"
                 } else {
-                    "reads"
+                    "question"
                 }),
             ),
             None => match self.current_query() {
@@ -4158,26 +5232,42 @@ impl QueryEditor {
             },
         };
         let tip = match &self.stored {
-            Some(_) => "A stored query: the server runs it by name, and its text stays there",
-            None => "The query under the cursor",
+            Some(stored) => format!(
+                "Stored query {}: the server runs it by name, and its text stays there",
+                stored.entry.name
+            ),
+            None => "The query under the cursor".to_owned(),
         };
         let busy = self.writing;
         let run_tip = match &self.stored {
             Some(stored) => format!("Run {} with the values below", stored.entry.name),
             None => "Run the query under the cursor".to_owned(),
         };
-        studio_ui::ds::toolbar(cx)
-            .children(title.map(|title| {
-                h_flex()
-                    .id("query-title")
-                    .min_w_0()
-                    .gap(px(space::INLINE))
-                    .items_center()
-                    .tip(studio_ui::ds::tooltip(tip))
-                    .child(studio_ui::ds::icon::lead(icon))
-                    .child(studio_ui::ds::text::title(title).single_line().truncate())
-                    .children(kind.map(studio_ui::ds::text::muted))
-            }))
+        studio_ui::ds::toolbar_wrapping(cx)
+            .relative()
+            .child(studio_ui::ds::measure_width(
+                self.toolbar_width.clone(),
+                cx.entity_id(),
+            ))
+            .children(studio_workspace::view_strip(Item::views(self, cx), cx))
+            // What the tab is, in a word; with no room for it, the strip and the buttons keep
+            // theirs, and the tab's title and the tooltips say the rest.
+            // A view's Save, Save as and Revert need the room (spec 063).
+            .when(!self.compact.get(), |toolbar| {
+                toolbar.child(
+                    h_flex()
+                        .id("query-title")
+                        .min_w_0()
+                        .gap(px(space::INLINE))
+                        .items_center()
+                        .tip(studio_ui::ds::tooltip(tip))
+                        .child(studio_ui::ds::icon::lead(icon))
+                        .children(title.map(|title| {
+                            studio_ui::ds::text::title(title).single_line().truncate()
+                        }))
+                        .children(kind.map(studio_ui::ds::text::muted)),
+                )
+            })
             .children(
                 self.file_error
                     .clone()
@@ -4203,9 +5293,12 @@ impl QueryEditor {
             })
             .children(self.render_view_changes(cx))
             .child(div().flex_1())
+            .children(self.render_workflow_controls(cx))
             .child(self.render_snapshot_picker(cx))
-            // A stored query's plan needs its text, which the server does not send.
-            .when(self.stored.is_none(), |toolbar| {
+            .children(self.render_source_toggle(cx))
+            // A stored query's plan needs its text, which the server does not send; a view's
+            // answer first shows no query to explain.
+            .when(self.stored.is_none() && !self.data_first(), |toolbar| {
                 toolbar.child(
                     studio_ui::ds::button("explain", "Explain")
                         .start_icon(Icon::new(IconName::ListTree))
@@ -4227,7 +5320,7 @@ impl QueryEditor {
                 )
             })
             .child(
-                studio_ui::ds::button("run", "Run")
+                studio_ui::ds::button("run", if self.compact.get() { "" } else { "Run" })
                     .style(ButtonStyle::Filled)
                     .start_icon(Icon::new(IconName::PlayFilled))
                     .key_binding(KeyBinding::for_action_in(&Run, &focus, cx))
@@ -4252,6 +5345,50 @@ impl QueryEditor {
                     })
                     .on_click(cx.listener(|this, _, window, cx| this.run(&Run, window, cx))),
             )
+    }
+
+    /// Edit source / Hide source, for a saved view of text: its answer first, the query one click
+    /// away (spec 066).
+    fn render_source_toggle(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.is_source_view() {
+            return None;
+        }
+        let focus = self.main_focus(cx);
+        let shown = self.source_shown;
+        let words = if shown { "Hide source" } else { "Edit source" };
+        let label = if self.compact.get() { "" } else { words };
+        let compact = self.compact.get();
+        let key = KeyBinding::for_action_in(&ToggleSource, &focus, cx);
+        Some(
+            studio_ui::ds::button("edit-source", label)
+                .style(ButtonStyle::Subtle)
+                .start_icon(Icon::new(if shown {
+                    IconName::EyeOff
+                } else {
+                    IconName::FileCode
+                }))
+                .toggle_state(shown)
+                // Icon only when narrow: a key beside no label reads as a stray.
+                .when(!compact, |button| button.key_binding(key))
+                .tip_fn(move |_window, cx| {
+                    studio_ui::ds::tooltip_for_action_in_view(
+                        if shown {
+                            "Hide the query; the view keeps its answer"
+                        } else {
+                            "Show the query this view runs, to change it"
+                        },
+                        &ToggleSource,
+                        &focus,
+                        cx,
+                    )
+                })
+                .on_click(
+                    cx.listener(|this, _, window, cx| {
+                        this.toggle_source(&ToggleSource, window, cx)
+                    }),
+                )
+                .into_any_element(),
+        )
     }
 
     /// The height the problems list takes: a row each, up to [`PROBLEM_ROWS`], then it scrolls;
@@ -4524,6 +5661,11 @@ impl QueryEditor {
         if params.is_empty() {
             return None;
         }
+        let node_links = self
+            .stored
+            .as_ref()
+            .map(|stored| self.session.read(cx).node_params(&stored.entry.name, cx))
+            .unwrap_or_default();
         Some(
             v_flex()
                 .flex_none()
@@ -4534,9 +5676,37 @@ impl QueryEditor {
                 .child(
                     ds::fields().children(params.iter().filter_map(|(name, ty, nullable)| {
                         let input = self.params.get(name)?.clone();
-                        let ty = format!("{ty}{}", if *nullable { "?" } else { "" });
+                        // A stored query's person never sees its code: the parameter is named
+                        // in words, and what it takes is the field's hint. A node's key says
+                        // which node it is (spec 060).
+                        let (label, ty) = match &self.stored {
+                            Some(stored) => {
+                                let label = stored
+                                    .entry
+                                    .params
+                                    .iter()
+                                    .find(|param| param.name == *name)
+                                    .map(|param| param.label())
+                                    .unwrap_or_else(|| name.clone());
+                                let note = match node_links.get(name) {
+                                    Some(type_name)
+                                        if stored.from_node.as_deref() == Some(name.as_str()) =>
+                                    {
+                                        format!("{type_name} key · from the node")
+                                    }
+                                    Some(type_name) => format!("{type_name} key"),
+                                    None if *nullable => "optional".to_owned(),
+                                    None => String::new(),
+                                };
+                                (label, note)
+                            }
+                            None => (
+                                format!("${name}"),
+                                format!("{ty}{}", if *nullable { "?" } else { "" }),
+                            ),
+                        };
                         Some(ds::field(
-                            format!("${name}"),
+                            label,
                             h_flex()
                                 .gap(px(space::MD))
                                 .items_center()
@@ -4554,11 +5724,40 @@ impl QueryEditor {
         )
     }
 
+    /// "With Slug t-103." for a stored query's values as they will be sent, each parameter by its
+    /// label; none for a query written in the editor or one with no values.
+    fn stored_values_words(&self, prepared: &Prepared) -> Option<String> {
+        let stored = self.stored.as_ref()?;
+        let values = prepared.params.as_ref()?.as_object()?;
+        let mut words: Vec<String> = stored
+            .entry
+            .params
+            .iter()
+            .filter_map(|param| {
+                let value = values.get(&param.name)?;
+                let mut text = value_text(value);
+                if text.chars().count() > 40 {
+                    text = text.chars().take(40).collect::<String>() + "…";
+                }
+                Some(format!("{} {text}", param.label()))
+            })
+            .collect();
+        (!words.is_empty()).then(|| {
+            words.truncate(6);
+            format!("With {}.", words.join(", "))
+        })
+    }
+
     fn render_confirm(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         use studio_ui::ds::{self, space};
         let pending = self.pending_write.as_ref()?;
         let (said, button) = confirm_words(&pending.prepared, &pending.branch);
-        let what = pending.destroys.clone().unwrap_or(said);
+        let mut what = pending.destroys.clone().unwrap_or(said);
+        // A stored write names the values it sends, so a person knows which parameter holds
+        // which (several can take the same type's key).
+        if let Some(values) = self.stored_values_words(&pending.prepared) {
+            what = format!("{what} {values}");
+        }
         // Two windows can both be on the same branch name: the bar names where this lands.
         let what = format!(
             "{} · {what}",
@@ -4635,7 +5834,7 @@ impl QueryEditor {
                     cx.listener(|this, _: &menu::Confirm, window, cx| this.save_over(window, cx)),
                 )
                 .on_action(cx.listener(|this, _: &menu::Cancel, window, cx| {
-                    window.focus(&this.editor_focus, cx);
+                    this.focus_source(window, cx);
                     cx.notify();
                 }))
                 .child(
@@ -4692,14 +5891,22 @@ impl QueryEditor {
     }
 
     fn render_results(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        match &self.output {
+        let shown = match &self.ws.output {
+            Output::Rows(rows) => return self.render_rows(rows, window, cx),
             Output::Empty => self.render_expected(cx),
             Output::Running { .. } => v_flex().flex_1().min_h_0().into_any_element(),
-            Output::Rows(rows) => self.render_rows(rows, window, cx),
             Output::Plan(plan) => self.render_plan(plan, cx),
             Output::Written(result) => self.render_written(result, cx),
             Output::Failed(failure) => self.render_failure(failure, cx),
-        }
+        };
+        // The keyboard can rest here: a view that shows its answer first puts it on its results,
+        // and a focus on a part that is not drawn would take every key and action away.
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .track_focus(&self.results_focus)
+            .child(shown)
+            .into_any_element()
     }
 
     /// Before the first run: the columns the query under the cursor will return, or what Run
@@ -4736,10 +5943,12 @@ impl QueryEditor {
                     // they were.
                     .map(|c| {
                         GridColumn::new(c.column.clone(), c.column.clone())
+                            .icon(crate::results::kind_icon(&c.kind, c.node_type.is_some()))
                             .detail(type_label(c))
                             .width(px(crate::results::header_width(
                                 &c.column,
                                 Some(&type_label(c)),
+                                crate::results::kind_icon(&c.kind, c.node_type.is_some()).is_some(),
                             )))
                     })
                     .collect();
@@ -4775,14 +5984,18 @@ impl QueryEditor {
     ) -> AnyElement {
         let places = self.result_places(rows, window);
         let table = &rows.table;
-        let columns: Vec<GridColumn> = table
+        let projection = &rows.projection;
+        let linked = self.linked_columns(table, cx);
+        // The columns shown, in the order shown; every index below is the answer's own.
+        let columns: Vec<GridColumn> = projection
             .columns
             .iter()
-            .enumerate()
+            .map(|&i| (i, &table.columns[i]))
             .map(|(i, name)| {
                 let mut column = GridColumn::new(name.clone(), name.clone())
                     .width(px(rows.widths[i]))
-                    .align_right(rows.right_aligned[i]);
+                    .align_right(rows.right_aligned[i])
+                    .icon(table.column_icon(i));
                 let ty = table.types.get(i).cloned().flatten();
                 // A ranked read's score columns say so beside their type.
                 let score = rows
@@ -4790,6 +6003,21 @@ impl QueryEditor {
                     .as_ref()
                     .is_some_and(|ranking| ranking.score_columns.contains(name));
                 match (ty, score) {
+                    // A linked column says which node its keys open.
+                    _ if linked.contains_key(&i) => {
+                        let detail = format!("→ {}", linked[&i]);
+                        // Said in the header where it fits beside the name; the links' colour
+                        // says it where the column is narrow.
+                        if rows.widths[i]
+                            >= crate::results::header_width(
+                                name,
+                                Some(&detail),
+                                table.column_icon(i).is_some(),
+                            )
+                        {
+                            column = column.detail(detail)
+                        }
+                    }
                     (Some(ty), true) => column = column.detail(format!("{ty} · score")),
                     (None, true) => column = column.detail("score"),
                     (Some(ty), false) => column = column.detail(ty),
@@ -4798,7 +6026,12 @@ impl QueryEditor {
                 column
             })
             .collect();
-        let total: f32 = ROW_NUMBER_WIDTH + rows.widths.iter().sum::<f32>();
+        let total: f32 = ROW_NUMBER_WIDTH
+            + projection
+                .columns
+                .iter()
+                .map(|at| rows.widths[*at])
+                .sum::<f32>();
         let header = || {
             resizable_grid_header(
                 &columns,
@@ -4806,7 +6039,7 @@ impl QueryEditor {
                 px(ROW_NUMBER_WIDTH),
                 // With no rows the header is not in the sideways scroller: it starts at 0. With
                 // rows, as far as the columns drawn are picked from ([`Self::result_places`]).
-                if table.rows.is_empty() {
+                if projection.lines.is_empty() {
                     Pixels::ZERO
                 } else {
                     studio_ui::scrolled_within(
@@ -4818,7 +6051,14 @@ impl QueryEditor {
                             .unwrap_or(window.viewport_size().width),
                     )
                 },
-                |index, edge| Some(self.render_resize_handle(index, edge, rows.widths[index], cx)),
+                |index, edge| {
+                    let at = projection.columns[index];
+                    Some(self.render_resize_handle(at, edge, rows.widths[at], cx))
+                },
+                |place| {
+                    let at = projection.columns[place];
+                    self.column_header(rows, place, rows.widths[at], cx)
+                },
                 cx,
             )
         };
@@ -4828,6 +6068,31 @@ impl QueryEditor {
                 .min_h_0()
                 .child(header())
                 .child(studio_ui::ds::empty_state(IconName::Hash, "No rows"))
+                .into_any_element()
+        } else if projection.columns.is_empty() {
+            v_flex()
+                .flex_1()
+                .min_h_0()
+                .child(
+                    studio_ui::ds::empty_state(IconName::EyeOff, "Every column is hidden")
+                        .child(self.reset_button(cx)),
+                )
+                .into_any_element()
+        } else if projection.lines.is_empty() {
+            // Zero matches is an answer, with its way back (constitution VII).
+            let kept = format!(
+                "The filters keep none of the {} this answer holds.",
+                studio_ui::plural(projection.total, "row", "rows")
+            );
+            v_flex()
+                .flex_1()
+                .min_h_0()
+                .child(header())
+                .child(
+                    studio_ui::ds::empty_state(IconName::Filter, "No rows match")
+                        .child(studio_ui::ds::text::meta(kept))
+                        .child(self.reset_button(cx)),
+                )
                 .into_any_element()
         } else {
             div()
@@ -4840,7 +6105,7 @@ impl QueryEditor {
                     v_flex().h_full().w(px(total)).child(header()).child(
                         uniform_list(
                             "query-results",
-                            table.rows.len(),
+                            projection.lines.len(),
                             cx.processor(|this, range, window, cx| {
                                 this.render_grid_rows(range, window, cx)
                             }),
@@ -4851,11 +6116,23 @@ impl QueryEditor {
                 )
                 .into_any_element()
         };
+        // Keys typed into the filter's value field are text, not the results': while a filter
+        // is being written (`editing`) ↵ adds it and Esc drops it, as in the Data table.
+        let mut context = gpui::KeyContext::default();
+        context.add("QueryResults");
+        if self.draft_takes_keys(window, cx) {
+            context.add("editing");
+        }
         v_flex()
-            .key_context("QueryResults")
+            .key_context(context)
             .track_focus(&self.results_focus)
+            .on_action(cx.listener(Self::add_filter))
+            .on_action(cx.listener(Self::clear_filters))
+            .on_action(cx.listener(Self::confirm_draft))
+            .on_action(cx.listener(Self::cancel_draft))
             .on_action(cx.listener(Self::copy_cell))
             .on_action(cx.listener(Self::copy_row))
+            .on_action(cx.listener(Self::open_row_node))
             .on_action(
                 cx.listener(|this, _: &menu::SelectNext, _, cx| this.move_selection(1, 0, cx)),
             )
@@ -4890,8 +6167,29 @@ impl QueryEditor {
             )
             .flex_1()
             .min_h_0()
+            .children(self.render_arrange_bar(rows, window, cx))
             .child(body)
+            .children(self.arrange_ui.header_menu())
             .into_any_element()
+    }
+
+    /// Clears the arrangement: every row and column, as the question returns them.
+    fn reset_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let focus = self.results_focus.clone();
+        studio_ui::ds::button("arrange-clear", "Show every row and column")
+            .start_icon(Icon::new(IconName::RotateCcw))
+            .style(ButtonStyle::Tinted(ui::TintColor::Accent))
+            .tip_fn(move |_window, cx| {
+                studio_ui::ds::tooltip_for_action_in_view(
+                    "Take the arrangement off the answer; a saved view keeps its own until you save",
+                    &ResetArrangement,
+                    &focus,
+                    cx,
+                )
+            })
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.reset_arrangement(&ResetArrangement, window, cx)
+            }))
     }
 
     /// The right edge of result column `index`'s header: drag to make the column wider or
@@ -4933,7 +6231,7 @@ impl QueryEditor {
     /// Sets result column `index` to `width`, or fits it to its values again with `None`. The
     /// width holds for that column name in later results.
     fn resize_column(&mut self, index: usize, width: Option<f32>, cx: &mut Context<Self>) {
-        let Output::Rows(rows) = &mut self.output else {
+        let Output::Rows(rows) = &mut self.ws.output else {
             return;
         };
         let Some(name) = rows.table.columns.get(index) else {
@@ -4961,7 +6259,13 @@ impl QueryEditor {
     /// The result columns this frame draws: those in the sideways view, one either side, and
     /// the selected cell's (`studio_ui::grid_places`).
     fn result_places(&self, rows: &RowsOutput, window: &Window) -> Vec<GridPlace> {
-        let widths: Vec<Pixels> = rows.widths.iter().map(|&width| px(width)).collect();
+        // Only the columns shown have a place; a place's index is its place among them.
+        let widths: Vec<Pixels> = rows
+            .projection
+            .columns
+            .iter()
+            .map(|&at| px(rows.widths[at]))
+            .collect();
         // The row numbers scroll with the columns. The view is never wider than the window,
         // whose width is this frame's.
         let width = window.viewport_size().width;
@@ -4969,7 +6273,12 @@ impl QueryEditor {
         let scrolled = studio_ui::scrolled_within(-self.results_hscroll.offset().x, content, width);
         let start = scrolled - px(ROW_NUMBER_WIDTH);
         let mut drawn = columns_in_view(&widths, start..start + width);
-        if let Some(drawn) = self.selected.and_then(|(_, column)| drawn.get_mut(column)) {
+        if let Some(drawn) = self
+            .ws
+            .selected
+            .and_then(|(_, column)| rows.projection.column_place(column))
+            .and_then(|place| drawn.get_mut(place))
+        {
             *drawn = true;
         }
         grid_places(&drawn, &widths)
@@ -4981,65 +6290,108 @@ impl QueryEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let Output::Rows(rows) = &self.output else {
+        let Output::Rows(rows) = &self.ws.output else {
             return Vec::new();
         };
         let places = self.result_places(rows, window);
-        let (selected_bg, row_selected_bg) = (
-            studio_ui::ds::surface::selected_document(cx),
-            studio_ui::ds::surface::hover(cx),
-        );
-        let (muted, disabled, default) = (
-            Color::Muted.color(cx),
-            Color::Disabled.color(cx),
-            Color::Default.color(cx),
-        );
-        let selected = self.selected;
+        let (disabled, default) = (Color::Disabled.color(cx), Color::Default.color(cx));
+        let selected = self.ws.selected;
+        let linked = self.linked_columns(&rows.table, cx);
+        let accent = Color::Accent.color(cx);
+        let projection = &rows.projection;
+        let count = projection.columns.len();
         range
-            .filter_map(|ix| {
+            .filter_map(|line_at| {
+                let (ix, ordinal) = match projection.lines.get(line_at)? {
+                    // The head of a group: its value, from the first row that holds it, and
+                    // how many rows it gathers (spec 063).
+                    Line::Group { first, count } => {
+                        let value = projection
+                            .grouped
+                            .and_then(|column| rows.table.rows.get(*first)?.get(column))?;
+                        let missing = studio_ui::projection::is_empty(value);
+                        let label = if missing {
+                            "No value".to_owned()
+                        } else {
+                            format_value(value)
+                        };
+                        return Some(
+                            grid_line(false, cx)
+                                .id(("arrange-group", line_at))
+                                .w_full()
+                                .child(grid_gutter(px(ROW_NUMBER_WIDTH), "", cx))
+                                .child(
+                                    h_flex()
+                                        .min_w_0()
+                                        .gap(px(space::SM))
+                                        .px(px(space::LG))
+                                        .items_center()
+                                        .child(
+                                            studio_ui::ds::text::body(label)
+                                                .weight(studio_ui::ds::text::weight::HEADING)
+                                                .color(if missing {
+                                                    Color::Muted
+                                                } else {
+                                                    Color::Default
+                                                })
+                                                .when(missing, |label| label.italic())
+                                                .single_line()
+                                                .truncate(),
+                                        )
+                                        .child(
+                                            studio_ui::ds::text::meta(studio_ui::plural(
+                                                *count, "row", "rows",
+                                            ))
+                                            .single_line(),
+                                        ),
+                                )
+                                .into_any_element(),
+                        );
+                    }
+                    Line::Row { row, ordinal } => (*row, *ordinal),
+                };
                 let values = rows.table.rows.get(ix)?;
                 let shown = rows.shown.get(ix)?.get_or_init(|| cells_of(values));
                 let row_selected = selected.is_some_and(|(row, _)| row == ix);
                 Some(
-                    h_flex()
-                        .h(px(ROW_HEIGHT))
-                        .border_b_1()
-                        .dotted(cx)
-                        .when(row_selected, |d| d.bg(row_selected_bg))
-                        .child(
-                            h_flex()
-                                .w(px(ROW_NUMBER_WIDTH))
-                                .flex_none()
-                                .px(px(space::MD))
-                                .child(
-                                    studio_ui::cell_text((ix + 1).to_string(), cx)
-                                        .meta(cx)
-                                        .color(muted),
-                                ),
-                        )
+                    grid_line(row_selected, cx)
+                        .child(grid_gutter(
+                            px(ROW_NUMBER_WIDTH),
+                            (ordinal + 1).to_string(),
+                            cx,
+                        ))
                         .children(places.iter().map(|place| {
-                            let column = match *place {
-                                GridPlace::Column(column) => column,
+                            let place = match *place {
+                                GridPlace::Column(place) => place,
                                 GridPlace::Gap(width) => {
                                     return div().w(width).flex_none().into_any_element();
                                 }
                             };
+                            let column = projection.columns[place];
                             let cell_selected = selected == Some((ix, column));
                             let right = rows.right_aligned[column];
+                            let is_link =
+                                linked.contains_key(&column) && values[column].is_string();
                             let text = studio_ui::cell_text(shown[column].clone(), cx).color(
                                 if values[column].is_null() {
                                     disabled
+                                } else if is_link {
+                                    accent
                                 } else {
                                     default
                                 },
                             );
-                            grid_cell(px(rows.widths[column]), right)
-                                .when(cell_selected, |d| d.bg(selected_bg))
+                            grid_cell(px(rows.widths[column]), right, place + 1 == count, cx)
                                 .child(if right { text.align_end() } else { text })
+                                .when(cell_selected, |d| d.child(studio_ui::ds::cell_cursor(cx)))
                                 .on_mouse_down(
                                     MouseButton::Left,
-                                    cx.listener(move |this, _, window, cx| {
-                                        this.select_cell(ix, column, window, cx)
+                                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                                        this.select_cell(ix, column, window, cx);
+                                        // A double click on a key opens its node, as ↵ does.
+                                        if is_link && event.click_count == 2 {
+                                            this.open_row_node(&OpenRowNode, window, cx);
+                                        }
                                     }),
                                 )
                                 .into_any_element()
@@ -5071,7 +6423,7 @@ impl QueryEditor {
     /// answer's would hold up a frame.
     fn replace_output(&mut self, output: Output, cx: &mut Context<Self>) {
         self.unlight_plan(cx);
-        let replaced = std::mem::replace(&mut self.output, output);
+        let replaced = self.ws.replace_output(output);
         if matches!(replaced, Output::Rows(_)) {
             cx.background_spawn(async move { drop(replaced) }).detach();
         }
@@ -5092,7 +6444,7 @@ impl QueryEditor {
     fn light_plan_parts(&mut self, ix: Option<usize>, cx: &mut Context<Self>) {
         let key = HighlightKey::ConsoleAnsiHighlight(PLAN_KEY);
         self.plan_hovered = ix;
-        let ranges = match (ix, &self.output) {
+        let ranges = match (ix, &self.ws.output) {
             (Some(ix), Output::Plan(plan)) => match plan.items.get(ix) {
                 Some(PlanItem::Operator { node, detail, .. }) => {
                     let text = self.editor.read(cx).text(cx);
@@ -5140,7 +6492,7 @@ impl QueryEditor {
         let hover_bg = studio_ui::ds::surface::hover(cx);
         let lit_bg = studio_ui::ds::surface::selected_document(cx);
         let hovered = self.plan_hovered;
-        let Output::Plan(plan) = &self.output else {
+        let Output::Plan(plan) = &self.ws.output else {
             return Vec::new();
         };
         range
@@ -5437,6 +6789,11 @@ impl QueryEditor {
 
 impl Render for QueryEditor {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // A narrow tab shows the toolbar's buttons as their icons, each with its tooltip.
+        self.compact.set(studio_ui::ds::compact_toolbar(
+            self.toolbar_width.get(),
+            COMPACT_BELOW,
+        ));
         // Recolours the language when the theme has changed since it last coloured it.
         if self.parsed {
             crate::syntax::language(crate::syntax::Syntax::Gq, cx);
@@ -5448,16 +6805,22 @@ impl Render for QueryEditor {
             .or_else(|| self.render_file_gone(cx));
         // Cached, as the results are: a key in the query draws the tab again, and the list
         // only when its problems change. A cached view is laid out at its style's size.
-        let problems = self.problems_height().map(|height| {
-            AnyView::from(self.problems.clone())
-                .cached(StyleRefinement::default().flex_none().h(px(height)))
-        });
+        let data_first = self.data_first();
+        let problems = self
+            .problems_height()
+            .filter(|_| !data_first)
+            .map(|height| {
+                AnyView::from(self.problems.clone())
+                    .cached(StyleRefinement::default().flex_none().h(px(height)))
+            });
         let params = self.render_params(cx);
         let confirm = self.render_confirm(cx);
         let results = AnyView::from(self.results.clone())
             .cached(StyleRefinement::default().flex_1().min_h_0());
         let source = match &self.stored {
             Some(stored) => self.render_stored_about(stored, cx),
+            // A saved view shows its answer first; its source is one Edit source away.
+            None if data_first => None,
             None => Some(
                 div()
                     .h(relative(0.42))
@@ -5481,6 +6844,10 @@ impl Render for QueryEditor {
         v_flex()
             .key_context("QueryEditor")
             .on_action(cx.listener(Self::run))
+            .on_action(cx.listener(Self::link_nodes))
+            .on_action(cx.listener(Self::toggle_review_view))
+            .on_action(cx.listener(Self::reset_arrangement))
+            .on_action(cx.listener(Self::toggle_source))
             .on_action(cx.listener(Self::explain))
             .on_action(cx.listener(Self::save))
             .on_action(cx.listener(Self::save_as))
@@ -5535,6 +6902,105 @@ fn file_name(path: &std::path::Path) -> String {
 }
 
 /// A parameter's input: one line, its text at the size of the labels beside it.
+/// Whether a link is for a result column or a parameter.
+#[derive(Clone, Copy)]
+enum LinkKind {
+    Column,
+    Param,
+}
+
+/// One column or parameter of a stored query that a menu's pick links to a node type.
+#[derive(Clone)]
+struct Link {
+    editor: WeakEntity<QueryEditor>,
+    graph: String,
+    query: String,
+    name: String,
+    kind: LinkKind,
+}
+
+impl Link {
+    /// Keeps the pick in the settings, per graph, and draws the tab again. `None` takes the
+    /// link back.
+    fn set(&self, type_name: Option<String>, cx: &mut App) {
+        studio_settings::update(cx, |settings| match self.kind {
+            LinkKind::Column => {
+                settings.set_row_node(&self.graph, &self.query, &self.name, type_name)
+            }
+            LinkKind::Param => {
+                settings.set_node_param(&self.graph, &self.query, &self.name, type_name)
+            }
+        });
+        self.editor
+            .update(cx, |editor, cx| {
+                editor.redraw_results(cx);
+                cx.notify();
+            })
+            .ok();
+    }
+}
+
+impl Link {
+    /// Keeps the column chosen to name the nodes a linked key column holds, or none.
+    fn set_label(&self, display: Option<String>, cx: &mut App) {
+        studio_settings::update(cx, |settings| {
+            settings.set_row_label(&self.graph, &self.query, &self.name, display)
+        });
+        self.editor
+            .update(cx, |editor, cx| {
+                editor.redraw_results(cx);
+                cx.notify();
+            })
+            .ok();
+    }
+}
+
+/// A submenu's entries: each node type that can hold the key, the linked one checked, and a way
+/// to take the link back.
+fn type_choices(
+    mut menu: ContextMenu,
+    candidates: &[String],
+    linked: Option<String>,
+    link: Link,
+    names: Option<(Vec<String>, Option<String>)>,
+) -> ContextMenu {
+    for type_name in candidates {
+        let (pick, link) = (type_name.clone(), link.clone());
+        menu = menu.toggleable_entry(
+            type_name.clone(),
+            linked.as_deref() == Some(type_name.as_str()),
+            IconPosition::Start,
+            None,
+            move |_, cx| link.set(Some(pick.clone()), cx),
+        );
+    }
+    // Which column names the nodes in a tree and on a canvas: any other text column of the
+    // result, or the key alone. Optional, and the person's: no column is chosen by its name.
+    if let Some((columns, shown)) = names.filter(|(columns, _)| !columns.is_empty()) {
+        menu = menu.separator().header("Show nodes as");
+        menu = menu.toggleable_entry("Key only", shown.is_none(), IconPosition::Start, None, {
+            let link = link.clone();
+            move |_, cx| link.set_label(None, cx)
+        });
+        for column in columns {
+            let (pick, link) = (column.clone(), link.clone());
+            menu = menu.toggleable_entry(
+                column.clone(),
+                shown.as_deref() == Some(column.as_str()),
+                IconPosition::Start,
+                None,
+                move |_, cx| link.set_label(Some(pick.clone()), cx),
+            );
+        }
+    }
+    if linked.is_some() {
+        menu = menu
+            .separator()
+            .entry("Not linked", None, move |_, cx| link.set(None, cx));
+    }
+    menu
+}
+
 fn param_input(
     placeholder: &str,
     text: Option<String>,
@@ -5561,9 +7027,13 @@ pub fn view_key(id: &str, at_commit: Option<&str>) -> String {
     }
 }
 
-/// The dedupe key of the tab running the stored query `name`, so it opens once.
-pub fn stored_key(name: &str) -> String {
-    format!("stored-query:{name}")
+/// The dedupe key of the tab running the stored query `name`, so it opens once, and once for
+/// each commit it is held at.
+pub fn stored_key(name: &str, at_commit: Option<&str>) -> String {
+    match at_commit {
+        Some(commit) => format!("stored-query:{name}@{commit}"),
+        None => format!("stored-query:{name}"),
+    }
 }
 
 /// The type a stored-query parameter is read as, in the spelling `gq_language::param_value`
@@ -5769,25 +7239,6 @@ fn confirm_words(prepared: &Prepared, branch: &str) -> (String, String) {
             format!("{label} changes data on {branch}."),
             format!("Run on {branch}"),
         ),
-    }
-}
-
-/// A result's nodes as the set a Tree opens to (spec 020): listed, and held at the commit the
-/// result was read at when its tab was held at one, so a view opened from a held tab stays held.
-fn results_set(
-    title: String,
-    nodes: Vec<studio_actions::graph::ResultNode>,
-    at_commit: Option<String>,
-) -> studio_actions::graph::ShowSetInTree {
-    studio_actions::graph::ShowSetInTree {
-        title,
-        type_name: None,
-        filters: None,
-        nodes: Some(nodes),
-        total: None,
-        at_commit,
-        select: None,
-        preview: true,
     }
 }
 
@@ -6147,35 +7598,8 @@ mod tests {
             editor.finish_read(people(), at, Ok(output), Duration::ZERO, None);
         }
 
-        /// A result's Tree holds its nodes at the tab's commit when the tab is held, so a view
-        /// opened from a held tab stays held (spec 020); at the head it is at the head.
-        #[gpui::test]
-        async fn a_results_tree_keeps_the_tabs_commit(cx: &mut TestAppContext) {
-            init(cx);
-            let session = session(cx);
-            let (editor, cx) =
-                cx.add_window_view(|window, cx| QueryEditor::new(1, session, window, cx));
-            let nodes = vec![studio_actions::graph::ResultNode {
-                type_name: "Person".into(),
-                id: "p1".into(),
-                label: Some("Ada".into()),
-            }];
-            editor.update(cx, |editor, cx| {
-                let set = results_set(
-                    "people · result".into(),
-                    nodes.clone(),
-                    editor.at_commit.clone(),
-                );
-                assert_eq!(set.at_commit, None, "a tab at the head");
-                assert_eq!(set.nodes.as_ref().map(Vec::len), Some(1));
-                editor.pin_to("c1".into(), cx);
-                let set = results_set("people · result".into(), nodes, editor.at_commit.clone());
-                assert_eq!(set.at_commit.as_deref(), Some("c1"), "a held tab");
-            });
-        }
-
         fn widths(editor: &QueryEditor) -> Vec<f32> {
-            match &editor.output {
+            match &editor.ws.output {
                 Output::Rows(rows) => rows.widths.clone(),
                 _ => panic!("no rows"),
             }
@@ -6207,14 +7631,14 @@ mod tests {
                 let ranked = read(json!({ "by": "nearest", "order": "ascending",
                     "exhaustive": false, "score_columns": ["d"] }));
                 editor.finish_read(people(), at(), Ok(ranked), Duration::ZERO, None);
-                let Output::Rows(rows) = &editor.output else {
+                let Output::Rows(rows) = &editor.ws.output else {
                     panic!("rows")
                 };
                 let ranking = rows.ranking.as_ref().expect("kept");
                 assert!(!ranking.exhaustive);
                 assert_eq!(ranking.score_columns, ["d"]);
                 editor.finish_read(people(), at(), Ok(read(Value::Null)), Duration::ZERO, None);
-                let Output::Rows(rows) = &editor.output else {
+                let Output::Rows(rows) = &editor.ws.output else {
                     panic!("rows")
                 };
                 assert!(rows.ranking.is_none(), "none from an answer without one");
@@ -6243,14 +7667,14 @@ mod tests {
                 };
                 let at = || ReadAt::Branch("main".into());
                 editor.finish_read(people(), at(), Ok(output()), Duration::ZERO, None);
-                assert!(matches!(editor.output, Output::Rows(_)), "a read's rows");
+                assert!(matches!(editor.ws.output, Output::Rows(_)), "a read's rows");
                 let explained = Prepared {
                     explain: true,
                     ..people()
                 };
                 editor.finish_read(explained, at(), Ok(output()), Duration::ZERO, None);
                 assert!(
-                    matches!(editor.output, Output::Plan(_)),
+                    matches!(editor.ws.output, Output::Plan(_)),
                     "an explain's plan"
                 );
             });
@@ -6293,9 +7717,9 @@ mod tests {
                 .unwrap();
                 let at = ReadAt::Branch("main".into());
                 editor.finish_read(people(), at, Ok(output), Duration::ZERO, None);
-                editor.selected = None;
+                editor.ws.selected = None;
                 editor.move_selection(1, 0, cx);
-                assert_eq!(editor.selected, Some((0, 0)));
+                assert_eq!(editor.ws.selected, Some((0, 0)));
             });
         }
 
@@ -6335,7 +7759,7 @@ mod tests {
                 editor.pending_write = Some(pending(a));
                 editor.confirm_write(&menu::Confirm, window, cx);
                 assert!(!editor.writing, "nothing was sent");
-                assert!(matches!(editor.output, Output::Failed(_)));
+                assert!(matches!(editor.ws.output, Output::Failed(_)));
 
                 editor.pending_write = Some(pending(b));
                 editor.pin_to("c1".into(), cx);
@@ -6523,7 +7947,7 @@ mod tests {
             let names: Vec<&str> = names.iter().map(String::as_str).collect();
             editor.update_in(cx, |editor, window, _| {
                 finish(editor, &names);
-                let Output::Rows(rows) = &editor.output else {
+                let Output::Rows(rows) = &editor.ws.output else {
                     panic!("no rows");
                 };
                 let places = editor.result_places(rows, window);
@@ -6661,7 +8085,7 @@ mod tests {
                 "sent once"
             );
             editor.read_with(cx, |editor, _| {
-                let Output::Written(WriteResult::Done { effect, counts, .. }) = &editor.output
+                let Output::Written(WriteResult::Done { effect, counts, .. }) = &editor.ws.output
                 else {
                     panic!("no outcome");
                 };
@@ -6774,7 +8198,7 @@ mod tests {
                     limit: 32 * 1024 * 1024,
                 });
                 editor.finish_read(people(), at, too_large, Duration::ZERO, None);
-                let Output::Failed(failure) = &editor.output else {
+                let Output::Failed(failure) = &editor.ws.output else {
                     panic!("no failure");
                 };
                 assert!(failure.title.contains("over 32 MB"), "{}", failure.title);
@@ -6831,34 +8255,42 @@ mod tests {
                     editor.run(&Run, window, cx);
                 });
                 cx.run_until_parked();
-                editor.read_with(cx, |editor, _| {
-                    let Output::Rows(rows) = &editor.output else {
-                        panic!("no rows: {held:?}");
-                    };
-                    let views = rows.views().expect("the result holds nodes");
-                    assert_eq!(views.graph.0.len(), 2);
-                    assert!(views.links(), "the two share a row");
-                    assert_eq!(views.tree().at_commit.as_deref(), held, "the tree");
-                    assert_eq!(views.canvas().at_commit.as_deref(), held, "the canvas");
+                // The result's modes ask for what the tab read, in the commit it read it at.
+                let modes = |editor: &QueryEditor, cx: &App| {
+                    use studio_actions::ViewKind;
+                    use studio_actions::graph::{ShowResultsOnCanvas, ShowSetInTree};
+                    let tree = Item::view_action(editor, ViewKind::Tree, cx).expect("a tree");
+                    let canvas = Item::view_action(editor, ViewKind::Canvas, cx).expect("a canvas");
+                    let tree = tree
+                        .as_any()
+                        .downcast_ref::<ShowSetInTree>()
+                        .cloned()
+                        .unwrap();
+                    let canvas = canvas
+                        .as_any()
+                        .downcast_ref::<ShowResultsOnCanvas>()
+                        .cloned()
+                        .unwrap();
+                    (tree, canvas)
+                };
+                editor.read_with(cx, |editor, cx| {
+                    let (tree, canvas) = modes(editor, cx);
+                    assert_eq!(tree.nodes.as_ref().map(Vec::len), Some(2));
+                    assert_eq!(canvas.links, [(0, 1)], "the two share a row");
+                    assert_eq!(tree.at_commit.as_deref(), held, "the tree");
+                    assert_eq!(canvas.at_commit.as_deref(), held, "the canvas");
+                    // Both name this tab, which is what makes them its modes.
+                    let key = Item::dedupe_key(editor, cx).map(|key| key.to_string());
+                    assert_eq!(tree.from, key);
+                    assert_eq!(canvas.from, key);
                 });
                 // The tab let go of its commit since: the rows shown are still the commit's,
-                // and so are their views.
+                // and so are their modes.
                 editor.update(cx, |editor, cx| editor.unpin(cx));
-                editor.read_with(cx, |editor, _| {
-                    let Output::Rows(rows) = &editor.output else {
-                        panic!("the rows stay");
-                    };
-                    let views = rows.views().expect("the result holds nodes");
-                    assert_eq!(
-                        views.tree().at_commit.as_deref(),
-                        held,
-                        "the tree, unpinned"
-                    );
-                    assert_eq!(
-                        views.canvas().at_commit.as_deref(),
-                        held,
-                        "the canvas, unpinned"
-                    );
+                editor.read_with(cx, |editor, cx| {
+                    let (tree, canvas) = modes(editor, cx);
+                    assert_eq!(tree.at_commit.as_deref(), held, "the tree, unpinned");
+                    assert_eq!(canvas.at_commit.as_deref(), held, "the canvas, unpinned");
                 });
             }
         }
@@ -6999,7 +8431,7 @@ mod tests {
             editor.update_in(cx, |editor, window, cx| {
                 editor.set_text("branch diff feature into main limit 1", window, cx);
                 editor.run(&Run, window, cx);
-                let Output::Running { label } = &editor.output else {
+                let Output::Running { label } = &editor.ws.output else {
                     panic!("not running");
                 };
                 assert_eq!(
@@ -7009,7 +8441,7 @@ mod tests {
             });
             cx.run_until_parked();
             editor.update_in(cx, |editor, window, cx| {
-                let Output::Rows(rows) = &editor.output else {
+                let Output::Rows(rows) = &editor.ws.output else {
                     panic!("no rows");
                 };
                 assert_eq!(rows.read_at, ReadAt::Statement, "not the tab's branch, dev");
@@ -7021,7 +8453,7 @@ mod tests {
                 );
                 assert_eq!(next.page, 2);
                 editor.next_page(&NextPage, window, cx);
-                let Output::Running { label } = &editor.output else {
+                let Output::Running { label } = &editor.ws.output else {
                     panic!("not reading the next page");
                 };
                 assert_eq!(
@@ -7031,7 +8463,7 @@ mod tests {
             });
             cx.run_until_parked();
             editor.read_with(cx, |editor, _| {
-                let Output::Rows(rows) = &editor.output else {
+                let Output::Rows(rows) = &editor.ws.output else {
                     panic!("no rows");
                 };
                 assert_eq!(rows.page_number, 2);
@@ -7114,13 +8546,13 @@ mod tests {
                 window.focus(&editor.editor.focus_handle(cx), cx);
                 editor.toggle_results_focus(&ToggleResultsFocus, window, cx);
                 assert!(editor.results_focus.is_focused(window));
-                assert_eq!(editor.selected, Some((0, 0)));
+                assert_eq!(editor.ws.selected, Some((0, 0)));
             });
             editor.update_in(cx, |editor, window, cx| {
                 editor.move_selection(0, 1, cx);
                 editor.move_selection(0, 1, cx);
                 editor.move_selection(0, 1, cx);
-                assert_eq!(editor.selected, Some((0, 2)), "held at the last column");
+                assert_eq!(editor.ws.selected, Some((0, 2)), "held at the last column");
                 editor.move_selection(0, -1, cx);
                 editor.copy_cell(&CopyCell, window, cx);
             });
@@ -7605,11 +9037,7 @@ mod tests {
             let graph = session.read_with(cx, |session, _| session.overrides_key());
             let mut params = Map::new();
             params.insert("title".into(), json!("Founder"));
-            let query = studio_settings::ViewQuery {
-                stored: "people_titled".into(),
-                params,
-                ..Default::default()
-            };
+            let query = studio_settings::ViewQuery::stored("people_titled").with_params(params);
             let id = cx.update(|cx| {
                 let mut id = None;
                 studio_settings::update(cx, |settings| {
@@ -7686,12 +9114,9 @@ mod tests {
             let graph = session.read_with(cx, |session, _| session.overrides_key());
             let mut params = Map::new();
             params.insert("name".into(), json!("Ada"));
-            let query = studio_settings::ViewQuery {
-                file: path.to_string_lossy().into_owned(),
-                name: "named".into(),
-                params: params.clone(),
-                ..Default::default()
-            };
+            let query =
+                studio_settings::ViewQuery::file(path.to_string_lossy().into_owned(), "named")
+                    .with_params(params.clone());
             assert_eq!(query.label(), "named in people.gq");
             let id = cx.update(|cx| {
                 let mut id = None;
@@ -7705,7 +9130,9 @@ mod tests {
                 QueryEditor::reading(1, session, tab_path, None, window, cx)
             });
             editor.update_in(cx, |editor, window, cx| {
-                editor.show_view(id.clone(), "named".into(), params, true, window, cx);
+                editor
+                    .show_view(id.clone(), "named".into(), params, true, window, cx)
+                    .unwrap();
                 assert!(editor.file_read(Some(text.into()), window, cx));
             });
             cx.executor().advance_clock(CHECK_DELAY * 2);
@@ -7722,7 +9149,7 @@ mod tests {
                 let input = editor.params["name"].clone();
                 input.update(cx, |input, cx| input.set_text("Bob", window, cx));
                 assert!(editor.is_dirty(cx), "another value");
-                editor.save_into_view(cx);
+                editor.save_into_view(window, cx);
                 assert!(!editor.is_dirty(cx), "saved into the view");
             });
             let graph = editor.read_with(cx, |editor, cx| editor.session.read(cx).overrides_key());
@@ -7753,7 +9180,7 @@ mod tests {
                 editor.apply_analysis(Arc::new(Analysis::new(&schema, text.into())), window, cx);
                 assert_eq!(editor.run_line_names, ["a", "b"]);
                 editor.run_declaration(1, window, cx);
-                let Output::Running { label } = &editor.output else {
+                let Output::Running { label } = &editor.ws.output else {
                     panic!("not running");
                 };
                 assert_eq!(label.as_ref(), "Running b on main…");
@@ -7883,7 +9310,7 @@ mod tests {
             assert_eq!(reads(), 1);
             let newer = |cx: &mut gpui::VisualTestContext| {
                 editor.read_with(cx, |editor, cx| {
-                    let Output::Rows(rows) = &editor.output else {
+                    let Output::Rows(rows) = &editor.ws.output else {
                         panic!("no rows");
                     };
                     assert_eq!(rows.newer, editor.is_stale(cx));
@@ -7982,7 +9409,7 @@ mod tests {
                 let at = ReadAt::Branch("main".into());
                 editor.finish_read(prepared, at, Err(refused), Duration::ZERO, None);
                 editor.hold_diagnostic(sent.as_ref(), cx);
-                let Output::Failed(failure) = &editor.output else {
+                let Output::Failed(failure) = &editor.ws.output else {
                     panic!("not refused");
                 };
                 let diagnostic = failure
@@ -8297,6 +9724,3061 @@ mod tests {
                 editor.set_saved(long);
                 editor.unsaved = false;
                 assert!(editor.serialize(cx).unwrap().data.get("text").is_none());
+            });
+        }
+
+        const TASKS: &str =
+            "node Task {\n  slug: String @key\n  title: String\n  status: String\n}\n";
+
+        /// The stored queries of the workflow tests: a read with no parameters, a read of one
+        /// person's tasks with an optional note, and a write that takes a task's key.
+        fn catalog() -> String {
+            json!({"queries": [
+                {"name": "outstanding_tasks", "description": "Tasks nobody has finished"},
+                {"name": "owned_by", "params": [
+                    {"name": "owner", "kind": "string"},
+                    {"name": "note", "kind": "string", "nullable": true},
+                ]},
+                {"name": "close_task", "mutation": true,
+                 "params": [{"name": "slug", "kind": "string"}]},
+            ]})
+            .to_string()
+        }
+
+        /// A read's answer of the task keys `slugs`.
+        fn answer(name: &str, slugs: &[&str]) -> String {
+            json!({
+                "query_name": name,
+                "target": {"branch": "main", "snapshot": null},
+                "row_count": slugs.len(),
+                "columns": ["t.slug", "t.title"],
+                "rows": slugs
+                    .iter()
+                    .map(|slug| json!({"t.slug": slug, "t.title": format!("Title of {slug}")}))
+                    .collect::<Vec<_>>(),
+                "graph_commit_id": "c1",
+            })
+            .to_string()
+        }
+
+        /// A session whose graph serves [`catalog`], its catalog read, and the requests asked.
+        fn workflow(
+            cx: &mut TestAppContext,
+        ) -> (Entity<GraphSession>, Arc<std::sync::Mutex<Vec<String>>>) {
+            let (session, asked) = served(
+                cx,
+                vec![
+                    schema_route(TASKS),
+                    ("/queries", catalog()),
+                    (
+                        "/queries/outstanding_tasks",
+                        answer("outstanding_tasks", &["t-1", "t-2"]),
+                    ),
+                    ("/queries/owned_by", answer("owned_by", &["t-1"])),
+                ],
+            );
+            session.update(cx, |session, cx| session.want_stored_queries(cx));
+            cx.run_until_parked();
+            (session, asked)
+        }
+
+        /// How many times the stored query `name` was invoked.
+        fn invoked(asked: &Arc<std::sync::Mutex<Vec<String>>>, name: &str) -> usize {
+            asked
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|request| request.starts_with("POST") && request.ends_with(name))
+                .count()
+        }
+
+        /// The rows a tab shows, as their first cells.
+        fn first_cells(editor: &QueryEditor) -> Option<Vec<String>> {
+            match &editor.ws.output {
+                Output::Rows(rows) => Some(
+                    rows.table
+                        .rows
+                        .iter()
+                        .map(|row| value_text(&row[0]))
+                        .collect(),
+                ),
+                _ => None,
+            }
+        }
+
+        /// Spec 060: opening a ready read on request shows its answer. A tab that only
+        /// previews, one restored and one opened before the catalog is read run nothing; the
+        /// last runs once the catalog says the query reads. A query that changes data only asks
+        /// which branch, and a read missing a value waits for it.
+        #[gpui::test]
+        async fn a_ready_read_runs_only_when_asked_and_a_write_only_asks(cx: &mut TestAppContext) {
+            init(cx);
+            let (session, asked) = workflow(cx);
+            let entry = |name: &str| session.read_with(cx, |s, _| s.stored_query(name).unwrap());
+            let (outstanding, owned_by, close) = (
+                entry("outstanding_tasks"),
+                entry("owned_by"),
+                entry("close_task"),
+            );
+
+            // Previewed or restored: nothing is asked of the server.
+            let previewed = outstanding.clone();
+            let (editor, cx) = cx.add_window_view({
+                let session = session.clone();
+                move |window, cx| QueryEditor::new_stored(1, session, previewed, None, window, cx)
+            });
+            cx.run_until_parked();
+            editor.read_with(cx, |editor, _| {
+                assert!(matches!(editor.ws.output, Output::Empty))
+            });
+            assert_eq!(invoked(&asked, "outstanding_tasks"), 0);
+
+            // Asked for: it runs, once, and shows its rows.
+            editor.update_in(cx, |editor, window, cx| editor.show_when_ready(window, cx));
+            cx.run_until_parked();
+            assert_eq!(invoked(&asked, "outstanding_tasks"), 1);
+            editor.read_with(cx, |editor, _| {
+                assert_eq!(first_cells(editor), Some(vec!["t-1".into(), "t-2".into()]));
+            });
+
+            // A read missing a value runs nothing and leaves the keyboard on its field.
+            let (editor, cx) = cx.add_window_view({
+                let session = session.clone();
+                move |window, cx| QueryEditor::new_stored(2, session, owned_by, None, window, cx)
+            });
+            editor.update_in(cx, |editor, window, cx| editor.show_when_ready(window, cx));
+            cx.run_until_parked();
+            assert_eq!(invoked(&asked, "owned_by"), 0, "the owner is not given");
+            editor.read_with(cx, |editor, _| {
+                assert!(matches!(editor.ws.output, Output::Empty))
+            });
+
+            // A write asks which branch; nothing is written until the person confirms.
+            let (editor, cx) = cx.add_window_view({
+                let session = session.clone();
+                move |window, cx| QueryEditor::new_stored(3, session, close, None, window, cx)
+            });
+            editor.update_in(cx, |editor, window, cx| {
+                assert!(editor.show_node("slug", "t-1", window, cx));
+                editor.show_when_ready(window, cx);
+            });
+            cx.run_until_parked();
+            assert_eq!(
+                invoked(&asked, "close_task"),
+                0,
+                "no write without the confirm bar"
+            );
+            editor.read_with(cx, |editor, _| {
+                let pending = editor.pending_write.as_ref().expect("it asks first");
+                assert_eq!(pending.branch, "main");
+                // The bar says which parameter holds which value.
+                assert_eq!(
+                    editor.stored_values_words(&pending.prepared).as_deref(),
+                    Some("With Slug t-1.")
+                );
+                assert_eq!(
+                    editor.stored.as_ref().and_then(|s| s.from_node.as_deref()),
+                    Some("slug"),
+                    "the form says which parameter the node filled"
+                );
+            });
+        }
+
+        /// Spec 060: a tab opened before the catalog is read does not know whether its query
+        /// changes data, so it runs nothing; the run it was asked for comes with the catalog.
+        #[gpui::test]
+        async fn a_tab_opened_before_the_catalog_runs_when_the_catalog_says_it_reads(
+            cx: &mut TestAppContext,
+        ) {
+            init(cx);
+            let (session, asked) = served(
+                cx,
+                vec![
+                    schema_route(TASKS),
+                    ("/queries", catalog()),
+                    (
+                        "/queries/outstanding_tasks",
+                        answer("outstanding_tasks", &["t-1"]),
+                    ),
+                ],
+            );
+            let placeholder = QueryCatalogEntry {
+                name: "outstanding_tasks".into(),
+                tool_name: None,
+                description: None,
+                instruction: None,
+                mutation: false,
+                params: Vec::new(),
+            };
+            let (editor, cx) = cx.add_window_view({
+                let session = session.clone();
+                move |window, cx| QueryEditor::new_stored(1, session, placeholder, None, window, cx)
+            });
+            editor.update_in(cx, |editor, window, cx| editor.show_when_ready(window, cx));
+            // The catalog is still being read: no run.
+            assert_eq!(invoked(&asked, "outstanding_tasks"), 0);
+            cx.run_until_parked();
+            assert_eq!(
+                invoked(&asked, "outstanding_tasks"),
+                1,
+                "once the catalog is read"
+            );
+            editor.read_with(cx, |editor, _| {
+                assert_eq!(first_cells(editor), Some(vec!["t-1".into()]));
+            });
+        }
+
+        /// Spec 060: a node's key fills its parameter and every other value, the rows of an
+        /// earlier node and a write waiting for its confirmation go, so nothing of one node
+        /// crosses to another; while a write is out the tab is left alone.
+        #[gpui::test]
+        async fn a_nodes_key_replaces_what_the_tab_held(cx: &mut TestAppContext) {
+            init(cx);
+            let (session, asked) = workflow(cx);
+            let owned_by = session.read_with(cx, |s, _| s.stored_query("owned_by").unwrap());
+            let (editor, cx) = cx.add_window_view({
+                let session = session.clone();
+                move |window, cx| QueryEditor::new_stored(1, session, owned_by, None, window, cx)
+            });
+            editor.update_in(cx, |editor, window, cx| {
+                editor.fill_params(
+                    json!({"owner": "someone", "note": "typed by hand"})
+                        .as_object()
+                        .unwrap(),
+                    window,
+                    cx,
+                );
+                assert!(editor.show_node("owner", "ada", window, cx));
+                assert_eq!(editor.params["owner"].read(cx).text(cx), "ada");
+                assert_eq!(
+                    editor.params["note"].read(cx).text(cx),
+                    "",
+                    "the rest is clear"
+                );
+                editor.show_when_ready(window, cx);
+            });
+            cx.run_until_parked();
+            assert_eq!(invoked(&asked, "owned_by"), 1);
+            editor.update_in(cx, |editor, window, cx| {
+                assert!(first_cells(editor).is_some());
+                // Another node: the rows and the value of the first are gone.
+                assert!(editor.show_node("owner", "grace", window, cx));
+                assert!(matches!(editor.ws.output, Output::Empty), "no row of ada's");
+                assert_eq!(editor.params["owner"].read(cx).text(cx), "grace");
+                // A write still out belongs to the values it was sent with.
+                editor.writing = true;
+                assert!(!editor.show_node("owner", "alan", window, cx));
+                assert_eq!(editor.params["owner"].read(cx).text(cx), "grace");
+            });
+        }
+
+        /// Spec 060: a result column the person linked to a node type opens that node's page
+        /// from the selected row, at the commit a held tab reads; a column linked to a type that
+        /// cannot hold it, or not linked, opens nothing.
+        #[gpui::test]
+        async fn a_linked_result_column_opens_its_nodes_page(cx: &mut TestAppContext) {
+            init(cx);
+            cx.update(|cx| {
+                studio_settings::init_test(cx);
+                studio_settings::keep_changes_in_memory(cx);
+            });
+            let (session, _) = workflow(cx);
+            let graph = session.read_with(cx, |s, _| s.overrides_key());
+            type Opened = Vec<(String, String, Option<String>)>;
+            let opened: Arc<std::sync::Mutex<Opened>> = Arc::default();
+            cx.update(|cx| {
+                let opened = opened.clone();
+                cx.on_action(move |open: &studio_actions::graph::OpenNodePage, _| {
+                    opened.lock().unwrap().push((
+                        open.type_name.clone(),
+                        open.id.clone(),
+                        open.at_commit.clone(),
+                    ));
+                });
+            });
+            let entry = session.read_with(cx, |s, _| s.stored_query("outstanding_tasks").unwrap());
+            let (editor, cx) = cx.add_window_view({
+                let session = session.clone();
+                move |window, cx| QueryEditor::new_stored(1, session, entry, None, window, cx)
+            });
+            editor.update_in(cx, |editor, window, cx| editor.run(&Run, window, cx));
+            cx.run_until_parked();
+
+            // Not linked: ↵ opens nothing.
+            editor.update_in(cx, |editor, window, cx| {
+                editor.select_cell(1, 0, window, cx);
+                editor.open_row_node(&OpenRowNode, window, cx);
+            });
+            cx.run_until_parked();
+            assert!(opened.lock().unwrap().is_empty());
+
+            // Linked to a type the schema lacks: still nothing, and the link says so.
+            cx.update(|_, cx| {
+                studio_settings::update(cx, |settings| {
+                    settings.set_row_node(
+                        &graph,
+                        "outstanding_tasks",
+                        "t.slug",
+                        Some("Nope".into()),
+                    )
+                })
+            });
+            editor.update_in(cx, |editor, window, cx| {
+                editor.open_row_node(&OpenRowNode, window, cx)
+            });
+            cx.run_until_parked();
+            assert!(
+                opened.lock().unwrap().is_empty(),
+                "a type that cannot hold the key"
+            );
+
+            // Linked to Task: the selected row's key is the node's id.
+            cx.update(|_, cx| {
+                studio_settings::update(cx, |settings| {
+                    settings.set_row_node(
+                        &graph,
+                        "outstanding_tasks",
+                        "t.slug",
+                        Some("Task".into()),
+                    )
+                })
+            });
+            editor.update_in(cx, |editor, window, cx| {
+                editor.open_row_node(&OpenRowNode, window, cx)
+            });
+            cx.run_until_parked();
+            assert_eq!(
+                *opened.lock().unwrap(),
+                [("Task".to_owned(), "t-2".to_owned(), None)]
+            );
+        }
+
+        /// Spec 061: a linked key is shown by the display column the person chose for it, from the
+        /// rows already returned, and by its key otherwise: nothing chosen, a column the result
+        /// no longer has, a column taken for another, and a key whose link was taken back all
+        /// show the key. The choice is kept per graph and query, and cleared with the link.
+        #[gpui::test]
+        async fn a_linked_key_is_shown_by_the_column_chosen_for_it(cx: &mut TestAppContext) {
+            use studio_actions::ViewKind;
+            use studio_actions::graph::ShowSetInTree;
+            init(cx);
+            cx.update(|cx| {
+                studio_settings::init_test(cx);
+                studio_settings::keep_changes_in_memory(cx);
+            });
+            let (session, asked) = workflow(cx);
+            let graph = session.read_with(cx, |s, _| s.overrides_key());
+            let entry = session.read_with(cx, |s, _| s.stored_query("outstanding_tasks").unwrap());
+            let (editor, cx) = cx.add_window_view({
+                let session = session.clone();
+                move |window, cx| QueryEditor::new_stored(1, session, entry, None, window, cx)
+            });
+            editor.update_in(cx, |editor, window, cx| editor.run(&Run, window, cx));
+            cx.run_until_parked();
+            let labels = |editor: &QueryEditor, cx: &App| -> Vec<Option<String>> {
+                let tree = Item::view_action(editor, ViewKind::Tree, cx).expect("a tree");
+                let tree = tree.as_any().downcast_ref::<ShowSetInTree>().unwrap();
+                tree.nodes
+                    .iter()
+                    .flatten()
+                    .map(|n| n.label.clone())
+                    .collect()
+            };
+            let set = |label: Option<&str>, key: &str, cx: &mut gpui::VisualTestContext| {
+                let (graph, label, key) = (graph.clone(), label.map(str::to_owned), key.to_owned());
+                cx.update(|_, cx| {
+                    studio_settings::update(cx, move |settings| {
+                        settings.set_row_label(&graph, "outstanding_tasks", &key, label)
+                    })
+                })
+            };
+            let link = |type_name: Option<&str>, cx: &mut gpui::VisualTestContext| {
+                let (graph, type_name) = (graph.clone(), type_name.map(str::to_owned));
+                cx.update(|_, cx| {
+                    studio_settings::update(cx, |settings| {
+                        settings.set_row_node(&graph, "outstanding_tasks", "t.slug", type_name)
+                    })
+                })
+            };
+            link(Some("Task"), cx);
+            editor.read_with(cx, |editor, cx| {
+                assert_eq!(
+                    labels(editor, cx),
+                    [None, None],
+                    "no column chosen: the key"
+                );
+            });
+            set(Some("t.title"), "t.slug", cx);
+            editor.read_with(cx, |editor, cx| {
+                assert_eq!(
+                    labels(editor, cx),
+                    [Some("Title of t-1".into()), Some("Title of t-2".into())],
+                    "from the rows already returned"
+                );
+            });
+            // A column the result does not have, or the key itself: the key, and nothing lost.
+            set(Some("t.gone"), "t.slug", cx);
+            editor.read_with(cx, |editor, cx| {
+                assert_eq!(labels(editor, cx), [None, None])
+            });
+            set(Some("t.slug"), "t.slug", cx);
+            editor.read_with(cx, |editor, cx| {
+                assert_eq!(labels(editor, cx), [None, None])
+            });
+            // The choice is kept while the link stands; with the link gone it goes too.
+            set(Some("t.title"), "t.slug", cx);
+            editor.read_with(cx, |editor, cx| {
+                assert_eq!(labels(editor, cx)[0].as_deref(), Some("Title of t-1"))
+            });
+            link(None, cx);
+            cx.update(|_, cx| {
+                assert!(
+                    studio_settings::StudioSettings::get(cx)
+                        .row_label_links(&graph, "outstanding_tasks")
+                        .is_none()
+                );
+            });
+            // No request was made for a name: one run, one read.
+            assert_eq!(invoked(&asked, "outstanding_tasks"), 1);
+        }
+
+        /// Spec 061: a stored read's answer is one result in three modes. Until a column is
+        /// linked to a node type nothing in it is a node, whatever it is called, so Tree and
+        /// Canvas stay in the strip with why; linking the key column makes its nodes the
+        /// result's, each once, and takes them back when the link goes. Each mode names this
+        /// tab and the commit the rows were read at; the node selected in the table goes with
+        /// it, and the node selected elsewhere is selected here. A saved view that was last
+        /// shown as a tree goes there once its answer is in, and stays a table when it has no
+        /// nodes to show.
+        #[gpui::test]
+        async fn a_stored_reads_modes_follow_its_linked_columns(cx: &mut TestAppContext) {
+            use studio_actions::graph::{ShowResultsOnCanvas, ShowSetInTree};
+            use studio_actions::{NodeId, ViewKind};
+            init(cx);
+            cx.update(|cx| {
+                studio_settings::init_test(cx);
+                studio_settings::keep_changes_in_memory(cx);
+            });
+            let (session, _) = workflow(cx);
+            let graph = session.read_with(cx, |s, _| s.overrides_key());
+            let entry = session.read_with(cx, |s, _| s.stored_query("outstanding_tasks").unwrap());
+            let (editor, cx) = cx.add_window_view({
+                let session = session.clone();
+                move |window, cx| QueryEditor::new_stored(1, session, entry, None, window, cx)
+            });
+            // Nothing answered yet: no modes to choose between.
+            editor.read_with(cx, |editor, cx| assert!(Item::views(editor, cx).is_empty()));
+            editor.update_in(cx, |editor, window, cx| editor.run(&Run, window, cx));
+            cx.run_until_parked();
+            let modes = |editor: &QueryEditor, cx: &App| -> Vec<(ViewKind, bool, bool)> {
+                Item::views(editor, cx)
+                    .iter()
+                    .map(|link| (link.kind, link.current, link.disabled.is_some()))
+                    .collect()
+            };
+            editor.read_with(cx, |editor, cx| {
+                assert_eq!(
+                    modes(editor, cx),
+                    [
+                        (ViewKind::Table, true, false),
+                        (ViewKind::Tree, false, true),
+                        (ViewKind::Canvas, false, true)
+                    ],
+                    "no column holds a node until one is linked"
+                );
+                assert!(Item::view_action(editor, ViewKind::Tree, cx).is_none());
+            });
+            let link = |type_name: Option<&str>, cx: &mut gpui::VisualTestContext| {
+                let (graph, type_name) = (graph.clone(), type_name.map(str::to_owned));
+                cx.update(|_, cx| {
+                    studio_settings::update(cx, |settings| {
+                        settings.set_row_node(&graph, "outstanding_tasks", "t.slug", type_name)
+                    })
+                })
+            };
+            link(Some("Task"), cx);
+            let key = editor.read_with(cx, |editor, cx| {
+                assert_eq!(
+                    modes(editor, cx),
+                    [
+                        (ViewKind::Table, true, false),
+                        (ViewKind::Tree, false, false),
+                        (ViewKind::Canvas, false, false)
+                    ]
+                );
+                Item::dedupe_key(editor, cx).unwrap().to_string()
+            });
+            // The node the selected row stands for goes with the mode.
+            editor.update_in(cx, |editor, window, cx| {
+                editor.select_cell(1, 0, window, cx)
+            });
+            editor.read_with(cx, |editor, cx| {
+                let tree = Item::view_action(editor, ViewKind::Tree, cx).unwrap();
+                let tree = tree.as_any().downcast_ref::<ShowSetInTree>().unwrap();
+                assert_eq!(tree.from.as_deref(), Some(key.as_str()));
+                assert_eq!(tree.select.as_deref(), Some("t-2"));
+                assert_eq!(tree.select_type.as_deref(), Some("Task"));
+                let ids: Vec<&str> = tree
+                    .nodes
+                    .iter()
+                    .flatten()
+                    .map(|node| node.id.as_str())
+                    .collect();
+                assert!(ids.len() >= 2 && ids.contains(&"t-2"), "{ids:?}");
+                let unique: std::collections::BTreeSet<_> = ids.iter().collect();
+                assert_eq!(unique.len(), ids.len(), "each node once");
+                let canvas = Item::view_action(editor, ViewKind::Canvas, cx).unwrap();
+                let canvas = canvas
+                    .as_any()
+                    .downcast_ref::<ShowResultsOnCanvas>()
+                    .unwrap();
+                assert_eq!(canvas.from.as_deref(), Some(key.as_str()));
+                assert_eq!(canvas.nodes, tree.nodes.clone().unwrap());
+            });
+            // Back from a tree or a canvas that selected another node: the table selects it.
+            editor.update_in(cx, |editor, window, cx| {
+                let node = NodeId {
+                    type_name: "Task".into(),
+                    id: "t-1".into(),
+                };
+                Item::select_result_node(editor, &node, window, cx);
+                let (row, _) = editor.ws.selected.expect("selected");
+                let Output::Rows(rows) = &editor.ws.output else {
+                    panic!("rows")
+                };
+                assert_eq!(rows.table.rows[row][0].as_str(), Some("t-1"));
+                // A node the rows do not hold leaves the selection where it is.
+                let gone = NodeId {
+                    type_name: "Task".into(),
+                    id: "nowhere".into(),
+                };
+                let before = editor.ws.selected;
+                Item::select_result_node(editor, &gone, window, cx);
+                assert_eq!(editor.ws.selected, before);
+            });
+            // A view last shown as a tree goes there when its answer is in; one with no nodes
+            // to show stays a table, with nothing said.
+            editor.update_in(cx, |editor, window, cx| {
+                editor.ws.present =
+                    Some((studio_settings::ViewShape::Tree, window.window_handle()));
+                let (_, action) = editor.take_presentation(cx).expect("goes to the tree");
+                assert!(action.as_any().downcast_ref::<ShowSetInTree>().is_some());
+                assert!(editor.ws.present.is_none(), "asked for once");
+            });
+            link(None, cx);
+            editor.update_in(cx, |editor, window, cx| {
+                editor.ws.present =
+                    Some((studio_settings::ViewShape::Canvas, window.window_handle()));
+                assert!(editor.take_presentation(cx).is_none(), "no node to draw");
+                assert!(editor.ws.present.is_none());
+            });
+            editor.read_with(cx, |editor, cx| {
+                assert_eq!(modes(editor, cx)[1], (ViewKind::Tree, false, true));
+            });
+        }
+
+        /// Five tasks with a number, as a stored read answers them: the rows of the arrangement
+        /// tests. `row_count` is the server's count, which the held rows may fall short of.
+        fn points_answer(counted: usize) -> String {
+            let rows = [
+                ("t-1", "Ship", 5, "open"),
+                ("t-2", "Fix", 13, "done"),
+                ("t-3", "Plan", 2, "open"),
+                ("t-4", "Test", 5, "open"),
+                ("t-5", "Doc", 8, "blocked"),
+            ];
+            json!({
+                "query_name": "outstanding_tasks",
+                "target": {"branch": "main", "snapshot": null},
+                "row_count": counted,
+                "columns": ["t.slug", "t.title", "t.points", "t.status"],
+                "rows": rows.iter().map(|(slug, title, points, status)| {
+                    json!({"t.slug": slug, "t.title": title, "t.points": points, "t.status": status})
+                }).collect::<Vec<_>>(),
+                "graph_commit_id": "c1",
+            })
+            .to_string()
+        }
+
+        fn filter(property: &str, op: &str, value: Value) -> studio_settings::SavedFilter {
+            studio_settings::SavedFilter {
+                property: property.into(),
+                op: op.into(),
+                value,
+            }
+        }
+
+        /// A graph that answers `outstanding_tasks` with [`points_answer`], and the requests asked.
+        fn pointed(
+            cx: &mut TestAppContext,
+            counted: usize,
+        ) -> (Entity<GraphSession>, Arc<std::sync::Mutex<Vec<String>>>) {
+            let (session, asked) = served(
+                cx,
+                vec![
+                    schema_route(TASKS),
+                    ("/queries", catalog()),
+                    ("/queries/outstanding_tasks", points_answer(counted)),
+                ],
+            );
+            session.update(cx, |session, cx| session.want_stored_queries(cx));
+            cx.run_until_parked();
+            (session, asked)
+        }
+
+        /// Saves a view of `outstanding_tasks` arranged as `arrangement`, and opens its tab.
+        fn open_arranged<'a>(
+            session: &Entity<GraphSession>,
+            name: &str,
+            arrangement: studio_settings::Arrangement,
+            cx: &'a mut TestAppContext,
+        ) -> (String, Entity<QueryEditor>, &'a mut gpui::VisualTestContext) {
+            let graph = session.read_with(cx, |session, _| session.overrides_key());
+            let query = studio_settings::ViewQuery::stored("outstanding_tasks");
+            let id = cx.update(|cx| {
+                let mut id = None;
+                studio_settings::update(cx, |settings| {
+                    id = settings.save_arranged_view(&graph, name, query, arrangement);
+                });
+                id.expect("saved")
+            });
+            let entry = session.read_with(cx, |s, _| s.stored_query("outstanding_tasks").unwrap());
+            let (session, view) = (session.clone(), id.clone());
+            let (editor, cx) = cx.add_window_view(move |window, cx| {
+                QueryEditor::new_stored(1, session, entry, Some(view), window, cx)
+            });
+            (id, editor, cx)
+        }
+
+        fn rows_shown(editor: &QueryEditor) -> Vec<String> {
+            let Output::Rows(rows) = &editor.ws.output else {
+                panic!("no rows")
+            };
+            rows.projection
+                .rows
+                .iter()
+                .map(|row| value_text(&rows.table.rows[*row][0]))
+                .collect()
+        }
+
+        fn columns_shown(editor: &QueryEditor) -> Vec<String> {
+            let Output::Rows(rows) = &editor.ws.output else {
+                panic!("no rows")
+            };
+            rows.projection
+                .columns
+                .iter()
+                .map(|column| rows.table.columns[*column].clone())
+                .collect()
+        }
+
+        /// Spec 063: a saved view arranges the answer it already holds. The rows kept, their
+        /// order and the columns shown follow the view; the answer itself, the number of reads,
+        /// the selected cell's identity, copying and a hidden column's cells do not change.
+        #[gpui::test]
+        async fn a_view_arranges_the_answer_it_holds_and_changes_nothing_in_it(
+            cx: &mut TestAppContext,
+        ) {
+            init(cx);
+            cx.update(|cx| {
+                studio_settings::init_test(cx);
+                studio_settings::keep_changes_in_memory(cx);
+            });
+            let (session, asked) = pointed(cx, 5);
+            let arrangement = studio_settings::Arrangement {
+                filters: vec![filter("t.points", "ge", json!("5"))],
+                sort: Some(studio_settings::SavedSort {
+                    property: "t.points".into(),
+                    descending: true,
+                }),
+                hidden: vec!["t.title".into()],
+                order: vec!["t.points".into()],
+                ..Default::default()
+            };
+            let (id, editor, cx) = open_arranged(&session, "Big", arrangement, cx);
+            editor.update_in(cx, |editor, window, cx| editor.run(&Run, window, cx));
+            cx.run_until_parked();
+            editor.update_in(cx, |editor, window, cx| {
+                assert_eq!(rows_shown(editor), ["t-2", "t-5", "t-1", "t-4"]);
+                assert_eq!(
+                    columns_shown(editor),
+                    ["t.points", "t.slug", "t.status"],
+                    "ordered, one hidden"
+                );
+                assert!(!editor.is_dirty(cx), "it shows the view as saved");
+                // The answer is as it was read: every row, every column, in the order read.
+                let Output::Rows(rows) = &editor.ws.output else {
+                    panic!()
+                };
+                assert_eq!(rows.table.rows.len(), 5);
+                assert_eq!(rows.table.columns.len(), 4);
+                assert_eq!(rows.table.rows[0][0], json!("t-1"));
+
+                // Arrow keys walk the rows shown, in the order shown, and the selection is the
+                // answer's own row: copying a hidden column's row still holds it.
+                editor.move_selection(1, 0, cx);
+                assert_eq!(
+                    editor.ws.selected,
+                    Some((1, 2)),
+                    "t-2, the first shown, at points"
+                );
+                editor.move_selection(1, 0, cx);
+                assert_eq!(editor.ws.selected, Some((4, 2)), "then t-5");
+                editor.move_selection(0, 1, cx);
+                assert_eq!(editor.ws.selected, Some((4, 0)));
+                editor.copy_row(&CopyRow, window, cx);
+                let copied = cx
+                    .read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .unwrap();
+                assert!(copied.contains("\"t.title\": \"Doc\""), "{copied}");
+                editor.move_selection(0, -1, cx);
+                editor.move_selection(0, -1, cx);
+                assert_eq!(editor.ws.selected.map(|(_, column)| column), Some(2));
+            });
+            assert_eq!(
+                invoked(&asked, "outstanding_tasks"),
+                1,
+                "nothing was read again"
+            );
+            let _ = id;
+        }
+
+        /// Spec 063: two views of one shared question are independent. Changing one, saving it
+        /// and reverting it never touches the other or the question's own tab, and no write is
+        /// made to the shared question.
+        #[gpui::test]
+        async fn views_of_one_question_are_arranged_independently(cx: &mut TestAppContext) {
+            init(cx);
+            cx.update(|cx| {
+                studio_settings::init_test(cx);
+                studio_settings::keep_changes_in_memory(cx);
+            });
+            let (session, asked) = pointed(cx, 5);
+            let graph = session.read_with(cx, |s, _| s.overrides_key());
+            let open = studio_settings::Arrangement {
+                filters: vec![filter("t.status", "eq", json!("open"))],
+                ..Default::default()
+            };
+            let (first, editor, cx) = open_arranged(&session, "Open", open.clone(), cx);
+            editor.update_in(cx, |editor, window, cx| editor.run(&Run, window, cx));
+            cx.run_until_parked();
+            // A second view of the same question, arranged another way, saved from the same list.
+            let second = cx.update(|_, cx| {
+                let mut id = None;
+                studio_settings::update(cx, |settings| {
+                    id = settings.save_arranged_view(
+                        &graph,
+                        "Blocked",
+                        studio_settings::ViewQuery::stored("outstanding_tasks"),
+                        studio_settings::Arrangement {
+                            filters: vec![filter("t.status", "eq", json!("blocked"))],
+                            ..Default::default()
+                        },
+                    );
+                });
+                id.unwrap()
+            });
+            editor.update_in(cx, |editor, window, cx| {
+                assert_eq!(rows_shown(editor), ["t-1", "t-3", "t-4"]);
+                // A change marks only this tab, and says so until it is saved or reverted.
+                editor.set_arrangement(
+                    studio_settings::Arrangement {
+                        filters: vec![filter("t.status", "eq", json!("done"))],
+                        ..Default::default()
+                    },
+                    cx,
+                );
+                assert_eq!(rows_shown(editor), ["t-2"]);
+                assert!(editor.is_dirty(cx));
+                editor.revert_view(window, cx);
+                assert_eq!(rows_shown(editor), ["t-1", "t-3", "t-4"]);
+                assert!(!editor.is_dirty(cx));
+                editor.set_arrangement(
+                    studio_settings::Arrangement {
+                        sort: Some(studio_settings::SavedSort {
+                            property: "t.points".into(),
+                            descending: false,
+                        }),
+                        ..open.clone()
+                    },
+                    cx,
+                );
+                assert!(editor.is_dirty(cx));
+                editor.save_now(window, cx);
+                assert!(!editor.is_dirty(cx));
+                assert_eq!(rows_shown(editor), ["t-3", "t-1", "t-4"]);
+            });
+            cx.update(|_, cx| {
+                let settings = studio_settings::StudioSettings::get(cx);
+                let saved = settings.view(&graph, &first).unwrap();
+                assert_eq!(
+                    saved.sort.as_ref().map(|s| s.property.as_str()),
+                    Some("t.points")
+                );
+                let other = settings.view(&graph, &second).unwrap();
+                assert_eq!(other.sort, None, "the other view is untouched");
+                assert_eq!(other.filters[0].value, json!("blocked"));
+            });
+            assert_eq!(invoked(&asked, "outstanding_tasks"), 1, "never read again");
+            // The question's own tab shows the answer as it came, whatever the views hold.
+            let entry = session.read_with(cx, |s, _| s.stored_query("outstanding_tasks").unwrap());
+            let (plain, cx) = cx.add_window_view({
+                let session = session.clone();
+                move |window, cx| QueryEditor::new_stored(2, session, entry, None, window, cx)
+            });
+            plain.update_in(cx, |editor, window, cx| editor.run(&Run, window, cx));
+            cx.run_until_parked();
+            plain.read_with(cx, |editor, _| {
+                assert_eq!(rows_shown(editor).len(), 5);
+                assert!(editor.ws.presentation.in_use().is_plain());
+            });
+        }
+
+        /// Spec 063: an answer that is a page or was cut is never filtered, sorted or grouped,
+        /// and says why; a filter that cannot be tested (a column the question no longer
+        /// returns) is never dropped quietly and never half-applied.
+        #[gpui::test]
+        async fn a_partial_answer_and_a_drifted_filter_are_said_not_applied(
+            cx: &mut TestAppContext,
+        ) {
+            init(cx);
+            cx.update(|cx| {
+                studio_settings::init_test(cx);
+                studio_settings::keep_changes_in_memory(cx);
+            });
+            let arrangement = studio_settings::Arrangement {
+                filters: vec![filter("t.status", "eq", json!("open"))],
+                hidden: vec!["t.title".into()],
+                ..Default::default()
+            };
+            // The server counted 12 rows; five arrived.
+            let (session, _) = pointed(cx, 12);
+            let (_, editor, cx) = open_arranged(&session, "Open", arrangement.clone(), cx);
+            editor.update_in(cx, |editor, window, cx| editor.run(&Run, window, cx));
+            cx.run_until_parked();
+            editor.read_with(cx, |editor, _| {
+                assert_eq!(rows_shown(editor).len(), 5, "every row held, none filtered");
+                assert_eq!(columns_shown(editor).len(), 3, "columns still apply");
+                let Output::Rows(rows) = &editor.ws.output else {
+                    panic!()
+                };
+                assert_eq!(
+                    rows.projection.issues,
+                    vec![studio_ui::projection::Issue::Partial {
+                        held: 5,
+                        of: Some(12)
+                    }]
+                );
+            });
+            // A whole answer, with a filter on a column the question lost.
+            let (session, _) = pointed(cx, 5);
+            let drifted = studio_settings::Arrangement {
+                filters: vec![
+                    filter("t.status", "eq", json!("open")),
+                    filter("t.owner", "eq", json!("ada")),
+                ],
+                ..Default::default()
+            };
+            let (_, editor, cx) = open_arranged(&session, "Owned", drifted, cx);
+            editor.update_in(cx, |editor, window, cx| editor.run(&Run, window, cx));
+            cx.run_until_parked();
+            editor.read_with(cx, |editor, cx| {
+                assert_eq!(rows_shown(editor).len(), 5, "no filter is half applied");
+                let Output::Rows(rows) = &editor.ws.output else {
+                    panic!()
+                };
+                assert!(rows.projection.issues[0].words().contains("t.owner"));
+                // What was saved stays as saved.
+                assert_eq!(editor.ws.presentation.in_use().filters.len(), 2);
+                assert!(!editor.is_dirty(cx));
+            });
+        }
+
+        /// Spec 063: zero matches is an answer with a way back; a filter's rows seed the tree and
+        /// canvas, a hidden key column still names its nodes, and choosing a node the filter
+        /// removed leaves the selection alone.
+        #[gpui::test]
+        async fn the_rows_a_view_keeps_seed_its_modes_and_zero_matches_can_be_cleared(
+            cx: &mut TestAppContext,
+        ) {
+            use studio_actions::ViewKind;
+            use studio_actions::graph::ShowSetInTree;
+            init(cx);
+            cx.update(|cx| {
+                studio_settings::init_test(cx);
+                studio_settings::keep_changes_in_memory(cx);
+            });
+            let (session, _) = pointed(cx, 5);
+            let graph = session.read_with(cx, |s, _| s.overrides_key());
+            cx.update(|cx| {
+                studio_settings::update(cx, |settings| {
+                    settings.set_row_node(
+                        &graph,
+                        "outstanding_tasks",
+                        "t.slug",
+                        Some("Task".into()),
+                    )
+                })
+            });
+            let arrangement = studio_settings::Arrangement {
+                filters: vec![filter("t.status", "eq", json!("open"))],
+                sort: Some(studio_settings::SavedSort {
+                    property: "t.points".into(),
+                    descending: false,
+                }),
+                hidden: vec!["t.slug".into()],
+                ..Default::default()
+            };
+            let (_, editor, cx) = open_arranged(&session, "Open", arrangement, cx);
+            editor.update_in(cx, |editor, window, cx| editor.run(&Run, window, cx));
+            cx.run_until_parked();
+            editor.update_in(cx, |editor, window, cx| {
+                // The key column is hidden; its nodes are still the rows' nodes: t-3, t-1, t-4.
+                assert!(!columns_shown(editor).contains(&"t.slug".to_owned()));
+                let graph = editor.result_graph(cx).expect("nodes");
+                let ids: Vec<_> = graph.0.iter().map(|node| node.id.as_str()).collect();
+                assert_eq!(
+                    ids,
+                    ["t-3", "t-1", "t-4"],
+                    "the filtered rows, in the order shown"
+                );
+                let action = editor.result_view_action(ViewKind::Tree, cx).expect("tree");
+                let tree = action.as_any().downcast_ref::<ShowSetInTree>().unwrap();
+                assert_eq!(tree.nodes.as_ref().map(Vec::len), Some(3));
+                // A node a filter removed is not found in the table: the selection stays.
+                let gone = NodeId {
+                    type_name: "Task".into(),
+                    id: "t-2".into(),
+                };
+                let before = editor.ws.selected;
+                Item::select_result_node(editor, &gone, window, cx);
+                assert_eq!(editor.ws.selected, before);
+
+                // A filter that keeps nothing: zero rows, the way back is Reset.
+                editor.set_arrangement(
+                    studio_settings::Arrangement {
+                        filters: vec![filter("t.status", "eq", json!("nothing"))],
+                        ..Default::default()
+                    },
+                    cx,
+                );
+                let Output::Rows(rows) = &editor.ws.output else {
+                    panic!()
+                };
+                assert_eq!(rows.projection.shown(), 0);
+                assert_eq!(rows.projection.total, 5);
+                assert!(editor.ws.selected.is_none());
+                assert_eq!(editor.result_graph(cx).map(|g| g.0.len()), Some(0));
+                editor.reset_arrangement(&ResetArrangement, window, cx);
+                assert_eq!(rows_shown(editor).len(), 5);
+                assert_eq!(editor.result_graph(cx).map(|g| g.0.len()), Some(5));
+            });
+        }
+
+        /// The operators a view's filter can test have the keys a table's saved filter uses, so a
+        /// filter is one shape wherever it is kept.
+        #[test]
+        fn a_projections_operators_are_the_filters_operators() {
+            for op in studio_ui::projection::Op::ALL {
+                assert_eq!(
+                    gq_language::FilterOp::from_key(op.key()).map(|op| op.key()),
+                    Some(op.key())
+                );
+            }
+        }
+
+        /// Spec 063: a saved filter whose operator cannot test the column as it is (a type
+        /// changed under it) is said, never a silent zero, and the rows are all shown; a page
+        /// token makes the answer partial even when the counts agree; a valid view still filters.
+        #[gpui::test]
+        async fn an_untestable_saved_filter_and_a_page_token_are_said(cx: &mut TestAppContext) {
+            init(cx);
+            cx.update(|cx| {
+                studio_settings::init_test(cx);
+                studio_settings::keep_changes_in_memory(cx);
+            });
+            let (session, _) = pointed(cx, 5);
+            // "contains" on t.points, which holds numbers.
+            let broken = studio_settings::Arrangement {
+                filters: vec![filter("t.points", "contains", json!("1"))],
+                ..Default::default()
+            };
+            let (_, editor, cx) = open_arranged(&session, "Broken", broken, cx);
+            editor.update_in(cx, |editor, window, cx| editor.run(&Run, window, cx));
+            cx.run_until_parked();
+            editor.read_with(cx, |editor, cx| {
+                assert_eq!(rows_shown(editor).len(), 5, "not a silent zero");
+                let Output::Rows(rows) = &editor.ws.output else {
+                    panic!()
+                };
+                assert!(matches!(
+                    rows.projection.issues.as_slice(),
+                    [studio_ui::projection::Issue::FilterKind { .. }]
+                ));
+                assert!(rows.projection.issues[0].words().contains("t.points"));
+                assert!(!editor.is_dirty(cx), "what was saved is kept as saved");
+                assert_eq!(rows.table.kinds[2], studio_ui::projection::Kind::Number);
+            });
+            // The same answer with a next page: partial though 5 of 5 rows came.
+            let paged = {
+                let mut answer: Value = serde_json::from_str(&points_answer(5)).unwrap();
+                answer["page"] = json!({"next_page_token": "p2"});
+                answer.to_string()
+            };
+            let (session, _) = served(
+                cx,
+                vec![
+                    schema_route(TASKS),
+                    ("/queries", catalog()),
+                    ("/queries/outstanding_tasks", paged),
+                ],
+            );
+            session.update(cx, |session, cx| session.want_stored_queries(cx));
+            cx.run_until_parked();
+            let open = studio_settings::Arrangement {
+                filters: vec![filter("t.status", "eq", json!("open"))],
+                ..Default::default()
+            };
+            let (_, editor, cx) = open_arranged(&session, "Open", open, cx);
+            editor.update_in(cx, |editor, window, cx| editor.run(&Run, window, cx));
+            cx.run_until_parked();
+            editor.read_with(cx, |editor, _| {
+                assert_eq!(rows_shown(editor).len(), 5, "a page is not filtered");
+                let Output::Rows(rows) = &editor.ws.output else {
+                    panic!()
+                };
+                assert!(matches!(
+                    rows.projection.issues.as_slice(),
+                    [studio_ui::projection::Issue::Partial { .. }]
+                ));
+            });
+        }
+
+        // ---- spec 063, inline: the Data table's controls over the held answer ----
+
+        use studio_actions::table::{AddFilter, Cancel, ClearFilters, ConfirmEdit};
+        use studio_ui::ds::ColumnCommand;
+        use studio_ui::projection::Op;
+
+        /// A stored question's tab, run, with nothing arranged.
+        fn plain_tab(
+            cx: &mut TestAppContext,
+            counted: usize,
+        ) -> (
+            Entity<QueryEditor>,
+            Arc<std::sync::Mutex<Vec<String>>>,
+            &mut gpui::VisualTestContext,
+        ) {
+            init(cx);
+            cx.update(|cx| {
+                studio_settings::init_test(cx);
+                studio_settings::keep_changes_in_memory(cx);
+            });
+            let (session, asked) = pointed(cx, counted);
+            let entry = session.read_with(cx, |s, _| s.stored_query("outstanding_tasks").unwrap());
+            let (editor, cx) = cx.add_window_view(move |window, cx| {
+                QueryEditor::new_stored(1, session, entry, None, window, cx)
+            });
+            editor.update_in(cx, |editor, window, cx| editor.run(&Run, window, cx));
+            cx.run_until_parked();
+            (editor, asked, cx)
+        }
+
+        /// Writes `text` into the draft's value field.
+        fn type_value(
+            editor: &Entity<QueryEditor>,
+            text: &'static str,
+            cx: &mut gpui::VisualTestContext,
+        ) {
+            editor.update_in(cx, |editor, window, cx| {
+                let field = editor.arrange_ui.value.clone().expect("a draft's field");
+                field.update(cx, |field, cx| field.set_text(text, window, cx));
+            });
+        }
+
+        /// The Data table's way of writing a filter, over a stored question's rows: the draft is
+        /// a pill on the selected column, a typed operator and value add it, a pill edits in
+        /// place, Esc leaves it as it was, and nothing is read again.
+        #[gpui::test]
+        async fn a_filter_is_written_added_edited_and_dropped_as_in_the_data_table(
+            cx: &mut TestAppContext,
+        ) {
+            let (editor, asked, cx) = plain_tab(cx, 5);
+            editor.update_in(cx, |editor, window, cx| {
+                // On the selected column; none selected, the first shown.
+                editor.add_filter(&AddFilter, window, cx);
+                assert_eq!(editor.arrange_ui.draft.as_ref().unwrap().column, "t.slug");
+                editor.close_draft(window, cx);
+                editor.ws.selected = Some((0, 2));
+                editor.add_filter(&AddFilter, window, cx);
+                let draft = editor.arrange_ui.draft.as_ref().unwrap();
+                assert_eq!((draft.column.as_str(), draft.op), ("t.points", Op::Eq));
+                editor.set_draft_op(Op::Ge, window, cx);
+            });
+            type_value(&editor, "5", cx);
+            editor.update_in(cx, |editor, window, cx| {
+                editor.confirm_draft(&ConfirmEdit, window, cx);
+                assert!(editor.arrange_ui.draft.is_none(), "added, so closed");
+                assert_eq!(
+                    editor.ws.presentation.in_use().filters,
+                    [filter("t.points", "ge", json!("5"))]
+                );
+                assert_eq!(rows_shown(editor), ["t-1", "t-2", "t-4", "t-5"]);
+                // Editing puts the pill's filter back in the draft, and ↵ replaces it where it
+                // stood, not after.
+                editor.edit_filter(0, window, cx);
+                let draft = editor.arrange_ui.draft.as_ref().unwrap();
+                assert_eq!(draft.replacing, Some(0));
+            });
+            type_value(&editor, "8", cx);
+            editor.update_in(cx, |editor, window, cx| {
+                assert_eq!(
+                    editor
+                        .arrange_ui
+                        .value
+                        .as_ref()
+                        .map(|f| f.read(cx).text(cx)),
+                    Some("8".into())
+                );
+                // Esc drops the draft and the filter it edited is as it was.
+                editor.cancel_draft(&Cancel, window, cx);
+                assert!(editor.arrange_ui.draft.is_none());
+                assert_eq!(
+                    editor.ws.presentation.in_use().filters,
+                    [filter("t.points", "ge", json!("5"))]
+                );
+                editor.edit_filter(0, window, cx);
+            });
+            type_value(&editor, "8", cx);
+            editor.update_in(cx, |editor, window, cx| {
+                editor.confirm_draft(&ConfirmEdit, window, cx);
+                assert_eq!(
+                    editor.ws.presentation.in_use().filters,
+                    [filter("t.points", "ge", json!("8"))],
+                    "replaced in place"
+                );
+                assert_eq!(rows_shown(editor), ["t-2", "t-5"]);
+                // Clear all, as the table's ⌘⌥⌫.
+                editor.clear_filters(&ClearFilters, window, cx);
+                assert!(editor.ws.presentation.in_use().filters.is_empty());
+                assert_eq!(rows_shown(editor).len(), 5);
+            });
+            assert_eq!(invoked(&asked, "outstanding_tasks"), 1, "never read again");
+        }
+
+        /// A filter is checked as the tab will apply it before it is added: a value that does
+        /// not read as the column's kind, an empty one, and an operator the column cannot be
+        /// tested with are said in the draft, which stays, and add nothing.
+        #[gpui::test]
+        async fn a_draft_the_answer_cannot_test_says_why_and_stays(cx: &mut TestAppContext) {
+            let (editor, _, cx) = plain_tab(cx, 5);
+            editor.update_in(cx, |editor, window, cx| {
+                editor.ws.selected = Some((0, 2));
+                editor.add_filter(&AddFilter, window, cx);
+                // Nothing typed.
+                editor.confirm_draft(&ConfirmEdit, window, cx);
+                let error = editor.arrange_ui.draft.as_ref().unwrap().error.clone();
+                assert!(error.unwrap().contains("Give a value"));
+            });
+            type_value(&editor, "lots", cx);
+            editor.update_in(cx, |editor, window, cx| {
+                editor.confirm_draft(&ConfirmEdit, window, cx);
+                let draft = editor.arrange_ui.draft.as_ref().expect("stays");
+                assert_eq!(draft.error.as_deref(), Some("The value is not a number."));
+                // Typing again takes the complaint back.
+            });
+            type_value(&editor, "1", cx);
+            editor.update_in(cx, |editor, window, cx| {
+                assert!(editor.arrange_ui.draft.as_ref().unwrap().error.is_none());
+                // "contains" cannot test numbers.
+                editor.set_draft_op(Op::Contains, window, cx);
+                editor.confirm_draft(&ConfirmEdit, window, cx);
+                let error = editor.arrange_ui.draft.as_ref().unwrap().error.clone();
+                assert!(error.unwrap().contains("holds numbers"));
+                assert!(
+                    editor.ws.presentation.in_use().filters.is_empty(),
+                    "nothing was added"
+                );
+                // A test with no value needs none.
+                editor.set_draft_op(Op::IsNotEmpty, window, cx);
+                assert!(
+                    editor.draft_takes_keys(window, cx),
+                    "no field: the results take ↵"
+                );
+                editor.confirm_draft(&ConfirmEdit, window, cx);
+                assert_eq!(editor.ws.presentation.in_use().filters.len(), 1);
+                assert_eq!(rows_shown(editor).len(), 5);
+            });
+        }
+
+        /// The keys are the table's: ⌘F opens a draft, the value field takes what is typed, ↵
+        /// adds the filter and Esc drops a draft, and the results' own keys wait meanwhile.
+        #[gpui::test]
+        async fn the_tables_filter_keys_work_in_the_results(cx: &mut TestAppContext) {
+            let (editor, _, cx) = plain_tab(cx, 5);
+            cx.update(|_, cx| {
+                cx.bind_keys([
+                    // As the keymap lists them: the more specific context last.
+                    gpui::KeyBinding::new("enter", OpenRowNode, Some("QueryResults")),
+                    gpui::KeyBinding::new("enter", ConfirmEdit, Some("QueryResults && editing")),
+                    gpui::KeyBinding::new("escape", Cancel, Some("QueryResults && editing")),
+                ]);
+            });
+            editor.update_in(cx, |editor, window, cx| {
+                editor.ws.selected = Some((0, 3));
+                window.focus(&editor.results_focus, cx);
+                editor.add_filter(&AddFilter, window, cx);
+            });
+            cx.run_until_parked();
+            editor.update_in(cx, |editor, window, cx| {
+                assert!(
+                    editor.draft_takes_keys(window, cx),
+                    "the field has the keyboard"
+                );
+            });
+            cx.simulate_input("done");
+            cx.simulate_keystrokes("enter");
+            cx.run_until_parked();
+            editor.update_in(cx, |editor, window, cx| {
+                let text = editor
+                    .arrange_ui
+                    .value
+                    .as_ref()
+                    .map(|f| f.read(cx).text(cx));
+                let error = editor.arrange_ui.draft.as_ref().map(|d| d.error.clone());
+                assert!(editor.arrange_ui.draft.is_none(), "{text:?} {error:?}");
+                assert_eq!(
+                    editor.ws.presentation.in_use().filters,
+                    [filter("t.status", "eq", json!("done"))]
+                );
+                assert_eq!(rows_shown(editor), ["t-2"]);
+                assert!(!editor.draft_takes_keys(window, cx));
+                editor.add_filter(&AddFilter, window, cx);
+            });
+            cx.simulate_keystrokes("escape");
+            editor.read_with(cx, |editor, _| {
+                assert!(editor.arrange_ui.draft.is_none(), "Esc dropped it");
+                assert_eq!(
+                    editor.ws.presentation.in_use().filters.len(),
+                    1,
+                    "and left the filter"
+                );
+            });
+        }
+
+        /// A header orders, as the table's: a click cycles ascending, descending, none; the
+        /// column menu's entries set it; rows with no value come last; selection and copying
+        /// keep the answer's own cells.
+        #[gpui::test]
+        async fn a_headers_click_and_menu_order_group_and_filter_by_its_column(
+            cx: &mut TestAppContext,
+        ) {
+            let (editor, asked, cx) = plain_tab(cx, 5);
+            editor.update_in(cx, |editor, window, cx| {
+                let order = |editor: &QueryEditor| rows_shown(editor);
+                editor.run_column_command("t.points", ColumnCommand::CycleSort, window, cx);
+                assert_eq!(order(editor), ["t-3", "t-1", "t-4", "t-5", "t-2"]);
+                editor.run_column_command("t.points", ColumnCommand::CycleSort, window, cx);
+                assert_eq!(order(editor), ["t-2", "t-5", "t-1", "t-4", "t-3"]);
+                editor.run_column_command("t.points", ColumnCommand::CycleSort, window, cx);
+                assert_eq!(order(editor), ["t-1", "t-2", "t-3", "t-4", "t-5"]);
+                assert!(editor.ws.presentation.in_use().sort.is_none());
+                // Another column's click starts at ascending; the menu sets a direction.
+                editor.run_column_command("t.title", ColumnCommand::CycleSort, window, cx);
+                assert_eq!(order(editor), ["t-5", "t-2", "t-3", "t-1", "t-4"]);
+                editor.run_column_command("t.title", ColumnCommand::Sort(true), window, cx);
+                assert_eq!(order(editor), ["t-4", "t-1", "t-3", "t-2", "t-5"]);
+                // Group by the column, and stop.
+                editor.run_column_command("t.status", ColumnCommand::Group(true), window, cx);
+                assert_eq!(
+                    editor.ws.presentation.in_use().group_by.as_deref(),
+                    Some("t.status")
+                );
+                editor.run_column_command("t.status", ColumnCommand::Group(false), window, cx);
+                assert_eq!(editor.ws.presentation.in_use().group_by, None);
+                // "Filter…" writes a draft on the column.
+                editor.run_column_command("t.status", ColumnCommand::Filter, window, cx);
+                assert_eq!(editor.arrange_ui.draft.as_ref().unwrap().column, "t.status");
+            });
+            assert_eq!(invoked(&asked, "outstanding_tasks"), 1, "never read again");
+        }
+
+        /// Columns move, hide and come back as in the table, with the same two lists: a menu step
+        /// walks the shown ones, a drop puts a column in another's place, the last shown column
+        /// stays, "Show all" undoes it, and a name the answer lacks is kept as saved.
+        #[gpui::test]
+        async fn columns_move_hide_and_show_all_as_in_the_data_table(cx: &mut TestAppContext) {
+            let (editor, _, cx) = plain_tab(cx, 5);
+            editor.update_in(cx, |editor, window, cx| {
+                {
+                    let mut arrangement = editor.arrangement_in_use();
+                    arrangement.order = vec!["gone".into()];
+                    editor.ws.arrange(arrangement);
+                }
+                editor.run_column_command("t.title", ColumnCommand::Hide, window, cx);
+                assert_eq!(columns_shown(editor), ["t.slug", "t.points", "t.status"]);
+                editor.run_column_command("t.slug", ColumnCommand::Move(1), window, cx);
+                assert_eq!(columns_shown(editor), ["t.points", "t.slug", "t.status"]);
+                assert!(
+                    editor
+                        .ws
+                        .presentation
+                        .in_use()
+                        .order
+                        .contains(&"gone".to_owned()),
+                    "a name the answer lacks stays where it was saved"
+                );
+                editor.run_column_command(
+                    "t.status",
+                    ColumnCommand::MoveOnto {
+                        dragged: "t.points".into(),
+                    },
+                    window,
+                    cx,
+                );
+                assert_eq!(columns_shown(editor), ["t.slug", "t.status", "t.points"]);
+                // Hide all but one: the last stays.
+                for name in ["t.slug", "t.status"] {
+                    editor.run_column_command(name, ColumnCommand::Hide, window, cx);
+                }
+                editor.run_column_command("t.points", ColumnCommand::Hide, window, cx);
+                assert_eq!(
+                    columns_shown(editor),
+                    ["t.points"],
+                    "the last one shown stays"
+                );
+                editor.run_column_command("t.points", ColumnCommand::ShowAll, window, cx);
+                assert_eq!(
+                    columns_shown(editor),
+                    ["t.slug", "t.title", "t.points", "t.status"]
+                );
+                assert!(
+                    editor.ws.presentation.in_use().hidden.is_empty()
+                        && editor.ws.presentation.in_use().order.is_empty()
+                );
+            });
+        }
+
+        /// A partial answer (a page, a cut, fewer rows than the server counted) keeps its columns
+        /// but takes no filter, order or grouping, by any path: the chips, the key, the headers
+        /// and their menu, the draft. Each says why, and what it holds is left as it was.
+        #[gpui::test]
+        async fn a_partial_answer_refuses_filters_order_and_groups_by_every_path(
+            cx: &mut TestAppContext,
+        ) {
+            let (editor, asked, cx) = plain_tab(cx, 12);
+            editor.update_in(cx, |editor, window, cx| {
+                let why = editor.rows_limit().expect("a partial answer says why");
+                assert!(why.contains("5 of 12 rows"), "{why}");
+                assert!(
+                    why.contains("cannot be filtered, sorted or grouped"),
+                    "{why}"
+                );
+                assert!(why.contains("Columns can still"), "{why}");
+                // The key, the chip's own call, a column's menu and its header.
+                editor.ws.selected = Some((0, 2));
+                editor.add_filter(&AddFilter, window, cx);
+                for command in [
+                    ColumnCommand::Filter,
+                    ColumnCommand::CycleSort,
+                    ColumnCommand::Sort(false),
+                    ColumnCommand::Sort(true),
+                    ColumnCommand::Group(true),
+                ] {
+                    editor.run_column_command("t.points", command, window, cx);
+                }
+                editor.set_sort(Some(("t.points".into(), false)), cx);
+                editor.cycle_sort("t.points".into(), cx);
+                editor.set_group(Some("t.status".into()), cx);
+                editor.start_filter_on("t.points".into(), window, cx);
+                assert!(editor.arrange_ui.draft.is_none(), "no draft opens");
+                assert!(
+                    editor.ws.presentation.in_use().is_plain(),
+                    "nothing was set"
+                );
+                assert_eq!(rows_shown(editor).len(), 5);
+                // The menu leaves out what it cannot do, and the header does not order.
+                let menu = editor.header_spec("t.points").unwrap();
+                assert_eq!((menu.sort, menu.group, menu.filter), (None, None, false));
+                assert!(menu.moves.is_some() && menu.hide.is_some());
+                let Output::Rows(rows) = &editor.ws.output else {
+                    panic!()
+                };
+                let (header, _) = editor.column_header(rows, 0, 100., cx).unwrap();
+                assert!(!header.sortable);
+                // Columns still apply.
+                editor.run_column_command("t.title", ColumnCommand::Hide, window, cx);
+                editor.run_column_command("t.slug", ColumnCommand::Move(1), window, cx);
+                assert_eq!(columns_shown(editor), ["t.points", "t.slug", "t.status"]);
+            });
+            assert_eq!(invoked(&asked, "outstanding_tasks"), 1, "never read again");
+        }
+
+        /// What a view saved before the answer turned partial is kept as saved, shown unapplied
+        /// and said so; it can be taken off one piece at a time or all at once, which no
+        /// control on a partial answer can put back until every row is read.
+        #[gpui::test]
+        async fn saved_filters_on_a_partial_answer_stay_unapplied_and_can_be_cleared(
+            cx: &mut TestAppContext,
+        ) {
+            init(cx);
+            cx.update(|cx| {
+                studio_settings::init_test(cx);
+                studio_settings::keep_changes_in_memory(cx);
+            });
+            let (session, asked) = pointed(cx, 12);
+            let saved = studio_settings::Arrangement {
+                filters: vec![
+                    filter("t.status", "eq", json!("open")),
+                    filter("t.points", "ge", json!("5")),
+                ],
+                sort: Some(studio_settings::SavedSort {
+                    property: "t.points".into(),
+                    descending: true,
+                }),
+                group_by: Some("t.status".into()),
+                hidden: vec!["t.title".into()],
+                ..Default::default()
+            };
+            let (_, editor, cx) = open_arranged(&session, "Open", saved.clone(), cx);
+            editor.update_in(cx, |editor, window, cx| editor.run(&Run, window, cx));
+            cx.run_until_parked();
+            editor.update_in(cx, |editor, window, cx| {
+                // Not applied, and nothing lost: the rows as read, the columns as arranged, the
+                // view as saved (not changed), the reason up front.
+                assert_eq!(rows_shown(editor), ["t-1", "t-2", "t-3", "t-4", "t-5"]);
+                assert_eq!(columns_shown(editor), ["t.slug", "t.points", "t.status"]);
+                assert!(editor.ws.presentation.in_use().same_as(&saved));
+                assert!(!editor.is_dirty(cx));
+                assert!(editor.rows_limit().is_some());
+                // A saved filter cannot be edited, but goes with its ×.
+                editor.edit_filter(0, window, cx);
+                assert!(editor.arrange_ui.draft.is_none());
+                editor.remove_filter(0, cx);
+                assert_eq!(editor.ws.presentation.in_use().filters.len(), 1);
+                assert!(
+                    editor.is_dirty(cx),
+                    "taking one off is a change to the view"
+                );
+                // The order and the grouping come off, and cannot go back on.
+                editor.set_sort(None, cx);
+                editor.set_group(None, cx);
+                assert!(
+                    editor.ws.presentation.in_use().sort.is_none()
+                        && editor.ws.presentation.in_use().group_by.is_none()
+                );
+                editor.set_sort(Some(("t.points".into(), true)), cx);
+                assert!(
+                    editor.ws.presentation.in_use().sort.is_none(),
+                    "not put back"
+                );
+                editor.clear_filters(&ClearFilters, window, cx);
+                assert!(editor.ws.presentation.in_use().filters.is_empty());
+                // Reset shows everything, and Revert brings the view back as saved.
+                editor.reset_arrangement(&ResetArrangement, window, cx);
+                assert!(editor.ws.presentation.in_use().is_plain());
+                editor.revert_view(window, cx);
+                assert!(editor.ws.presentation.in_use().same_as(&saved));
+            });
+            assert_eq!(invoked(&asked, "outstanding_tasks"), 1, "never read again");
+        }
+
+        /// A draft left open while the answer turns partial (the question read again as a page)
+        /// adds nothing: it says why and stays to be dropped.
+        #[gpui::test]
+        async fn a_draft_open_as_the_answer_turns_partial_adds_nothing(cx: &mut TestAppContext) {
+            let (editor, _, cx) = plain_tab(cx, 5);
+            editor.update_in(cx, |editor, window, cx| {
+                editor.ws.selected = Some((0, 3));
+                editor.add_filter(&AddFilter, window, cx);
+                assert!(editor.arrange_ui.draft.is_some());
+                let Output::Rows(rows) = &mut editor.ws.output else {
+                    panic!()
+                };
+                rows.whole = Whole::No { of: Some(12) };
+            });
+            type_value(&editor, "open", cx);
+            editor.update_in(cx, |editor, window, cx| {
+                editor.confirm_draft(&ConfirmEdit, window, cx);
+                assert!(editor.ws.presentation.in_use().filters.is_empty());
+                let error = editor.arrange_ui.draft.as_ref().unwrap().error.clone();
+                assert!(error.unwrap().contains("5 of 12 rows"));
+                editor.cancel_draft(&Cancel, window, cx);
+                assert!(editor.arrange_ui.draft.is_none());
+            });
+        }
+
+        /// The chips leave their labels out in a narrow bar, as the table's do, and keep them
+        /// until the bar has been measured.
+        #[gpui::test]
+        async fn the_chips_are_icons_in_a_narrow_bar(cx: &mut TestAppContext) {
+            let (editor, _, cx) = plain_tab(cx, 5);
+            editor.read_with(cx, |editor, _| {
+                assert!(!editor.arrange_compact() || editor.arrange_ui.width.get() > 0.);
+            });
+            editor.update(cx, |editor, _| {
+                editor.arrange_ui.width.set(0.);
+                assert!(!editor.arrange_compact(), "not before it is measured");
+                editor.arrange_ui.width.set(500.);
+                assert!(editor.arrange_compact());
+                editor.arrange_ui.width.set(1100.);
+                assert!(!editor.arrange_compact());
+            });
+        }
+
+        // ---- spec 065: every read with rows is a view of its answer ----
+
+        const NAMES: &str = "query all() {\n  match { $p: Person }\n  return { $p.slug, $p.name }\n}\n\
+                             query other() {\n  match { $p: Person }\n  return { $p.slug }\n}\n";
+
+        /// The answer of `all`: three people.
+        fn names_answer() -> ReadOutput {
+            serde_json::from_value(json!({
+                "query_name": "all",
+                "target": {"branch": "main"},
+                "row_count": 3,
+                "columns": ["p.slug", "p.name"],
+                "rows": [
+                    {"p.slug": "a", "p.name": "Ada"},
+                    {"p.slug": "b", "p.name": "Zoe"},
+                    {"p.slug": "c", "p.name": "Max"},
+                ],
+                "graph_commit_id": "c1",
+            }))
+            .unwrap()
+        }
+
+        /// A scratch tab holding [`NAMES`], whose `all` was run: its answer shown, as a run
+        /// shows it.
+        fn scratch_with_answer(
+            cx: &mut TestAppContext,
+        ) -> (Entity<QueryEditor>, &mut gpui::VisualTestContext) {
+            init(cx);
+            cx.update(|cx| {
+                studio_settings::init_test(cx);
+                studio_settings::keep_changes_in_memory(cx);
+            });
+            let (session, _) = served(cx, vec![schema_route(PEOPLE)]);
+            cx.run_until_parked();
+            let (editor, cx) = cx.add_window_view(move |window, cx| {
+                QueryEditor::with_text(1, session, NAMES, window, cx)
+            });
+            cx.executor().advance_clock(CHECK_DELAY * 2);
+            cx.run_until_parked();
+            editor.update_in(cx, |editor, _, cx| {
+                editor.cursor = 0;
+                let prepared = editor.prepare(false, cx).expect("all is prepared");
+                editor.show_read(
+                    prepared,
+                    ReadAt::Branch("main".into()),
+                    Answer::of(Ok(names_answer()), None, None, false),
+                    Duration::ZERO,
+                );
+            });
+            (editor, cx)
+        }
+
+        /// A read written in a scratch tab, with no file and no catalog, is arranged as the
+        /// Data table's controls arrange a table, and the answer it holds does not change.
+        #[gpui::test]
+        async fn a_scratch_reads_answer_is_arranged_like_a_stored_ones(cx: &mut TestAppContext) {
+            let (editor, cx) = scratch_with_answer(cx);
+            editor.update(cx, |editor, cx| {
+                assert!(editor.can_arrange(), "a scratch read's answer arranges");
+                editor.set_arrangement(
+                    studio_settings::Arrangement {
+                        sort: Some(studio_settings::SavedSort {
+                            property: "p.name".into(),
+                            descending: true,
+                        }),
+                        hidden: vec!["p.slug".into()],
+                        ..Default::default()
+                    },
+                    cx,
+                );
+                assert_eq!(rows_shown(editor), ["b", "c", "a"], "by name, last first");
+                assert_eq!(columns_shown(editor), ["p.name"]);
+                let Output::Rows(rows) = &editor.ws.output else {
+                    panic!()
+                };
+                assert_eq!(rows.table.rows[0][1], json!("Ada"), "the answer is as read");
+            });
+            // Another query's answer starts plain: an arrangement is of the query it was made for.
+            editor.update_in(cx, |editor, _, cx| {
+                editor.cursor = NAMES.find("query other").unwrap();
+                let prepared = editor.prepare(false, cx).expect("other is prepared");
+                assert_eq!(prepared.name.as_deref(), Some("other"));
+                let output: ReadOutput = serde_json::from_value(json!({
+                    "query_name": "other", "target": {"branch": "main"}, "row_count": 1,
+                    "columns": ["p.slug"], "rows": [{"p.slug": "a"}], "graph_commit_id": "c1",
+                }))
+                .unwrap();
+                editor.show_read(
+                    prepared,
+                    ReadAt::Branch("main".into()),
+                    Answer::of(Ok(output), None, None, false),
+                    Duration::ZERO,
+                );
+                assert!(
+                    editor.ws.presentation.in_use().is_plain(),
+                    "another query, plain"
+                );
+                assert_eq!(columns_shown(editor), ["p.slug"]);
+            });
+        }
+
+        /// A scratch tab's read is saved as a view with no file: the view holds that one
+        /// declaration as the answer ran, not the editor's other text; the tab becomes the view,
+        /// is not changed by it, and its mode is the view's.
+        #[gpui::test]
+        async fn a_scratch_read_is_saved_as_a_view_without_a_file(cx: &mut TestAppContext) {
+            let (editor, cx) = scratch_with_answer(cx);
+            let (query, graph) = editor.update(cx, |editor, cx| {
+                editor.set_arrangement(
+                    studio_settings::Arrangement {
+                        hidden: vec!["p.slug".into()],
+                        order: vec!["p.name".into(), "p.slug".into()],
+                        ..Default::default()
+                    },
+                    cx,
+                );
+                (
+                    editor.source_to_keep(cx).expect("a read is kept"),
+                    editor.session.read(cx).overrides_key(),
+                )
+            });
+            assert_eq!(query.name, "all");
+            let studio_settings::ViewSource::Inline(held) = &query.source else {
+                panic!("a scratch read is held by the view: {:?}", query.source)
+            };
+            assert!(held.contains("query all"), "{held}");
+            assert!(!held.contains("other"), "nothing the editor holds besides");
+            let id = cx.update(|_, cx| {
+                let (mut id, arrangement) = (None, editor.read(cx).arrangement_in_use());
+                studio_settings::update(cx, |settings| {
+                    id = settings.save_arranged_view(&graph, "Names", query.clone(), arrangement)
+                });
+                id.expect("saved")
+            });
+            editor.update_in(cx, |editor, window, cx| {
+                assert!(editor.file_view.is_none());
+                editor.become_view(id.clone(), window, cx);
+                assert_eq!(editor.tab_title(cx).as_ref(), "Names");
+                assert_eq!(
+                    Item::dedupe_key(editor, cx).unwrap().to_string(),
+                    view_key(&id, None)
+                );
+                assert_eq!(
+                    Item::view_family(editor, cx).unwrap().to_string(),
+                    view_key(&id, None),
+                    "a mode chosen here is the view's"
+                );
+                assert!(!editor.view_changed(cx), "it shows the view as saved");
+                assert_eq!(editor.serialize(cx).unwrap().data["view"], json!(id));
+                // Arranged again: the view is changed, and Revert brings back what was saved.
+                editor.set_arrangement(studio_settings::Arrangement::default(), cx);
+                assert!(editor.view_changed(cx));
+            });
+            editor.update_in(cx, |editor, window, cx| {
+                editor.revert_view(window, cx);
+                assert!(!editor.view_changed(cx));
+                assert_eq!(columns_shown(editor), ["p.name"]);
+            });
+            // Save as a view of a duplicate keeps it a view of its own.
+            cx.update(|_, cx| {
+                studio_settings::update(cx, |settings| {
+                    settings.duplicate_view(&graph, &id);
+                });
+                let views = studio_settings::StudioSettings::get(cx).graph_views(&graph);
+                assert_eq!(views.len(), 2);
+                assert_eq!(views[0].query, views[1].query);
+                assert_eq!(views[0].arrangement(), views[1].arrangement());
+            });
+        }
+
+        /// What a view keeps is the answer shown, never the editor, the cursor or the values it
+        /// holds since, and never a write.
+        #[gpui::test]
+        async fn a_view_keeps_the_answer_shown_not_what_the_tab_holds_since(
+            cx: &mut TestAppContext,
+        ) {
+            let (editor, cx) = scratch_with_answer(cx);
+            // The cursor went to another query: the answer shown is of `all`.
+            editor.update(cx, |editor, cx| {
+                editor.cursor = NAMES.find("query other").unwrap();
+                let why = editor.source_to_keep(cx).expect_err("not what is shown");
+                assert!(why.contains("Run it again"), "{why}");
+                editor.cursor = 0;
+                assert!(editor.source_to_keep(cx).is_ok());
+            });
+            // The text of the query was edited since it ran.
+            editor.update_in(cx, |editor, window, cx| {
+                let edited = NAMES.replace("$p.name }", "$p.name, $p.slug as again }");
+                editor.set_text(&edited, window, cx);
+                editor.cursor = 0;
+                let why = editor.source_to_keep(cx).expect_err("edited since");
+                assert!(why.contains("Run it again"), "{why}");
+            });
+            // A write is no view's source.
+            editor.update_in(cx, |editor, window, cx| {
+                editor.set_text(
+                    "query add() { insert Person { slug: \"z\", name: \"Z\" } }\n",
+                    window,
+                    cx,
+                );
+                editor.ws.output = Output::Empty;
+                editor.cursor = 0;
+                let why = editor.source_to_keep(cx).expect_err("a write");
+                assert!(
+                    why.contains("only reads") || why.contains("changes data"),
+                    "{why}"
+                );
+            });
+        }
+
+        /// A file's query is a view by its file only when the file is saved: a dirty file
+        /// would be run as it is not, so saving says to save the file first.
+        #[gpui::test]
+        async fn a_dirty_files_query_is_kept_only_once_the_file_is_saved(cx: &mut TestAppContext) {
+            let (editor, cx) = scratch_with_answer(cx);
+            let dir = scratch("dirty-view");
+            let path = dir.join("names.gq");
+            std::fs::write(&path, NAMES).unwrap();
+            editor.update(cx, |editor, cx| {
+                editor.set_file(path.clone(), Some(NAMES.to_owned()), cx);
+                let kept = editor.source_to_keep(cx).expect("a saved file's query");
+                assert_eq!(
+                    kept.source,
+                    studio_settings::ViewSource::File(path.to_string_lossy().into_owned()),
+                    "the file holds the text"
+                );
+                editor.unsaved = true;
+                let why = editor
+                    .source_to_keep(cx)
+                    .expect_err("the file is not saved");
+                assert!(why.contains("Save the file first"), "{why}");
+            });
+            std::fs::remove_dir_all(&dir).ok();
+        }
+
+        /// Opening a saved view of a scratch read runs only a read: one that was edited by hand
+        /// into a write, a second query or a statement runs nothing and says why; a read runs,
+        /// arranged as saved.
+        #[gpui::test]
+        async fn a_scratch_view_is_checked_to_be_one_read_before_it_runs(cx: &mut TestAppContext) {
+            init(cx);
+            cx.update(|cx| {
+                studio_settings::init_test(cx);
+                studio_settings::keep_changes_in_memory(cx);
+            });
+            let (session, asked) = served(cx, vec![schema_route(PEOPLE)]);
+            cx.run_until_parked();
+            let graph = session.read_with(cx, |s, _| s.overrides_key());
+            let save = |cx: &mut TestAppContext, name: &str, text: &str| {
+                let query = studio_settings::ViewQuery::inline(text, "all");
+                let arrangement = studio_settings::Arrangement {
+                    hidden: vec!["p.slug".into()],
+                    ..Default::default()
+                };
+                let graph = graph.clone();
+                cx.update(|cx| {
+                    let mut id = None;
+                    studio_settings::update(cx, |settings| {
+                        id = settings.save_arranged_view(&graph, name, query, arrangement)
+                    });
+                    id.expect("saved")
+                })
+            };
+            let read = "query all() { match { $p: Person } return { $p.slug, $p.name } }\n";
+            let cases = [
+                ("A read", read, true),
+                (
+                    "A write",
+                    "query all() { insert Person { slug: \"z\", name: \"Z\" } }\n",
+                    false,
+                ),
+                (
+                    "Two",
+                    "query all() { match { $p: Person } return { $p.slug } }\nquery b() { match { $p: Person } return { $p.slug } }\n",
+                    false,
+                ),
+                ("A load", "load csv \"x.csv\" into Person\n", false),
+            ];
+            for (name, text, runs) in cases {
+                let id = save(cx, name, text);
+                let session = session.clone();
+                let (editor, vcx) = cx.add_window_view(move |window, cx| {
+                    QueryEditor::with_text(1, session, text, window, cx)
+                });
+                editor.update_in(vcx, |editor, window, cx| {
+                    editor
+                        .show_view(id.clone(), "all".into(), Map::new(), true, window, cx)
+                        .unwrap();
+                    assert_eq!(
+                        editor.ws.presentation.in_use().hidden,
+                        ["p.slug"],
+                        "{name}: arranged as saved"
+                    );
+                });
+                vcx.executor().advance_clock(CHECK_DELAY * 2);
+                vcx.run_until_parked();
+                editor.update(vcx, |editor, _| {
+                    let ran = editor.last_runs.contains_key("all");
+                    assert_eq!(ran, runs, "{name}");
+                    if !runs {
+                        assert!(editor.pending_write.is_none(), "{name}: no confirm bar");
+                        assert!(matches!(editor.ws.output, Output::Empty), "{name}");
+                    }
+                });
+            }
+            assert!(
+                !asked.lock().unwrap().iter().any(|r| r.contains("/mutate")),
+                "nothing wrote"
+            );
+        }
+
+        /// A result with no node column stays a table in a scratch tab: the other modes are in
+        /// the strip, off, and say why.
+        #[gpui::test]
+        async fn a_scratch_answer_without_nodes_stays_a_table(cx: &mut TestAppContext) {
+            use studio_actions::ViewKind;
+            let (editor, cx) = scratch_with_answer(cx);
+            editor.read_with(cx, |editor, cx| {
+                let links = Item::views(editor, cx);
+                assert_eq!(links.len(), 3, "the strip is there");
+                assert!(links[0].current);
+                assert!(links[1..].iter().all(|link| link.disabled.is_some()));
+                assert!(Item::view_action(editor, ViewKind::Tree, cx).is_none());
+            });
+        }
+
+        /// A saved view of a scratch read round-trips through the settings as it was written.
+        #[gpui::test]
+        async fn a_scratch_view_is_restored_with_its_tab(cx: &mut TestAppContext) {
+            let (editor, cx) = scratch_with_answer(cx);
+            let (id, saved) = {
+                let graph = editor.read_with(cx, |e, cx| e.session.read(cx).overrides_key());
+                let query = editor.read_with(cx, |e, cx| e.source_to_keep(cx).unwrap());
+                let id = cx.update(|_, cx| {
+                    let mut id = None;
+                    studio_settings::update(cx, |s| {
+                        id = s.save_query_view(&graph, "Roundtrip", query.clone())
+                    });
+                    id.unwrap()
+                });
+                (id, query)
+            };
+            let json = serde_json::to_value(&saved).unwrap();
+            assert!(json.get("file").is_none() && json.get("stored").is_none());
+            assert!(json["text"].as_str().unwrap().contains("query all"));
+            let back: studio_settings::ViewQuery = serde_json::from_value(json).unwrap();
+            assert_eq!(back, saved);
+            editor.update_in(cx, |editor, window, cx| {
+                editor.become_view(id.clone(), window, cx);
+                let data = editor.serialize(cx).unwrap().data;
+                assert_eq!(data["view"], json!(id));
+                assert!(data["path"].is_null(), "no file");
+                assert_eq!(data["text"], json!(NAMES), "the draft as it was left");
+            });
+        }
+
+        /// What the file tests below share: a file of two queries, three saved views (A and B of
+        /// it, C of another file), and a window with a graph open, as the app opens one.
+        struct Files {
+            window: gpui::WindowHandle<studio_workspace::Workspace>,
+            asked: Arc<std::sync::Mutex<Vec<String>>>,
+            path: std::path::PathBuf,
+            dir: std::path::PathBuf,
+            text: &'static str,
+            a: String,
+            b: String,
+            elsewhere: String,
+            arranged_a: studio_settings::Arrangement,
+            arranged_b: studio_settings::Arrangement,
+            session: Entity<GraphSession>,
+        }
+
+        const TWO_QUERY_FILE: &str = "query all() { match { $p: Person } return { $p.slug, $p.name } }\n\
+             query named($name: String) { match { $p: Person { name: $name } } \
+             return { $p.slug, $p.name } }\n";
+
+        fn files(cx: &mut TestAppContext, name: &str) -> Files {
+            init(cx);
+            cx.update(|cx| {
+                studio_settings::init_test(cx);
+                studio_settings::keep_changes_in_memory(cx);
+                crate::init(cx);
+            });
+            let rows = json!({
+                "query_name": "all",
+                "target": {"branch": "main"},
+                "row_count": 3,
+                "columns": ["p.slug", "p.name"],
+                "rows": [
+                    {"p.slug": "a", "p.name": "Ada"},
+                    {"p.slug": "b", "p.name": "Zoe"},
+                    {"p.slug": "c", "p.name": "Max"},
+                ],
+                "graph_commit_id": "c1",
+            });
+            let (session, asked) =
+                served(cx, vec![schema_route(PEOPLE), ("/query", rows.to_string())]);
+            cx.run_until_parked();
+            let dir = scratch(name);
+            let path = dir.join("people.gq");
+            let other = dir.join("other.gq");
+            std::fs::write(&path, TWO_QUERY_FILE).unwrap();
+            let graph = session.read_with(cx, |session, _| session.overrides_key());
+            let file = path.to_string_lossy().into_owned();
+            let mut ada = Map::new();
+            ada.insert("name".into(), json!("Ada"));
+            let arranged_a = studio_settings::Arrangement {
+                hidden: vec!["p.slug".into()],
+                ..Default::default()
+            };
+            let arranged_b = studio_settings::Arrangement {
+                sort: Some(studio_settings::SavedSort {
+                    property: "p.name".into(),
+                    descending: true,
+                }),
+                ..Default::default()
+            };
+            let (a, b, elsewhere) = cx.update(|cx| {
+                let mut ids = Vec::new();
+                studio_settings::update(cx, |settings| {
+                    for (name, query, arrangement) in [
+                        (
+                            "A",
+                            studio_settings::ViewQuery::file(file.clone(), "all"),
+                            arranged_a.clone(),
+                        ),
+                        (
+                            "B",
+                            studio_settings::ViewQuery::file(file.clone(), "named")
+                                .with_params(ada.clone()),
+                            arranged_b.clone(),
+                        ),
+                        (
+                            "C",
+                            studio_settings::ViewQuery::file(
+                                other.to_string_lossy().into_owned(),
+                                "all",
+                            ),
+                            Default::default(),
+                        ),
+                    ] {
+                        ids.push(
+                            settings
+                                .save_arranged_view(&graph, name, query, arrangement)
+                                .expect("saved"),
+                        );
+                    }
+                });
+                let c = ids.pop().unwrap();
+                let b = ids.pop().unwrap();
+                (ids.pop().unwrap(), b, c)
+            });
+            let opened = session.clone();
+            let window = cx.add_window(move |window, cx| {
+                let mut workspace = studio_workspace::Workspace::new(window, cx);
+                workspace.start_with_no_saved_tabs();
+                workspace.set_session(opened, window, cx);
+                workspace
+            });
+            Files {
+                window,
+                asked,
+                path,
+                dir,
+                text: TWO_QUERY_FILE,
+                a,
+                b,
+                elsewhere,
+                arranged_a,
+                arranged_b,
+                session,
+            }
+        }
+
+        impl Files {
+            /// Dispatches `OpenQueryFile` as the sidebar and the Queries panel do, and lets the
+            /// file be read and checked, and what was asked for run.
+            fn open(&self, view: Option<&str>, run: bool, cx: &mut TestAppContext) {
+                let open = studio_actions::graph::OpenQueryFile {
+                    path: Some(self.path.to_string_lossy().into_owned()),
+                    view: view.map(str::to_owned),
+                    preview: false,
+                    run,
+                };
+                self.window
+                    .update(cx, |_, window, cx| {
+                        window.dispatch_action(Box::new(open), cx)
+                    })
+                    .unwrap();
+                self.settle(cx);
+            }
+
+            fn settle(&self, cx: &mut TestAppContext) {
+                for _ in 0..3 {
+                    cx.run_until_parked();
+                    cx.executor().advance_clock(CHECK_DELAY * 2);
+                }
+                cx.run_until_parked();
+                // Drawn, so the next action finds the tab that took the keyboard.
+                self.window
+                    .update(cx, |_, window, _| window.refresh())
+                    .unwrap();
+                cx.run_until_parked();
+            }
+
+            /// The tabs, by key, as the window holds them.
+            fn keys(&self, cx: &mut TestAppContext) -> Vec<String> {
+                self.window
+                    .update(cx, |workspace, _, cx| {
+                        workspace
+                            .items()
+                            .iter()
+                            .filter_map(|tab| tab.dedupe_key(cx))
+                            .map(|key| key.to_string())
+                            .collect()
+                    })
+                    .unwrap()
+            }
+
+            /// The query tab held under `key`.
+            fn tab(&self, key: &str, cx: &mut TestAppContext) -> Entity<QueryEditor> {
+                self.window
+                    .update(cx, |workspace, _, cx| {
+                        workspace
+                            .items()
+                            .iter()
+                            .find(|tab| tab.dedupe_key(cx).as_deref() == Some(key))
+                            .unwrap_or_else(|| panic!("no tab {key}"))
+                            .to_any()
+                            .downcast::<QueryEditor>()
+                            .unwrap()
+                    })
+                    .unwrap()
+            }
+
+            /// Does `change` to `tab` in the window, as an action of the person would.
+            fn with<R>(
+                &self,
+                tab: &Entity<QueryEditor>,
+                cx: &mut TestAppContext,
+                change: impl FnOnce(&mut QueryEditor, &mut Window, &mut Context<QueryEditor>) -> R,
+            ) -> R {
+                self.window
+                    .update(cx, |_, window, cx| {
+                        tab.update(cx, |tab, cx| change(tab, window, cx))
+                    })
+                    .unwrap()
+            }
+
+            fn reads(&self) -> usize {
+                self.asked
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|line| line.ends_with("/query"))
+                    .count()
+            }
+        }
+
+        /// Several saved views of one file are several tabs at once (spec 066), each keyed by its
+        /// view, beside the file's own tab, each with its own answer, arrangement and edits. A
+        /// click only looks; a double click reads once; opening a view again shows the tab open;
+        /// a view of another file is not opened here. A restart brings every one back as it was,
+        /// none run.
+        #[gpui::test]
+        async fn several_views_of_one_file_open_together_beside_the_file(cx: &mut TestAppContext) {
+            let files = files(cx, "views-of-a-file");
+            files.open(None, false, cx);
+            // What the session reads on its own, before any tab runs a view.
+            let base = files.reads();
+            files.open(Some(&files.a.clone()), true, cx);
+            files.open(Some(&files.b.clone()), true, cx);
+            let (file_key, a_key, b_key) = (
+                file_key(&files.path),
+                view_key(&files.a, None),
+                view_key(&files.b, None),
+            );
+            let toasts = files
+                .window
+                .update(cx, |workspace, _, _| workspace.toast_messages())
+                .unwrap();
+            assert_eq!(
+                files.keys(cx),
+                vec![file_key.clone(), a_key.clone(), b_key.clone()],
+                "{toasts:?}"
+            );
+            assert_eq!(
+                files.reads() - base,
+                2,
+                "each view read once, the file none"
+            );
+            // Opening a view again shows its tab; nothing is opened or read.
+            files.open(Some(&files.a.clone()), false, cx);
+            assert_eq!(files.keys(cx).len(), 3);
+            assert_eq!(files.reads() - base, 2);
+
+            let (file, a, b) = (
+                files.tab(&file_key, cx),
+                files.tab(&a_key, cx),
+                files.tab(&b_key, cx),
+            );
+            file.read_with(cx, |file, cx| {
+                assert!(file.file_view.is_none(), "the file is the file's");
+                assert!(matches!(file.ws.output, Output::Empty), "and ran nothing");
+                assert!(!file.data_first());
+                assert_eq!(file.tab_title(cx).as_ref(), "people");
+            });
+            a.read_with(cx, |a, cx| {
+                assert_eq!(a.tab_title(cx).as_ref(), "A");
+                assert!(a.data_first(), "the answer first");
+                assert!(matches!(a.ws.output, Output::Rows(_)));
+                assert_eq!(*a.ws.presentation.in_use(), files.arranged_a);
+                assert_eq!(a.params.len(), 0, "all() takes none");
+            });
+            b.read_with(cx, |b, cx| {
+                assert_eq!(b.tab_title(cx).as_ref(), "B");
+                assert!(matches!(b.ws.output, Output::Rows(_)));
+                assert_eq!(*b.ws.presentation.in_use(), files.arranged_b);
+                assert_eq!(b.params["name"].read(cx).text(cx), "Ada");
+            });
+
+            // A's layout and selection are A's: arranging it further, and selecting in it, move
+            // nothing of B's, and mark only A changed.
+            files.with(&a, cx, |a, _, cx| {
+                let mut more = a.arrangement_in_use();
+                more.order = vec!["p.name".into(), "p.slug".into()];
+                a.set_arrangement(more, cx);
+                a.ws.select(1, 1);
+            });
+            a.read_with(cx, |a, cx| assert!(a.view_changed(cx) && a.is_dirty(cx)));
+            b.read_with(cx, |b, cx| {
+                assert!(!b.view_changed(cx) && !b.is_dirty(cx));
+                assert_eq!(*b.ws.presentation.in_use(), files.arranged_b);
+                assert!(b.ws.selected.is_none());
+            });
+            file.read_with(cx, |file, cx| assert!(!file.is_dirty(cx)));
+            // Unsaved edits are a tab's own too: the text B holds is not A's.
+            files.with(&a, cx, |a, window, cx| {
+                a.set_text(
+                    "query all() { match { $p: Person } return { $p.slug } }\n",
+                    window,
+                    cx,
+                )
+            });
+            b.read_with(cx, |b, cx| {
+                assert!(b.editor.read(cx).text(cx).contains("named"));
+            });
+
+            // The person puts A back, so every tab can be closed without a question.
+            files.with(&a, cx, |a, window, cx| {
+                a.set_text(TWO_QUERY_FILE, window, cx);
+                a.revert_view(window, cx);
+            });
+            files.settle(cx);
+            a.read_with(cx, |a, cx| assert!(!a.is_dirty(cx), "A is as saved again"));
+            // A restart: each tab is kept as it stands and comes back as itself, none run.
+            let saved: Vec<_> = files
+                .window
+                .update(cx, |workspace, _, cx| {
+                    workspace
+                        .items()
+                        .iter()
+                        .filter_map(|tab| tab.serialize(cx))
+                        .collect()
+                })
+                .unwrap();
+            assert_eq!(saved.len(), 3);
+            assert_eq!(saved[1].data["view"], json!(files.a));
+            assert_eq!(saved[2].data["view"], json!(files.b));
+            assert!(saved[0].data.get("view").is_none());
+            files
+                .window
+                .update(cx, |workspace, window, cx| {
+                    for _ in 0..3 {
+                        workspace.close_item(0, window, cx);
+                    }
+                })
+                .unwrap();
+            cx.run_until_parked();
+            assert!(files.keys(cx).is_empty(), "{:?}", files.keys(cx));
+            let before = files.reads();
+            files
+                .window
+                .update(cx, |workspace, window, cx| {
+                    for item in &saved {
+                        workspace.reopen_saved(item, window, cx);
+                    }
+                })
+                .unwrap();
+            files.settle(cx);
+            let keys = files.keys(cx);
+            for key in [&file_key, &a_key, &b_key] {
+                assert!(keys.contains(key), "{key} is back in {keys:?}");
+            }
+            assert_eq!(files.reads(), before, "a restored tab never runs");
+            let b = files.tab(&b_key, cx);
+            b.read_with(cx, |b, cx| {
+                assert!(matches!(b.ws.output, Output::Empty));
+                assert!(b.data_first());
+                assert_eq!(*b.ws.presentation.in_use(), files.arranged_b);
+                assert_eq!(b.params["name"].read(cx).text(cx), "Ada");
+            });
+            // A view of another file opens nothing here, and says so.
+            let none = files.window.update(cx, |workspace, window, cx| {
+                crate::open_file_view(
+                    workspace,
+                    files.path.clone(),
+                    &files.elsewhere,
+                    None,
+                    false,
+                    false,
+                    None,
+                    window,
+                    cx,
+                )
+                .is_none()
+            });
+            assert!(none.unwrap());
+            std::fs::remove_dir_all(&files.dir).ok();
+        }
+
+        /// A view saved from a file's tab opens in a tab of its own, beside the file (spec 066):
+        /// the file's tab stays the file's, with the key it had and nothing written to the file,
+        /// and the view's tab takes the answer shown, with its selection and arrangement, without
+        /// reading the graph again.
+        #[gpui::test]
+        async fn a_view_saved_from_a_file_opens_beside_it_with_its_answer(cx: &mut TestAppContext) {
+            let files = files(cx, "view-from-file");
+            files.open(None, false, cx);
+            let file_key = file_key(&files.path);
+            let file = files.tab(&file_key, cx);
+            // The cursor in `all`, the first query.
+            files.with(&file, cx, |file, window, cx| file.jump_to(0, window, cx));
+            files.settle(cx);
+            files.with(&file, cx, |file, window, cx| file.run(&Run, window, cx));
+            files.settle(cx);
+            let arranged = studio_settings::Arrangement {
+                hidden: vec!["p.name".into()],
+                ..Default::default()
+            };
+            files.with(&file, cx, |file, _, cx| {
+                file.set_arrangement(arranged.clone(), cx);
+                file.ws.select(2, 0);
+                assert!(
+                    matches!(file.ws.output, Output::Rows(_)),
+                    "{}",
+                    match &file.ws.output {
+                        Output::Failed(failure) => failure.title.clone(),
+                        _ => "not rows".to_owned(),
+                    }
+                );
+            });
+            let reads = files.reads();
+            // What the Save as new view… dialog does once the person names it.
+            let (query, graph) = file.read_with(cx, |file, cx| {
+                (
+                    file.source_to_keep(cx)
+                        .expect("the file is saved, and the answer its query's"),
+                    file.session.read(cx).overrides_key(),
+                )
+            });
+            let id = cx.update(|cx| {
+                let mut id = None;
+                studio_settings::update(cx, |settings| {
+                    id = settings.save_arranged_view(&graph, "Mine", query, arranged.clone())
+                });
+                id.expect("saved")
+            });
+            let become_view =
+                files.with(&file, cx, |file, window, cx| file.becoming_view(window, cx));
+            cx.update(|cx| become_view(id.clone(), cx));
+            files.settle(cx);
+
+            let keys = files.keys(cx);
+            assert_eq!(keys.len(), 2, "{keys:?}");
+            assert!(keys.contains(&file_key), "the file keeps its tab: {keys:?}");
+            let view = files.tab(&view_key(&id, None), cx);
+            file.read_with(cx, |file, cx| {
+                assert!(
+                    file.file_view.is_none(),
+                    "the file's tab is still the file's"
+                );
+                assert!(
+                    matches!(file.ws.output, Output::Empty),
+                    "the answer went with the view"
+                );
+                assert!(!file.is_dirty(cx));
+            });
+            view.read_with(cx, |view, cx| {
+                assert_eq!(view.tab_title(cx).as_ref(), "Mine");
+                assert!(
+                    matches!(view.ws.output, Output::Rows(_)),
+                    "its answer, as it was"
+                );
+                assert_eq!(*view.ws.presentation.in_use(), arranged);
+                assert_eq!(view.ws.selected, Some((2, 0)));
+                assert!(!view.view_changed(cx), "shown as saved");
+                assert!(view.data_first());
+            });
+            assert_eq!(
+                files.reads(),
+                reads,
+                "the answer was handed over, not read again"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&files.path).unwrap(),
+                files.text,
+                "the file was not written"
+            );
+            std::fs::remove_dir_all(&files.dir).ok();
+        }
+
+        /// A view's Save writes the view and never the file, and in a view's tab with its source
+        /// hidden ⌘S is that Save. With the source shown and edited, ⌘S is the file's save, under
+        /// the disk-change rule every file tab has: a file changed elsewhere is not written over.
+        #[gpui::test]
+        async fn saving_a_view_never_writes_its_file_and_edits_meet_the_disk_rule(
+            cx: &mut TestAppContext,
+        ) {
+            let files = files(cx, "view-save");
+            let a_key = view_key(&files.a, None);
+            files.open(Some(&files.a.clone()), true, cx);
+            let a = files.tab(&a_key, cx);
+            let before = std::fs::metadata(&files.path).unwrap().modified().unwrap();
+            let more = studio_settings::Arrangement {
+                hidden: vec!["p.name".into()],
+                ..Default::default()
+            };
+            files.with(&a, cx, |a, window, cx| {
+                a.set_arrangement(more.clone(), cx);
+                assert!(a.view_changed(cx));
+                // ⌘S, with the source hidden: this is the view's save.
+                a.save_now(window, cx);
+                assert!(!a.view_changed(cx), "saved into the view");
+                assert!(!a.saving, "no file write started");
+            });
+            files.settle(cx);
+            cx.update(|cx| {
+                let graph = files.session.read(cx).overrides_key();
+                let saved = studio_settings::StudioSettings::get(cx)
+                    .view(&graph, &files.a)
+                    .unwrap()
+                    .arrangement();
+                assert_eq!(saved, more);
+            });
+            assert_eq!(std::fs::read_to_string(&files.path).unwrap(), files.text);
+            assert_eq!(
+                std::fs::metadata(&files.path).unwrap().modified().unwrap(),
+                before
+            );
+
+            // Edit source: the text is the tab's own to change, and the file is the file's.
+            files.with(&a, cx, |a, window, cx| {
+                a.toggle_source(&ToggleSource, window, cx);
+                assert!(!a.data_first());
+                a.set_text(
+                    "query all() { match { $p: Person } return { $p.slug } }\n",
+                    window,
+                    cx,
+                );
+            });
+            files.settle(cx);
+            a.read_with(cx, |a, cx| {
+                assert!(a.is_dirty(cx), "an edit of the file is an unsaved change");
+            });
+            // Another writer changes the file meanwhile.
+            std::fs::write(
+                &files.path,
+                "query other() { match { $p: Person } return { $p.name } }\n",
+            )
+            .unwrap();
+            files.with(&a, cx, |a, window, cx| a.save_now(window, cx));
+            files.settle(cx);
+            assert_eq!(
+                std::fs::read_to_string(&files.path).unwrap(),
+                "query other() { match { $p: Person } return { $p.name } }\n",
+                "a file changed elsewhere is not written over"
+            );
+            a.read_with(cx, |a, cx| {
+                assert!(a.disk_change.as_ref().is_some_and(|change| change.asked));
+                assert!(
+                    a.editor.read(cx).text(cx).contains("$p.slug"),
+                    "the draft stays"
+                );
+                assert_eq!(a.serialize(cx).unwrap().data["source"], json!(true));
+            });
+            files.with(&a, cx, |a, window, cx| a.save_over(window, cx));
+            files.settle(cx);
+            assert!(
+                std::fs::read_to_string(&files.path)
+                    .unwrap()
+                    .contains("$p.slug")
+            );
+            std::fs::remove_dir_all(&files.dir).ok();
+        }
+
+        /// A saved view of text shows its answer first, with Run and the parameters; Edit source
+        /// reveals the editor and hides it again; neither moves the keyboard to a part that is
+        /// not drawn, and a stored question or a plain file's tab has no such toggle.
+        #[gpui::test]
+        async fn a_view_is_data_first_and_edit_source_reveals_the_query(cx: &mut TestAppContext) {
+            let files = files(cx, "data-first");
+            files.open(None, false, cx);
+            files.open(Some(&files.b.clone()), false, cx);
+            let file = files.tab(&file_key(&files.path), cx);
+            let b = files.tab(&view_key(&files.b, None), cx);
+            file.read_with(cx, |file, _| {
+                assert!(!file.data_first() && !file.is_source_view());
+            });
+            b.read_with(cx, |b, cx| {
+                assert!(b.data_first());
+                assert!(matches!(b.ws.output, Output::Empty), "a click only looks");
+                assert_eq!(
+                    b.params["name"].read(cx).text(cx),
+                    "Ada",
+                    "its value is there to change"
+                );
+                assert_eq!(
+                    b.main_focus(cx),
+                    b.params["name"].focus_handle(cx),
+                    "the keyboard is on what is drawn"
+                );
+            });
+            files.with(&b, cx, |b, window, cx| {
+                b.toggle_source(&ToggleSource, window, cx);
+                assert!(!b.data_first());
+                assert!(b.editor.focus_handle(cx).is_focused(window));
+                b.toggle_source(&ToggleSource, window, cx);
+                assert!(b.data_first());
+                assert!(!b.editor.focus_handle(cx).is_focused(window));
+            });
+            // The tab remembers whether its source was open.
+            files.with(&b, cx, |b, window, cx| {
+                b.toggle_source(&ToggleSource, window, cx);
+            });
+            b.read_with(cx, |b, cx| {
+                assert_eq!(b.serialize(cx).unwrap().data["source"], json!(true));
+            });
+            std::fs::remove_dir_all(&files.dir).ok();
+        }
+
+        /// What was asked for runs only while the tab is still as it was asked: the graph's
+        /// branch, a snapshot the tab was pinned to since, or the view being another makes the
+        /// ask lapse, and nothing runs later by an old flag (spec 066).
+        #[gpui::test]
+        async fn a_pending_run_is_dropped_when_the_tab_no_longer_matches_it(
+            cx: &mut TestAppContext,
+        ) {
+            let files = files(cx, "lapsed-ask");
+            // Opened to look, so nothing is asked for yet.
+            files.open(Some(&files.a.clone()), false, cx);
+            let a = files.tab(&view_key(&files.a, None), cx);
+            let base = files.reads();
+            files.with(&a, cx, |a, window, cx| {
+                a.show_answer_of_view(window, cx);
+                assert!(a.ws.execution.asked().is_some(), "asked, not yet run");
+                // Pinned to a commit before the check finds it: not what was asked for.
+                a.pin_to("c1".into(), cx);
+            });
+            files.settle(cx);
+            a.read_with(cx, |a, _| {
+                assert!(a.ws.execution.asked().is_none(), "the ask lapsed");
+                assert!(matches!(a.ws.output, Output::Empty), "and nothing ran");
+            });
+            assert_eq!(files.reads(), base, "no read was sent");
+            // A new ask, made as the tab stands, is the one that runs.
+            files.with(&a, cx, |a, window, cx| a.show_answer_of_view(window, cx));
+            files.settle(cx);
+            a.read_with(cx, |a, _| assert!(matches!(a.ws.output, Output::Rows(_))));
+            assert_eq!(files.reads(), base + 1);
+            assert_eq!(
+                a.read_with(cx, |a, _| a
+                    .ws
+                    .rows()
+                    .unwrap()
+                    .ran
+                    .context
+                    .at_commit
+                    .clone()),
+                Some("c1".to_owned()),
+                "the answer says where it was read"
+            );
+            std::fs::remove_dir_all(&files.dir).ok();
+        }
+
+        /// Table, Tree and Canvas are one answer (spec 066): the same rows the arrangement keeps,
+        /// in the order it shows them, and the same selected node, each handed to the mode as it
+        /// is. Moving between modes reads nothing again, and a node chosen in a mode comes back
+        /// as the table's selection.
+        #[gpui::test]
+        async fn table_tree_and_canvas_show_one_filtered_answer_and_selection(
+            cx: &mut TestAppContext,
+        ) {
+            use studio_actions::ViewKind;
+            use studio_actions::graph::{ShowResultsOnCanvas, ShowSetInTree};
+            init(cx);
+            cx.update(|cx| {
+                studio_settings::init_test(cx);
+                studio_settings::keep_changes_in_memory(cx);
+            });
+            let (session, asked) = pointed(cx, 5);
+            let graph = session.read_with(cx, |s, _| s.overrides_key());
+            cx.update(|cx| {
+                studio_settings::update(cx, |settings| {
+                    settings.set_row_node(
+                        &graph,
+                        "outstanding_tasks",
+                        "t.slug",
+                        Some("Task".into()),
+                    )
+                })
+            });
+            let arrangement = studio_settings::Arrangement {
+                filters: vec![filter("t.status", "eq", json!("open"))],
+                sort: Some(studio_settings::SavedSort {
+                    property: "t.points".into(),
+                    descending: false,
+                }),
+                ..Default::default()
+            };
+            let (_, editor, cx) = open_arranged(&session, "Open", arrangement, cx);
+            editor.update_in(cx, |editor, window, cx| editor.run(&Run, window, cx));
+            cx.run_until_parked();
+            let reads = |asked: &Arc<std::sync::Mutex<Vec<String>>>| {
+                asked
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|r| r.contains("outstanding_tasks"))
+                    .count()
+            };
+            let read = reads(&asked);
+            assert_eq!(read, 1);
+            editor.update_in(cx, |editor, _, cx| {
+                // Select the first row shown.
+                let first = editor.ws.rows().unwrap().projection.rows[0];
+                editor.ws.select(first, 0);
+                let table = rows_shown(editor);
+                let selected = editor.selected_node(cx).expect("a node is selected");
+                let tree = editor.result_view_action(ViewKind::Tree, cx).unwrap();
+                let tree = tree.as_any().downcast_ref::<ShowSetInTree>().unwrap();
+                let canvas = editor.result_view_action(ViewKind::Canvas, cx).unwrap();
+                let canvas = canvas
+                    .as_any()
+                    .downcast_ref::<ShowResultsOnCanvas>()
+                    .unwrap();
+                let ids = |nodes: &[studio_actions::graph::ResultNode]| {
+                    nodes.iter().map(|n| n.id.clone()).collect::<Vec<_>>()
+                };
+                let in_tree = ids(tree.nodes.as_deref().unwrap());
+                assert_eq!(in_tree, ids(&canvas.nodes), "one set of nodes for both");
+                assert_eq!(in_tree, table, "the rows the table shows, in its order");
+                assert_eq!(in_tree.len(), 3, "the filter's rows, not the answer's five");
+                assert_eq!(tree.select.as_deref(), Some(selected.id.as_str()));
+                assert_eq!(canvas.select.as_ref(), Some(&selected));
+                assert_eq!(tree.from, canvas.from, "one result, named once");
+                assert_eq!(tree.links, canvas.links);
+            });
+            // A node chosen in a mode is the table's selection again, nothing read.
+            editor.update_in(cx, |editor, window, cx| {
+                let node = NodeId {
+                    type_name: "Task".into(),
+                    id: rows_shown(editor).last().cloned().unwrap(),
+                };
+                Item::select_result_node(editor, &node, window, cx);
+                assert_eq!(editor.selected_node(cx).as_ref(), Some(&node));
+                // A mode asked for again carries the new selection.
+                let canvas = editor.result_view_action(ViewKind::Canvas, cx).unwrap();
+                let canvas = canvas
+                    .as_any()
+                    .downcast_ref::<ShowResultsOnCanvas>()
+                    .unwrap();
+                assert_eq!(canvas.select.as_ref(), Some(&node));
+            });
+            assert_eq!(reads(&asked), read, "no mode read the graph");
+        }
+
+        /// Another read's modes never hint at Link nodes, which only a stored question has.
+        #[gpui::test]
+        async fn a_scratch_reads_mode_hint_does_not_offer_link_nodes(cx: &mut TestAppContext) {
+            let (editor, cx) = scratch_with_answer(cx);
+            editor.read_with(cx, |editor, cx| {
+                let links = Item::views(editor, cx);
+                let hint = links[1].disabled.expect("no nodes here");
+                assert!(hint.contains("return whole nodes"), "{hint}");
+                assert!(!hint.contains("Link nodes"), "{hint}");
+            });
+        }
+
+        // ---- spec 066: a view's tab and the answer it shows ----
+
+        /// A scratch tab holding `text`, checked, with nothing run.
+        fn scratch_tab<'a>(
+            cx: &'a mut TestAppContext,
+            text: &'static str,
+        ) -> (Entity<QueryEditor>, &'a mut gpui::VisualTestContext) {
+            init(cx);
+            cx.update(|cx| {
+                studio_settings::init_test(cx);
+                studio_settings::keep_changes_in_memory(cx);
+            });
+            let (session, _) = served(cx, vec![schema_route(PEOPLE)]);
+            cx.run_until_parked();
+            let (editor, cx) = cx.add_window_view(move |window, cx| {
+                QueryEditor::with_text(1, session, text, window, cx)
+            });
+            cx.executor().advance_clock(CHECK_DELAY * 2);
+            cx.run_until_parked();
+            (editor, cx)
+        }
+
+        /// Shows the answer of the query under the cursor as a run shows it: of `all` the
+        /// three people, of any other `slug`s only.
+        fn show_answer(editor: &mut QueryEditor, cx: &mut Context<QueryEditor>) {
+            let prepared = editor.prepare(false, cx).expect("prepared");
+            let output = if prepared.name.as_deref() == Some("all") {
+                names_answer()
+            } else {
+                serde_json::from_value(json!({
+                    "query_name": prepared.name, "target": {"branch": "main"}, "row_count": 1,
+                    "columns": ["p.slug"], "rows": [{"p.slug": "a"}], "graph_commit_id": "c1",
+                }))
+                .unwrap()
+            };
+            editor.show_read(
+                prepared,
+                ReadAt::Branch("main".into()),
+                Answer::of(Ok(output), None, None, false),
+                Duration::ZERO,
+            );
+        }
+
+        /// Saves what `editor` shows as the view `name` and makes the tab it.
+        fn become_saved_view(
+            editor: &Entity<QueryEditor>,
+            cx: &mut gpui::VisualTestContext,
+            name: &str,
+        ) -> String {
+            let (query, arrangement, graph) = editor.read_with(cx, |editor, cx| {
+                (
+                    editor.source_to_keep(cx).expect("a read is kept"),
+                    editor.arrangement_in_use(),
+                    editor.session.read(cx).overrides_key(),
+                )
+            });
+            let id = cx.update(|_, cx| {
+                let mut id = None;
+                studio_settings::update(cx, |settings| {
+                    id = settings.save_arranged_view(&graph, name, query, arrangement)
+                });
+                id.expect("saved")
+            });
+            editor.update_in(cx, |editor, window, cx| {
+                editor.become_view(id.clone(), window, cx)
+            });
+            id
+        }
+
+        fn saved(
+            editor: &QueryEditor,
+            id: &str,
+            cx: &App,
+        ) -> (
+            studio_settings::Arrangement,
+            Option<studio_settings::ViewQuery>,
+        ) {
+            let graph = editor.session.read(cx).overrides_key();
+            let view = studio_settings::StudioSettings::get(cx)
+                .view(&graph, id)
+                .cloned()
+                .expect("the view is saved");
+            (view.arrangement(), view.query)
+        }
+
+        /// Finding 1: the answer of another query, run in a view's tab, is not the view's. It
+        /// starts plain, its arrangement is never the view's, Save is refused and writes nothing,
+        /// the tab's mode is not named for the view, and the view's own arrangement is back
+        /// when its query is run again.
+        #[gpui::test]
+        async fn another_querys_answer_in_a_views_tab_is_not_the_views(cx: &mut TestAppContext) {
+            let (editor, cx) = scratch_with_answer(cx);
+            let arranged = studio_settings::Arrangement {
+                hidden: vec!["p.slug".into()],
+                ..Default::default()
+            };
+            editor.update(cx, |editor, cx| {
+                editor.set_arrangement(arranged.clone(), cx)
+            });
+            let id = become_saved_view(&editor, cx, "Names");
+            let before = editor.read_with(cx, |editor, cx| saved(editor, &id, cx));
+            editor.update_in(cx, |editor, window, cx| {
+                editor.cursor = NAMES.find("query other").unwrap();
+                show_answer(editor, cx);
+                assert!(
+                    editor.arrangement_in_use().is_plain(),
+                    "another query, plain"
+                );
+                assert_eq!(
+                    columns_shown(editor),
+                    ["p.slug"],
+                    "not the view's hidden column"
+                );
+                assert!(!editor.view_changed(cx), "nothing of the view changed");
+                // Sorted by a column of the other query's answer, then Save.
+                editor.set_arrangement(
+                    studio_settings::Arrangement {
+                        sort: Some(studio_settings::SavedSort {
+                            property: "p.slug".into(),
+                            descending: true,
+                        }),
+                        ..Default::default()
+                    },
+                    cx,
+                );
+                assert!(!editor.view_changed(cx), "the view is as saved");
+                editor.save_into_view(window, cx);
+                assert_eq!(saved(editor, &id, cx), before, "Save wrote nothing");
+                assert_ne!(
+                    Item::view_family(editor, cx).unwrap().to_string(),
+                    view_key(&id, None),
+                    "a mode chosen here is not the view's"
+                );
+            });
+            editor.update(cx, |editor, cx| {
+                editor.cursor = 0;
+                show_answer(editor, cx);
+                assert_eq!(
+                    editor.arrangement_in_use(),
+                    arranged,
+                    "the view's own, back"
+                );
+                assert_eq!(columns_shown(editor), ["p.name"]);
+                assert!(!editor.view_changed(cx));
+                assert_eq!(
+                    Item::view_family(editor, cx).unwrap().to_string(),
+                    view_key(&id, None)
+                );
+            });
+        }
+
+        const TWO_QUERIES: &str = "query all() { match { $p: Person } return { $p.slug, $p.name } }\n\
+                                   query named($name: String?) { match { $p: Person { name: $name } } \
+                                   return { $p.slug, $p.name } }\n";
+
+        /// A tab on a file with two queries, `all` and `named`, read and checked, and a saved
+        /// view of `named` that holds no value for `name`.
+        fn file_tab_with_view<'a>(
+            cx: &'a mut TestAppContext,
+            tag: &str,
+        ) -> (
+            Entity<QueryEditor>,
+            String,
+            std::path::PathBuf,
+            &'a mut gpui::VisualTestContext,
+        ) {
+            init(cx);
+            cx.update(|cx| {
+                studio_settings::init_test(cx);
+                studio_settings::keep_changes_in_memory(cx);
+            });
+            let (session, _) = served(cx, vec![schema_route(PEOPLE)]);
+            cx.run_until_parked();
+            let dir = scratch(tag);
+            let path = dir.join("people.gq");
+            std::fs::write(&path, TWO_QUERY_FILE).unwrap();
+            let graph = session.read_with(cx, |session, _| session.overrides_key());
+            let file = path.to_string_lossy().into_owned();
+            let id = cx.update(|cx| {
+                let mut id = None;
+                studio_settings::update(cx, |settings| {
+                    id = settings.save_arranged_view(
+                        &graph,
+                        "Berlin",
+                        studio_settings::ViewQuery::file(file, "named"),
+                        studio_settings::Arrangement {
+                            hidden: vec!["p.slug".into()],
+                            ..Default::default()
+                        },
+                    );
+                });
+                id.expect("saved")
+            });
+            let tab_path = path.clone();
+            let (editor, cx) = cx.add_window_view(move |window, cx| {
+                QueryEditor::reading(1, session, tab_path, None, window, cx)
+            });
+            editor.update_in(cx, |editor, window, cx| {
+                assert!(editor.file_read(Some(TWO_QUERIES.into()), window, cx));
+            });
+            cx.executor().advance_clock(CHECK_DELAY * 2);
+            cx.run_until_parked();
+            (editor, id, dir, cx)
+        }
+
+        /// Finding 2: a tab that holds an answer and inputs of its own and takes a saved view
+        /// keeps none of them: the view starts empty, as saved, not changed.
+        #[gpui::test]
+        async fn a_tab_that_takes_a_view_keeps_nothing_it_held(cx: &mut TestAppContext) {
+            let (editor, id, dir, cx) = file_tab_with_view(cx, "takes-view");
+            editor.update_in(cx, |editor, window, cx| {
+                editor.cursor = TWO_QUERIES.find("query named").unwrap();
+                let mut paris = Map::new();
+                paris.insert("name".into(), json!("Paris"));
+                editor.fill_params(&paris, window, cx);
+                show_answer(editor, cx);
+                assert!(matches!(editor.ws.output, Output::Rows(_)));
+                editor
+                    .show_view(id.clone(), "named".into(), Map::new(), false, window, cx)
+                    .unwrap();
+                assert!(
+                    matches!(editor.ws.output, Output::Empty),
+                    "Paris's rows are gone"
+                );
+                assert_eq!(editor.params["name"].read(cx).text(cx), "", "and its value");
+                assert!(editor.view_values.is_empty());
+                assert!(!editor.view_changed(cx), "the view is as saved");
+                assert!(editor.ws.selected.is_none());
+            });
+            std::fs::remove_dir_all(&dir).ok();
+        }
+
+        /// Finding 3: a scratch view whose tab holds two declarations is asked for its answer.
+        #[gpui::test]
+        async fn a_scratch_view_among_two_queries_gives_its_answer(cx: &mut TestAppContext) {
+            let (editor, cx) = scratch_with_answer(cx);
+            let _id = become_saved_view(&editor, cx, "Names");
+            editor.update_in(cx, |editor, window, cx| {
+                editor.ws.output = Output::Empty;
+                editor.last_runs.clear();
+                editor.cursor = 0;
+                editor.show_answer_of_view(window, cx);
+            });
+            cx.executor().advance_clock(CHECK_DELAY * 2);
+            cx.run_until_parked();
+            editor.read_with(cx, |editor, _| {
+                assert!(editor.last_runs.contains_key("all"), "all was asked for");
+            });
+        }
+
+        /// Finding 4: Save in a scratch view's tab keeps the view; it writes no file and the
+        /// tab stays the view's.
+        #[gpui::test]
+        async fn save_in_a_scratch_views_tab_never_writes_a_file(cx: &mut TestAppContext) {
+            let (editor, cx) = scratch_with_answer(cx);
+            let id = become_saved_view(&editor, cx, "Names");
+            editor.update_in(cx, |editor, window, cx| {
+                let edited = NAMES.replace("$p.name }", "$p.name, $p.slug as again }");
+                editor.set_text(&edited, window, cx);
+                editor.cursor = 0;
+                show_answer(editor, cx);
+                editor.save_now(window, cx);
+            });
+            cx.run_until_parked();
+            editor.read_with(cx, |editor, cx| {
+                assert!(editor.path.is_none(), "no file was made");
+                assert_eq!(editor.view_id(), Some(id.as_str()), "still the view's tab");
+                assert_eq!(
+                    Item::dedupe_key(editor, cx).unwrap().to_string(),
+                    view_key(&id, None)
+                );
+                let (_, query) = saved(editor, &id, cx);
+                let Some(studio_settings::ViewSource::Inline(text)) = query.map(|q| q.source)
+                else {
+                    panic!("the view stays a scratch view")
+                };
+                assert!(
+                    text.contains("again"),
+                    "the view holds the edited query: {text}"
+                );
+                assert!(!editor.view_changed(cx));
+            });
+        }
+
+        /// Finding 5: asking for a view's answer with the cursor in another query runs the
+        /// view's query once and leaves nothing armed.
+        #[gpui::test]
+        async fn asking_for_a_views_answer_from_another_query_runs_it_once(
+            cx: &mut TestAppContext,
+        ) {
+            let (editor, id, dir, cx) = file_tab_with_view(cx, "ask-from-elsewhere");
+            editor.update_in(cx, |editor, window, cx| {
+                editor
+                    .show_view(id.clone(), "named".into(), Map::new(), false, window, cx)
+                    .unwrap();
+            });
+            cx.executor().advance_clock(CHECK_DELAY * 2);
+            cx.run_until_parked();
+            editor.update_in(cx, |editor, window, cx| {
+                let elsewhere = TWO_QUERIES.find("query all").unwrap();
+                editor.jump_to(elsewhere, window, cx);
+                editor.cursor = elsewhere;
+                editor.last_runs.clear();
+                editor.show_answer_of_view(window, cx);
+            });
+            cx.executor().advance_clock(CHECK_DELAY * 2);
+            cx.run_until_parked();
+            editor.read_with(cx, |editor, _| {
+                assert!(
+                    editor.last_runs.contains_key("named"),
+                    "the view's query ran"
+                );
+                assert!(!editor.last_runs.contains_key("all"), "and no other");
+                assert!(editor.ws.execution.asked().is_none(), "nothing stays armed");
+            });
+            std::fs::remove_dir_all(&dir).ok();
+        }
+
+        /// An ask is for the draft and declaration it was made against: what the person does
+        /// before the check, then undoes, still takes it back, and the check runs nothing.
+        async fn ask_then_disturb(
+            cx: &mut TestAppContext,
+            name: &str,
+            disturb: impl Fn(&mut QueryEditor, &mut Window, &mut Context<QueryEditor>),
+        ) {
+            let (editor, id, dir, cx) = file_tab_with_view(cx, name);
+            editor.update_in(cx, |editor, window, cx| {
+                editor
+                    .show_view(id.clone(), "named".into(), Map::new(), false, window, cx)
+                    .unwrap();
+            });
+            cx.executor().advance_clock(CHECK_DELAY * 2);
+            cx.run_until_parked();
+            editor.update_in(cx, |editor, window, cx| {
+                editor.last_runs.clear();
+                editor.show_answer_of_view(window, cx);
+                assert!(editor.ws.execution.asked().is_some(), "the ask is made");
+            });
+            cx.run_until_parked();
+            editor.update_in(cx, |editor, window, cx| disturb(editor, window, cx));
+            cx.run_until_parked();
+            cx.executor().advance_clock(CHECK_DELAY * 2);
+            cx.run_until_parked();
+            editor.read_with(cx, |editor, _| {
+                assert!(editor.last_runs.is_empty(), "nothing ran");
+                assert!(
+                    editor.ws.execution.asked().is_none(),
+                    "and nothing is armed"
+                );
+            });
+            std::fs::remove_dir_all(&dir).ok();
+        }
+
+        #[gpui::test]
+        async fn an_ask_is_dropped_when_the_cursor_moves_away_before_the_check(
+            cx: &mut TestAppContext,
+        ) {
+            ask_then_disturb(cx, "ask-move-away", |editor, window, cx| {
+                // Away: the cursor-moved event is delivered, then the person moves back (below).
+                editor.jump_to(TWO_QUERIES.find("query all").unwrap(), window, cx);
+            })
+            .await;
+        }
+
+        #[gpui::test]
+        async fn an_ask_is_dropped_when_the_cursor_moves_away_and_the_check_finds_it_back(
+            cx: &mut TestAppContext,
+        ) {
+            let (editor, id, dir, cx) = file_tab_with_view(cx, "ask-move-and-back");
+            editor.update_in(cx, |editor, window, cx| {
+                editor
+                    .show_view(id.clone(), "named".into(), Map::new(), false, window, cx)
+                    .unwrap();
+            });
+            cx.executor().advance_clock(CHECK_DELAY * 2);
+            cx.run_until_parked();
+            let (away, back) = (
+                TWO_QUERIES.find("query all").unwrap(),
+                TWO_QUERIES.find("query named").unwrap(),
+            );
+            editor.update_in(cx, |editor, window, cx| {
+                editor.last_runs.clear();
+                editor.show_answer_of_view(window, cx);
+            });
+            cx.run_until_parked();
+            editor.update_in(cx, |editor, window, cx| editor.jump_to(away, window, cx));
+            cx.run_until_parked();
+            editor.update_in(cx, |editor, window, cx| editor.jump_to(back, window, cx));
+            cx.run_until_parked();
+            cx.executor().advance_clock(CHECK_DELAY * 2);
+            cx.run_until_parked();
+            editor.read_with(cx, |editor, _| {
+                assert!(
+                    editor.last_runs.is_empty(),
+                    "moving off the query took it back"
+                );
+                assert!(editor.ws.execution.asked().is_none());
+            });
+            std::fs::remove_dir_all(&dir).ok();
+        }
+
+        #[gpui::test]
+        async fn an_ask_is_dropped_when_the_person_types_then_undoes_before_the_check(
+            cx: &mut TestAppContext,
+        ) {
+            ask_then_disturb(cx, "ask-type-undo", |editor, window, cx| {
+                editor.set_text(&format!("{TWO_QUERIES} "), window, cx);
+                editor.set_text(TWO_QUERIES, window, cx);
+            })
+            .await;
+        }
+
+        #[gpui::test]
+        async fn an_ask_is_dropped_when_a_same_named_query_changes_before_the_check(
+            cx: &mut TestAppContext,
+        ) {
+            ask_then_disturb(cx, "ask-same-name", |editor, window, cx| {
+                let changed = TWO_QUERIES.replacen("query named", "query named ", 1);
+                editor.set_text(&changed, window, cx);
+            })
+            .await;
+        }
+
+        #[gpui::test]
+        async fn an_ask_is_dropped_when_a_parameter_is_typed_before_the_check(
+            cx: &mut TestAppContext,
+        ) {
+            ask_then_disturb(cx, "ask-param", |editor, window, cx| {
+                let input = editor.params["name"].clone();
+                input.update(cx, |input, cx| input.set_text("Paris", window, cx));
+            })
+            .await;
+        }
+
+        /// Finding 6: when the tab cannot be prepared (a value that is not its type), a view is
+        /// not saved from an answer read with other values: it says so and writes nothing.
+        #[gpui::test]
+        async fn a_tab_that_cannot_be_prepared_saves_nothing(cx: &mut TestAppContext) {
+            const COUNTED: &str =
+                "query all($n: I64) {\n  match { $p: Person }\n  return { $p.slug, $p.name }\n}\n";
+            let (editor, cx) = scratch_tab(cx, COUNTED);
+            editor.update_in(cx, |editor, window, cx| {
+                let mut three = Map::new();
+                three.insert("n".into(), json!("3"));
+                editor.fill_params(&three, window, cx);
+                editor.cursor = 0;
+                show_answer(editor, cx);
+            });
+            let id = become_saved_view(&editor, cx, "Counted");
+            let before = editor.read_with(cx, |editor, cx| saved(editor, &id, cx));
+            editor.update_in(cx, |editor, window, cx| {
+                let edited = COUNTED.replace("$p.name }", "$p.name, $p.slug as again }");
+                editor.set_text(&edited, window, cx);
+                let mut bad = Map::new();
+                bad.insert("n".into(), json!("abc"));
+                editor.fill_params(&bad, window, cx);
+                assert!(editor.prepare(false, cx).is_err(), "abc is no I64");
+                assert!(
+                    editor.answer_differs_from_tab(cx).is_some(),
+                    "so it says so"
+                );
+                editor.save_into_view(window, cx);
+                assert_eq!(saved(editor, &id, cx), before, "nothing was saved");
             });
         }
     }

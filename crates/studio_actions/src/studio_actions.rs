@@ -611,6 +611,9 @@ pub mod palette {
             NextScope: person(Window),
             /// Show the palette's previous scope.
             PreviousScope: person(Window),
+            /// Pin the highlighted graph at the top of Open a graph, or unpin it. A pin is a
+            /// place in the picker: it adds no graph and removes none.
+            TogglePinnedGraph: person(Window),
         ]
     );
 
@@ -732,7 +735,7 @@ pub mod graph {
     /// Show a set of nodes in a tree, each a row that opens to its relationships: a table's rows
     /// under its filters, read a page at a time, or the nodes listed. It stays this set, whatever
     /// the table it came from does next.
-    #[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema, Action)]
+    #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize, JsonSchema, Action)]
     #[action(namespace = studio_graph)]
     pub struct ShowSetInTree {
         /// The set in words, as its tab names it: "Person, Berlin".
@@ -755,9 +758,26 @@ pub mod graph {
         /// The row selected at opening, by id.
         #[serde(default)]
         pub select: Option<String>,
+        /// The type of the selected row, when ids of several types could be the same (spec
+        /// 061); none matches any type.
+        #[serde(default)]
+        pub select_type: Option<String>,
         /// Open as the pane's preview tab, which the next preview replaces (spec 002).
         #[serde(default)]
         pub preview: bool,
+        /// The query tab whose result this set is, by its key (spec 061): the tree and the
+        /// canvas of one result are one tab each, share one walk, and go back to that tab's
+        /// table. None for a set that is not a result.
+        #[serde(default)]
+        pub from: Option<String>,
+        /// The commit a result's rows were read at while its tab follows its branch: what
+        /// opens a row reads there, so the tree shows the answer's own snapshot.
+        #[serde(default)]
+        pub snapshot: Option<String>,
+        /// Pairs of indices into `nodes` that share a row of the result, for the canvas of the
+        /// same result.
+        #[serde(default)]
+        pub links: Vec<(usize, usize)>,
     }
     entry!(ShowSetInTree: person(Window).unbound());
 
@@ -820,7 +840,7 @@ pub mod graph {
 
     /// Draw a query result's nodes on a canvas of their own, linking the nodes of each row
     ///.
-    #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
+    #[derive(Clone, Debug, Default, PartialEq, Deserialize, JsonSchema, Action)]
     #[action(namespace = studio_graph)]
     pub struct ShowResultsOnCanvas {
         pub title: String,
@@ -832,8 +852,31 @@ pub mod graph {
         /// branch head, which the canvas follows.
         #[serde(default)]
         pub at_commit: Option<String>,
+        /// The query tab whose result this is, by its key (spec 061): the canvas and the tree
+        /// of one result share one walk, and go back to that tab's table.
+        #[serde(default)]
+        pub from: Option<String>,
+        /// The node selected at opening, as the mode it was left from had it.
+        #[serde(default)]
+        pub select: Option<crate::NodeId>,
+        /// As [`ShowSetInTree::snapshot`].
+        #[serde(default)]
+        pub snapshot: Option<String>,
     }
     entry!(ShowResultsOnCanvas: person(Window).unbound());
+
+    /// Go back to the table of a query result (spec 061): the tab that read it comes to the
+    /// front, as it was, with the node the tree or the canvas had selected selected in it.
+    /// Nothing is read again.
+    #[derive(Clone, Debug, Default, PartialEq, Deserialize, JsonSchema, Action)]
+    #[action(namespace = studio_graph)]
+    pub struct ShowResultTable {
+        /// The query tab's key.
+        pub key: String,
+        #[serde(default)]
+        pub select: Option<crate::NodeId>,
+    }
+    entry!(ShowResultTable: person(Window).unbound());
 
     /// Open a Blob value in a tab of its own, read at a commit or the branch head.
     #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
@@ -898,8 +941,21 @@ pub mod graph {
         /// Open as the pane's preview tab, which the next preview replaces.
         #[serde(default)]
         pub preview: bool,
+        /// The person asked for the answer (spec 060): the view of a read that is ready runs as
+        /// it opens. A browsing click and a restored tab never do.
+        #[serde(default)]
+        pub run: bool,
     }
     entry!(OpenSavedView: person(Window).unbound());
+
+    /// Make a view from a node type or a stored question, chosen in a search (spec 061): the
+    /// one way to start a view, from the Views list in the sidebar or the palette. The view is
+    /// named as what it shows and opens to be looked at; a question that is ready runs, since
+    /// the person chose to see it.
+    #[derive(Clone, Debug, Default, PartialEq, Deserialize, JsonSchema, Action)]
+    #[action(namespace = studio_graph)]
+    pub struct NewView;
+    entry!(NewView: person(Views).unbound());
 
     /// Put back a view that was deleted, where it was in its graph's list (spec 024). Offered
     /// by the toast a delete leaves.
@@ -1021,8 +1077,29 @@ pub mod graph {
         /// Open as the pane's preview tab, which the next preview replaces.
         #[serde(default)]
         pub preview: bool,
+        /// The person asked for the view's answer: it runs once the file is read and its query
+        /// is checked to be a read. A browsing click and a restored tab never do.
+        #[serde(default)]
+        pub run: bool,
     }
     entry!(OpenQueryFile: person(Window));
+
+    /// Open a saved view that holds the query it runs itself (spec 065) in a scratch tab with
+    /// no file. The query is read before it runs: it must be the one read it names.
+    #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
+    #[action(namespace = studio_graph)]
+    pub struct OpenScratchView {
+        /// The saved view, by its id.
+        pub id: String,
+        /// Open as the pane's preview tab, which the next preview replaces.
+        #[serde(default)]
+        pub preview: bool,
+        /// The person asked for the answer: a read that passes the check runs as it opens. A
+        /// browsing click and a restored tab never do.
+        #[serde(default)]
+        pub run: bool,
+    }
+    entry!(OpenScratchView: person(Window).unbound());
 
     /// Open a query editor that reads one commit, read-only.
     #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
@@ -1044,8 +1121,30 @@ pub mod graph {
         /// Open as the pane's preview tab, which the next preview replaces.
         #[serde(default)]
         pub preview: bool,
+        /// The person asked to see the answer (spec 060): a read that is ready, with every
+        /// value it needs, runs as it opens. Never set by a preview, a restored tab or a link.
+        /// A stored query that changes data never runs by this: it asks which branch first.
+        #[serde(default)]
+        pub run: bool,
+        /// A node whose key fills one parameter, the rest left empty (spec 060). The tab then
+        /// shows this node and no other's values.
+        #[serde(default)]
+        pub node: Option<StoredNode>,
+        /// Read at this commit instead of the branch head, as the node page it was opened
+        /// from does.
+        #[serde(default)]
+        pub at_commit: Option<String>,
     }
     entry!(OpenStoredQuery: person(Window).unbound());
+
+    /// A node, by the key a stored query's parameter takes (spec 060).
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+    pub struct StoredNode {
+        /// The parameter the node's key fills.
+        pub param: String,
+        /// The node's key: its id, for a type keyed by one `String` property.
+        pub key: String,
+    }
 
     /// Show a node's history: who changed it, when and how, newest first (spec 046).
     #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
@@ -1379,6 +1478,9 @@ pub mod node {
             PreviousInList: person(Window),
             /// Open the page of the node after this one in the list it was opened from.
             NextInList: person(Window),
+            /// List the stored queries linked to this node's type: its questions, which show
+            /// answers, and its actions, which change data and ask first.
+            ShowStoredQueries: person(Window),
         ]
     );
 }
@@ -1487,6 +1589,20 @@ pub mod query {
             PreviousProblem: person(Window),
             /// Apply the compiler's suggested fix for the problem gone to or under the cursor.
             ApplyFix: person(Window),
+            /// Open the node the selected result row names, in a page of its own.
+            OpenRowNode: person(Window),
+            /// Say which node types a stored query's result columns and parameters hold the
+            /// keys of, kept for this graph.
+            LinkNodes: person(Outside),
+            /// Put the saved view of this stored read in or out of branch review, which shows
+            /// how its answer changes between the commits reviewed.
+            ToggleReviewView: person(Views),
+            /// Show every row and every column of a stored question's answer, as the question
+            /// returns them; a saved view keeps its arrangement until it is saved again.
+            ResetArrangement: person(Window),
+            /// Show or hide the query a saved view of a file's query or a scratch query runs, to
+            /// edit it; the view opens with its answer first.
+            ToggleSource: person(Window),
         ]
     );
 }

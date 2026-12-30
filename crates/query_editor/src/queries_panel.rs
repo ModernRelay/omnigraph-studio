@@ -113,11 +113,17 @@ impl PanelRow {
                 path: Some(path.to_string_lossy().into_owned()),
                 view: None,
                 preview,
+                run: false,
             })),
-            PanelRow::Stored { name, .. } => Some(Box::new(OpenStoredQuery {
+            PanelRow::Stored { name, mutation, .. } => Some(Box::new(OpenStoredQuery {
                 name: name.clone(),
                 view: None,
                 preview,
+                // A double click or ↵ asks for the answer of a read; one click only looks, and
+                // a write never runs by being opened (spec 060).
+                run: !preview && !mutation,
+                node: None,
+                at_commit: None,
             })),
             _ => None,
         }
@@ -382,15 +388,19 @@ impl QueriesPanel {
                 description,
                 mutation,
             } => {
-                let tooltip = description.unwrap_or_else(|| format!("Run {name} on the server"));
+                // The row says what the query is in words; its technical name is in the tip.
+                let title = graph_client::api::humanize(&name);
+                let tooltip = match description {
+                    Some(description) => format!("{description} · {name}"),
+                    None => format!("Stored query {name}"),
+                };
                 let click = Rc::new(self.click(ix, cx));
                 let row = {
-                    let name = name.clone();
                     move |_: &mut Window, _: &mut App| {
                         let click = click.clone();
-                        ds::SidebarRow::new(("stored-query", ix), name.clone())
+                        ds::SidebarRow::new(("stored-query", ix), title.clone())
                             .icon(IconName::Server)
-                            .when(mutation, |row| row.end(ds::sidebar_count("writes")))
+                            .when(mutation, |row| row.end(ds::sidebar_count("changes data")))
                             .selected(selected)
                             .tip(ds::tooltip(tooltip.clone()))
                             .on_click(move |event, window, cx| click(event, window, cx))
@@ -405,6 +415,9 @@ impl QueriesPanel {
                                 name: name.clone(),
                                 view: None,
                                 preview: false,
+                                run: !mutation,
+                                node: None,
+                                at_commit: None,
                             };
                             let save = {
                                 let name = name.clone();
@@ -584,7 +597,15 @@ fn save_as_view(name: String, window: &mut Window, cx: &mut App) {
         return;
     };
     let editor = workspace.update(cx, |workspace, cx| {
-        crate::open_stored(workspace, name, None, None, None, false, window, cx)
+        crate::open_stored(
+            workspace,
+            crate::StoredOpen {
+                name,
+                ..Default::default()
+            },
+            window,
+            cx,
+        )
     });
     if let Some(editor) = editor {
         editor.update(cx, |editor, cx| editor.open_name_view(window, cx));

@@ -1,15 +1,17 @@
 //! What the editor shows after a run, as plain data: result tables, explain plans, server
 //! diagnostics mapped back into the editor's text, and the small formats they use (spec 007).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use gq_language::{ResultColumn, SchemaModel, TokenKind};
 use graph_client::api::{
     BranchMergeOutcome, ChangeOutput, CommitKind, RankOrder, RankingOutput, SearchFunction,
 };
 use serde_json::{Map, Value};
+use studio_actions::NodeId;
 use studio_actions::graph::ResultNode;
 use studio_ui::short_commit_id;
+use ui::IconName;
 
 /// A result's distinct nodes and the pairs of them that share a row.
 pub type ResultGraph = (Vec<ResultNode>, Vec<(usize, usize)>);
@@ -23,6 +25,14 @@ pub struct ResultTable {
     pub types: Vec<Option<String>>,
     /// The node type of each column that returns whole nodes.
     pub node_types: Vec<Option<String>>,
+    /// The icon each column's header shows ([`kind_icon`], else what its first value is),
+    /// worked out once with the table so a frame never scans rows for it.
+    pub icons: Vec<Option<IconName>>,
+    /// Whether each column's first value is a number: its cells are right-aligned.
+    pub numeric: Vec<bool>,
+    /// What each column holds over every cell, worked out once with the table (off the main
+    /// thread) so the arrange controls and a saved filter's check never scan rows to draw.
+    pub kinds: Vec<studio_ui::projection::Kind>,
     pub rows: Vec<Vec<Value>>,
 }
 
@@ -55,51 +65,157 @@ impl ResultTable {
                 .iter()
                 .find(|expected| expected.column == *column)
         };
-        let types = columns
+        let types: Vec<Option<String>> = columns
             .iter()
             .map(|column| described(column).map(type_label))
             .collect();
-        let node_types = columns
+        let node_types: Vec<Option<String>> = columns
             .iter()
             .map(|column| described(column).and_then(|c| c.node_type.clone()))
             .collect();
-        Self {
+        let (icons, numeric) = Self::observe(&columns, &types, &node_types, &rows);
+        let mut table = Self {
             columns,
             types,
             node_types,
+            icons,
+            numeric,
+            kinds: Vec::new(),
             rows,
-        }
+        };
+        table.kinds = (0..table.columns.len())
+            .map(|column| studio_ui::projection::scan_kind(&table, column))
+            .collect();
+        table
     }
 
-    /// The result's nodes, each once, and which of them share a row, for drawing on a canvas
-    /// (specs 006, 007). `None` when no column returns whole nodes.
-    pub fn graph(&self, schema: &SchemaModel) -> Option<ResultGraph> {
-        if self.node_types.iter().all(Option::is_none) {
+    /// Each column's header icon and whether it reads as numbers, in one pass that stops once
+    /// every column has shown a value (a column of nulls reads the rows once, here, and never
+    /// again). A compiler type decides the icon where there is one; otherwise it is what the
+    /// column's first value is: a number, a truth value or text. A column with no value, or of
+    /// whole nodes, lists or objects, has none: nothing is guessed from a column's name.
+    fn observe(
+        columns: &[String],
+        types: &[Option<String>],
+        node_types: &[Option<String>],
+        rows: &[Vec<Value>],
+    ) -> (Vec<Option<IconName>>, Vec<bool>) {
+        let mut first: Vec<Option<&Value>> = vec![None; columns.len()];
+        let mut missing = columns.len();
+        for row in rows {
+            if missing == 0 {
+                break;
+            }
+            for (slot, value) in first.iter_mut().zip(row) {
+                if slot.is_none() && !value.is_null() {
+                    *slot = Some(value);
+                    missing -= 1;
+                }
+            }
+        }
+        let icons = (0..columns.len())
+            .map(|at| match types.get(at).and_then(Option::as_deref) {
+                Some(label) => kind_icon(label, node_types.get(at).is_some_and(Option::is_some)),
+                None => first[at].and_then(observed_icon),
+            })
+            .collect();
+        let numeric = first
+            .iter()
+            .map(|v| v.is_some_and(studio_ui::is_numeric))
+            .collect();
+        (icons, numeric)
+    }
+
+    /// The icon column `column`'s header shows (see [`Self::observe`]).
+    pub fn column_icon(&self, column: usize) -> Option<IconName> {
+        self.icons.get(column).copied().flatten()
+    }
+
+    /// The node a cell holds, as (type, id, the whole node's value when the cell has it): a
+    /// column that returns whole nodes holds one by its `@id`, and a column the person linked to
+    /// a node type (spec 060) holds the key of one of that type. Nothing is read from a
+    /// column's name or a value's look: a column is a node's only by the compiler's type or by
+    /// the person's link (spec 061).
+    fn node_at<'a>(
+        &'a self,
+        value: &'a Value,
+        column: usize,
+        linked: &'a BTreeMap<usize, String>,
+    ) -> Option<(&'a str, &'a str, Option<&'a Value>)> {
+        if let Some(type_name) = self.node_types.get(column).and_then(Option::as_deref) {
+            let id = value.get("@id").and_then(Value::as_str)?;
+            return Some((type_name, id, Some(value)));
+        }
+        let type_name = linked.get(&column)?;
+        let key = value.as_str().filter(|key| !key.is_empty())?;
+        Some((type_name, key, None))
+    }
+
+    /// Whether any column holds nodes: returns whole nodes, or was linked to a node type.
+    pub fn has_node_columns(&self, linked: &BTreeMap<usize, String>) -> bool {
+        self.node_types.iter().any(Option::is_some) || !linked.is_empty()
+    }
+
+    /// The result's nodes, each once, and which of them share a row, for a tree or a canvas
+    /// (specs 006, 007, 061). `None` when no column holds nodes. A node that comes again, in
+    /// another row or another column, is the one drawn already: a duplicate key is one node.
+    pub fn graph(
+        &self,
+        schema: &SchemaModel,
+        linked: &BTreeMap<usize, String>,
+        shown_by: &BTreeMap<usize, usize>,
+    ) -> Option<ResultGraph> {
+        self.graph_of(None, schema, linked, shown_by)
+    }
+
+    /// [`Self::graph`] of the rows `only` names, in that order (spec 063: the rows a view's
+    /// filters keep seed its tree and canvas), whatever columns are hidden: a hidden key still
+    /// names its node.
+    pub fn graph_of(
+        &self,
+        only: Option<&[usize]>,
+        schema: &SchemaModel,
+        linked: &BTreeMap<usize, String>,
+        shown_by: &BTreeMap<usize, usize>,
+    ) -> Option<ResultGraph> {
+        if !self.has_node_columns(linked) {
             return None;
         }
+        let rows: Box<dyn Iterator<Item = &Vec<Value>>> = match only {
+            Some(only) => Box::new(only.iter().filter_map(|row| self.rows.get(*row))),
+            None => Box::new(self.rows.iter()),
+        };
         let mut nodes: Vec<ResultNode> = Vec::new();
         let mut index: HashMap<(String, String), usize> = HashMap::new();
         let mut links: Vec<(usize, usize)> = Vec::new();
-        let mut linked: HashSet<(usize, usize)> = HashSet::new();
-        for row in &self.rows {
+        let mut linked_pairs: HashSet<(usize, usize)> = HashSet::new();
+        for row in rows {
             let mut previous: Option<usize> = None;
-            for (value, node_type) in row.iter().zip(&self.node_types) {
-                let (Some(type_name), Some(id)) =
-                    (node_type, value.get("@id").and_then(Value::as_str))
-                else {
+            for (column, value) in row.iter().enumerate() {
+                let Some((type_name, id, whole)) = self.node_at(value, column, linked) else {
                     continue;
                 };
-                let key = (type_name.clone(), id.to_owned());
+                let key = (type_name.to_owned(), id.to_owned());
                 let at = *index.entry(key).or_insert_with(|| {
-                    let label = schema
-                        .node(type_name)
-                        .and_then(|node| node.label_property())
-                        .and_then(|label| value.get(label))
+                    // A whole node names itself by its type's label property. A key the person
+                    // linked is named by the display column they chose for it, from this row,
+                    // which the result already holds: nothing is read, and nothing is guessed
+                    // from a column's name.
+                    let by_type = whole
+                        .zip(
+                            schema
+                                .node(type_name)
+                                .and_then(|node| node.label_property()),
+                        )
+                        .and_then(|(value, label)| value.get(label));
+                    let by_column = || shown_by.get(&column).and_then(|shown| row.get(*shown));
+                    let label = by_type
+                        .or_else(by_column)
                         .and_then(Value::as_str)
-                        .filter(|label| *label != id)
+                        .filter(|label| !label.is_empty() && *label != id)
                         .map(str::to_owned);
                     nodes.push(ResultNode {
-                        type_name: type_name.clone(),
+                        type_name: type_name.to_owned(),
                         id: id.to_owned(),
                         label,
                     });
@@ -107,7 +223,7 @@ impl ResultTable {
                 });
                 if let Some(previous) = previous
                     && previous != at
-                    && linked.insert((previous, at))
+                    && linked_pairs.insert((previous, at))
                 {
                     links.push((previous, at));
                 }
@@ -115,6 +231,62 @@ impl ResultTable {
             }
         }
         Some((nodes, links))
+    }
+
+    /// The node a row stands for: the one in `column` when it holds one, else the row's first.
+    pub fn node_of_row(
+        &self,
+        row: usize,
+        column: Option<usize>,
+        linked: &BTreeMap<usize, String>,
+    ) -> Option<NodeId> {
+        let values = self.rows.get(row)?;
+        let at = |column: usize| {
+            let (type_name, id, _) = self.node_at(values.get(column)?, column, linked)?;
+            Some(NodeId {
+                type_name: type_name.to_owned(),
+                id: id.to_owned(),
+            })
+        };
+        column
+            .and_then(at)
+            .or_else(|| (0..values.len()).find_map(at))
+    }
+
+    /// Where a node first stands in the rows: its row, and the column that holds it.
+    #[cfg(test)]
+    pub fn find_node(
+        &self,
+        node: &NodeId,
+        linked: &BTreeMap<usize, String>,
+    ) -> Option<(usize, usize)> {
+        self.find_node_in(node, linked, |_| true, |_| true)
+    }
+
+    /// [`Self::find_node`] among the rows `row_shown` and the columns `column_shown` accept
+    /// (spec 063): a node held only by a row filtered out, or a column hidden, is not where the
+    /// person can see it.
+    pub fn find_node_in(
+        &self,
+        node: &NodeId,
+        linked: &BTreeMap<usize, String>,
+        row_shown: impl Fn(usize) -> bool,
+        column_shown: impl Fn(usize) -> bool,
+    ) -> Option<(usize, usize)> {
+        self.rows
+            .iter()
+            .enumerate()
+            .filter(|(row, _)| row_shown(*row))
+            .find_map(|(row, values)| {
+                values
+                    .iter()
+                    .enumerate()
+                    .filter(|(column, _)| column_shown(*column))
+                    .find_map(|(column, value)| {
+                        let (type_name, id, _) = self.node_at(value, column, linked)?;
+                        (type_name == node.type_name && id == node.id).then_some((row, column))
+                    })
+            })
     }
 
     /// One row as a JSON object, for copying.
@@ -134,7 +306,11 @@ impl ResultTable {
     /// screen.
     pub fn column_width(&self, column: usize) -> f32 {
         let ty = self.types.get(column).and_then(Option::as_deref);
-        let header = header_text_width(&self.columns[column], ty);
+        let header = header_text_width(
+            &self.columns[column],
+            ty,
+            self.column_icon(column).is_some(),
+        );
         let values = self
             .rows
             .iter()
@@ -144,6 +320,31 @@ impl ResultTable {
             .unwrap_or(0) as f32
             * CHAR;
         (header.max(values) + PADDING).clamp(MIN_WIDTH, MAX_WIDTH)
+    }
+}
+
+impl studio_ui::projection::Cells for ResultTable {
+    fn row_count(&self) -> usize {
+        self.rows.len()
+    }
+
+    fn column_names(&self) -> &[String] {
+        &self.columns
+    }
+
+    fn cell(&self, row: usize, column: usize) -> &Value {
+        static NULL: Value = Value::Null;
+        self.rows
+            .get(row)
+            .and_then(|row| row.get(column))
+            .unwrap_or(&NULL)
+    }
+
+    fn kind(&self, column: usize) -> studio_ui::projection::Kind {
+        self.kinds
+            .get(column)
+            .copied()
+            .unwrap_or_else(|| studio_ui::projection::scan_kind(self, column))
     }
 }
 
@@ -159,12 +360,19 @@ const MAX_WIDTH: f32 = 360.;
 /// A column's width for its header alone: the title, then its type beside it in smaller text,
 /// within the bounds every column keeps. The columns a query will return are this wide before
 /// it runs, so a run whose values fit leaves them as they were.
-pub fn header_width(title: &str, ty: Option<&str>) -> f32 {
-    (header_text_width(title, ty) + PADDING).clamp(MIN_WIDTH, MAX_WIDTH)
+/// `icon` says the header leads with a kind icon, which takes its own room and the gap after it
+/// ([`studio_ui::ds::HEADER_ICON_WIDTH`]) as the header cell lays it out.
+pub fn header_width(title: &str, ty: Option<&str>, icon: bool) -> f32 {
+    (header_text_width(title, ty, icon) + PADDING).clamp(MIN_WIDTH, MAX_WIDTH)
 }
 
-fn header_text_width(title: &str, ty: Option<&str>) -> f32 {
-    let title = title.chars().count() as f32 * CHAR;
+fn header_text_width(title: &str, ty: Option<&str>, icon: bool) -> f32 {
+    let lead = if icon {
+        studio_ui::ds::HEADER_ICON_WIDTH
+    } else {
+        0.
+    };
+    let title = lead + title.chars().count() as f32 * CHAR;
     match ty {
         Some(ty) => title + GAP + ty.chars().count() as f32 * TYPE_CHAR,
         None => title,
@@ -177,6 +385,45 @@ pub fn type_label(column: &ResultColumn) -> String {
         format!("{}?", column.kind)
     } else {
         column.kind.clone()
+    }
+}
+
+/// The icon of a type as the compiler writes it (`Int?`, `[Date]`, `Vector(3)`): the kind's
+/// [`scalar_icon`](studio_workspace::scalar_icon), the one a property of it shows in the type
+/// table. `None`
+/// for a whole node (`node`), whose type is a node type's name.
+pub fn kind_icon(label: &str, node: bool) -> Option<IconName> {
+    if node {
+        return None;
+    }
+    let kind = label.trim_end_matches('?');
+    let kind = kind
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(kind);
+    use gq_language::ScalarKind;
+    let scalar = match kind {
+        "String" => ScalarKind::Text,
+        "Bool" => ScalarKind::Bool,
+        "Int" | "BigInt" => ScalarKind::Integer,
+        "Float" => ScalarKind::Float,
+        "Date" => ScalarKind::Date,
+        "DateTime" => ScalarKind::DateTime,
+        "Blob" => ScalarKind::Blob,
+        _ if kind.starts_with("Vector") => ScalarKind::Vector,
+        _ => return None,
+    };
+    Some(studio_workspace::scalar_icon(scalar))
+}
+
+/// The icon for a value the answer holds, where its JSON kind says what the column is.
+fn observed_icon(value: &Value) -> Option<IconName> {
+    use gq_language::ScalarKind;
+    match value {
+        Value::Number(_) => Some(studio_workspace::scalar_icon(ScalarKind::Integer)),
+        Value::Bool(_) => Some(studio_workspace::scalar_icon(ScalarKind::Bool)),
+        Value::String(_) => Some(studio_workspace::scalar_icon(ScalarKind::Text)),
+        _ => None,
     }
 }
 
@@ -951,6 +1198,149 @@ mod tests {
 
     use super::*;
 
+    /// A header that leads with a kind icon is as wider as the icon and its gap
+    /// (`ds::HEADER_ICON_WIDTH`), whether the table is empty and typed (`header_width`) or holds
+    /// rows (`column_width`), so the title is not cut by what the icon takes. The bounds every
+    /// column keeps still hold, and a long name still gives way at the maximum.
+    #[test]
+    fn a_header_reserves_the_room_of_its_icon() {
+        let icon = studio_ui::ds::HEADER_ICON_WIDTH;
+        let with = header_width("priority", Some("Int?"), true);
+        let without = header_width("priority", Some("Int?"), false);
+        assert!((with - without - icon).abs() < 0.001);
+        // Typed and empty, then populated with the same header: one width.
+        let column = ResultColumn {
+            name: "priority".into(),
+            column: "priority".into(),
+            kind: "Int".into(),
+            nullable: true,
+            node_type: None,
+        };
+        let typed = ResultTable::new(
+            vec!["priority".into()],
+            json!([{"priority": 3}]),
+            Some(&[column]),
+        );
+        assert_eq!(typed.column_icon(0), Some(IconName::Hash));
+        assert_eq!(typed.column_width(0), with);
+        // A short name stays at the minimum, a long one at the maximum, icon or not.
+        assert_eq!(header_width("a", None, true), MIN_WIDTH);
+        let long = "x".repeat(80);
+        assert_eq!(header_width(&long, Some("String"), true), MAX_WIDTH);
+        let table = ResultTable::new(vec![long.clone()], json!([{ long.clone(): "v" }]), None);
+        assert_eq!(table.column_width(0), MAX_WIDTH);
+        // The column's own title fits whenever the width is not capped: the name, the icon, the
+        // gap and both insets.
+        let natural = header_width("owner_name", None, true);
+        assert!(natural >= 10. * CHAR + icon + PADDING);
+    }
+
+    /// Icons and right alignment come from one pass at the table's making, which reads no more
+    /// rows than it takes for every column to show a value, so drawing a frame scans nothing.
+    #[test]
+    fn icons_and_alignment_are_observed_once_with_the_table() {
+        let table = ResultTable::new(
+            vec!["n".into(), "gap".into(), "late".into()],
+            json!([
+                {"n": 1, "gap": null, "late": null},
+                {"n": 2, "gap": null, "late": "x"},
+                {"n": 3, "gap": null, "late": "y"},
+            ]),
+            None,
+        );
+        assert_eq!(table.numeric, [true, false, false]);
+        assert_eq!(
+            table.icons,
+            [Some(IconName::Hash), None, Some(IconName::CaseSensitive)]
+        );
+        // Reading the icon later is a lookup.
+        assert_eq!(table.column_icon(2), table.icons[2]);
+    }
+
+    /// A result column's header shows the icon the type table shows for a property of the
+    /// same kind (spec 062): the two tables are one design, so the mapping may not drift.
+    #[test]
+    fn a_result_columns_icon_is_its_propertys_icon() {
+        use gq_language::{Property, ScalarKind};
+        for (label, kind) in [
+            ("String", ScalarKind::Text),
+            ("Bool?", ScalarKind::Bool),
+            ("Int", ScalarKind::Integer),
+            ("BigInt?", ScalarKind::Integer),
+            ("Float", ScalarKind::Float),
+            ("Date", ScalarKind::Date),
+            ("DateTime?", ScalarKind::DateTime),
+            ("Blob", ScalarKind::Blob),
+            ("Vector(3)", ScalarKind::Vector),
+        ] {
+            let property = Property {
+                name: "p".into(),
+                kind,
+                base_type: label.into(),
+                nullable: label.ends_with('?'),
+                list: false,
+                enum_values: None,
+                is_key: false,
+                full_text: false,
+            };
+            assert_eq!(
+                kind_icon(label, false),
+                Some(studio_workspace::property_icon(&property)),
+                "{label}"
+            );
+        }
+        // A list is shown by its items' kind, as a list property is; a whole node has none.
+        assert_eq!(kind_icon("[Date]", false), Some(IconName::Clock));
+        assert_eq!(kind_icon("Person", true), None);
+        assert_eq!(kind_icon("Object", false), None);
+    }
+
+    /// Without the compiler's type, the icon comes from the first value the answer holds:
+    /// a number, a truth value or text. A column of nulls, lists or objects shows none, and
+    /// nothing is read from a column's name.
+    #[test]
+    fn a_column_without_a_type_is_iconed_by_its_first_value() {
+        let table = ResultTable::new(
+            vec![
+                "priority".into(),
+                "done".into(),
+                "title".into(),
+                "empty".into(),
+                "tags".into(),
+            ],
+            json!([
+                {"priority": null, "done": true, "title": "a", "tags": ["x"]},
+                {"priority": 3, "done": false, "title": "b", "tags": ["y"]},
+            ]),
+            None,
+        );
+        let icons: Vec<_> = (0..5).map(|i| table.column_icon(i)).collect();
+        assert_eq!(
+            icons,
+            [
+                Some(IconName::Hash),
+                Some(IconName::Check),
+                Some(IconName::CaseSensitive),
+                None,
+                None
+            ]
+        );
+    }
+
+    /// The compiler's type wins over what the first value looks like.
+    #[test]
+    fn a_known_type_gives_the_icon_before_the_values_do() {
+        let int = ResultColumn {
+            name: "d".into(),
+            column: "d".into(),
+            kind: "Date".into(),
+            nullable: true,
+            node_type: None,
+        };
+        let table = ResultTable::new(vec!["d".into()], json!([{"d": "2026-01-02"}]), Some(&[int]));
+        assert_eq!(table.column_icon(0), Some(IconName::Clock));
+    }
+
     /// A column the compiler described, named `column` in the server's answer.
     fn column(column: &str, kind: &str, nullable: bool) -> ResultColumn {
         ResultColumn {
@@ -975,13 +1365,177 @@ mod tests {
             {"p": {"@id": "p1", "name": "Ada"}, "c": {"@id": "c1", "name": "Acme"}}
         ]);
         let table = ResultTable::new(vec!["p".into(), "c".into()], rows, Some(&[person, company]));
-        let (nodes, links) = table.graph(&schema).unwrap();
+        let (nodes, links) = table
+            .graph(&schema, &BTreeMap::new(), &BTreeMap::new())
+            .unwrap();
         let ids: Vec<&str> = nodes.iter().map(|n| n.id.as_str()).collect();
         assert_eq!(ids, ["p1", "c1", "p2"]);
         assert_eq!(nodes[0].label.as_deref(), Some("Ada"));
         assert_eq!(links, [(0, 1), (2, 1)]);
         let plain = ResultTable::new(vec!["n".into()], serde_json::json!([{"n": 1}]), None);
-        assert!(plain.graph(&schema).is_none());
+        assert!(
+            plain
+                .graph(&schema, &BTreeMap::new(), &BTreeMap::new())
+                .is_none()
+        );
+    }
+
+    /// The nodes of a stored read are named by the columns the person linked, never by what a
+    /// column or a value looks like (spec 061): a key column, aliased or not, holds nodes of the
+    /// type it was linked to; a key that comes again is the node already there; an empty or
+    /// missing key is no node; the same columns unlinked name none.
+    #[test]
+    fn linked_key_columns_name_the_nodes_of_a_result() {
+        let schema = SchemaModel::parse(include_str!("../../../dev/cluster/knowledge.pg")).unwrap();
+        let rows = serde_json::json!([
+            {"person": "ada", "firm": "acme", "n": 1},
+            {"person": "bob", "firm": "acme", "n": 2},
+            {"person": "ada", "firm": "acme", "n": 3},
+            {"person": "", "firm": null, "n": 4},
+            {"person": "cy", "n": 5}
+        ]);
+        let table = ResultTable::new(
+            vec!["person".into(), "firm".into(), "n".into()],
+            rows,
+            Some(&[
+                column("person", "String", false),
+                column("firm", "String", true),
+                column("n", "I32", false),
+            ]),
+        );
+        // Nothing linked: no column holds a node, whatever it is called.
+        assert!(
+            table
+                .graph(&schema, &BTreeMap::new(), &BTreeMap::new())
+                .is_none()
+        );
+        assert!(!table.has_node_columns(&BTreeMap::new()));
+        let linked = BTreeMap::from([(0, "Person".to_owned()), (1, "Company".to_owned())]);
+        let (nodes, links) = table.graph(&schema, &linked, &BTreeMap::new()).unwrap();
+        let named: Vec<(&str, &str)> = nodes
+            .iter()
+            .map(|n| (n.type_name.as_str(), n.id.as_str()))
+            .collect();
+        assert_eq!(
+            named,
+            [
+                ("Person", "ada"),
+                ("Company", "acme"),
+                ("Person", "bob"),
+                ("Person", "cy")
+            ],
+            "each once, in the order the rows first name them; empty and missing keys are none"
+        );
+        // Those that share a row are joined, once however many rows say so.
+        assert_eq!(links, [(0, 1), (2, 1)]);
+        // The row's node: the cell's own, else the row's first.
+        assert_eq!(
+            table.node_of_row(1, Some(1), &linked).map(|n| n.id),
+            Some("acme".into())
+        );
+        assert_eq!(
+            table.node_of_row(1, Some(2), &linked).map(|n| n.id),
+            Some("bob".into())
+        );
+        assert_eq!(
+            table.node_of_row(3, None, &linked),
+            None,
+            "a row with no key"
+        );
+        // Going back to the table finds where a node stands.
+        let cy = NodeId {
+            type_name: "Person".into(),
+            id: "cy".into(),
+        };
+        assert_eq!(table.find_node(&cy, &linked), Some((4, 0)));
+        let missing = NodeId {
+            type_name: "Person".into(),
+            id: "zed".into(),
+        };
+        assert_eq!(table.find_node(&missing, &linked), None);
+    }
+
+    /// A linked key is named by the display column the person chose for it, from the rows the
+    /// result already holds (spec 061): the first non-empty text of the node's first row; the
+    /// key itself when there is none, or the text is the key. A whole node keeps its own name,
+    /// which a display column does not replace. Nothing is read, and no column is chosen by its
+    /// name.
+    #[test]
+    fn a_chosen_column_names_a_linked_key_and_the_key_is_the_fallback() {
+        let schema = SchemaModel::parse(include_str!("../../../dev/cluster/knowledge.pg")).unwrap();
+        let mut whole = column("w", "Object", false);
+        whole.node_type = Some("Person".into());
+        let rows = serde_json::json!([
+            {"k": "t-1", "title": "Fix the timeout", "w": {"@id": "ada", "name": "Ada"}},
+            {"k": "t-2", "title": "", "w": {"@id": "ada", "name": "Ada"}},
+            {"k": "t-3", "title": "t-3", "w": {"@id": "bob", "name": "Bob"}},
+            {"k": "t-1", "title": "A later name", "w": {"@id": "ada", "name": "Ada"}},
+            {"k": "t-4", "w": {"@id": "cy", "name": "Cy"}}
+        ]);
+        let table = ResultTable::new(
+            vec!["k".into(), "title".into(), "w".into()],
+            rows,
+            Some(&[
+                column("k", "String", false),
+                column("title", "String", true),
+                whole,
+            ]),
+        );
+        let linked = BTreeMap::from([(0, "Company".to_owned())]);
+        // Chosen: column 1 names the nodes of column 0 (a Company here is only a type name).
+        let (nodes, _) = table
+            .graph(&schema, &linked, &BTreeMap::from([(0, 1)]))
+            .unwrap();
+        let label = |id: &str| nodes.iter().find(|n| n.id == id).unwrap().label.clone();
+        assert_eq!(
+            label("t-1").as_deref(),
+            Some("Fix the timeout"),
+            "the first row names it"
+        );
+        assert_eq!(
+            label("t-2"),
+            None,
+            "an empty text is no name: the key shows"
+        );
+        assert_eq!(label("t-3"), None, "a text that is the key adds nothing");
+        assert_eq!(label("t-4"), None, "a missing cell is none");
+        assert_eq!(
+            label("ada").as_deref(),
+            Some("Ada"),
+            "a whole node's own name stays"
+        );
+        // Not chosen: every linked key shows as itself.
+        let (plain, _) = table.graph(&schema, &linked, &BTreeMap::new()).unwrap();
+        assert!(
+            plain
+                .iter()
+                .filter(|n| n.type_name == "Company")
+                .all(|n| n.label.is_none())
+        );
+    }
+
+    /// A column that returns whole nodes holds them by the compiler's type, and a link does not
+    /// override it: the same node reached by a linked key and by a whole-node column is one.
+    #[test]
+    fn a_whole_node_column_and_a_linked_key_are_one_node() {
+        let schema = SchemaModel::parse(include_str!("../../../dev/cluster/knowledge.pg")).unwrap();
+        let mut whole = column("p", "Object", false);
+        whole.node_type = Some("Person".into());
+        let rows = serde_json::json!([{"p": {"@id": "ada", "name": "Ada"}, "key": "ada"}]);
+        let table = ResultTable::new(
+            vec!["p".into(), "key".into()],
+            rows,
+            Some(&[whole, column("key", "String", false)]),
+        );
+        let linked = BTreeMap::from([(1, "Person".to_owned())]);
+        let (nodes, links) = table.graph(&schema, &linked, &BTreeMap::new()).unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(
+            nodes[0].label.as_deref(),
+            Some("Ada"),
+            "the whole node names it"
+        );
+        assert!(links.is_empty());
     }
 
     /// The compiler names a column as the server does (`gq_language::check`), so types are
@@ -1023,7 +1577,10 @@ mod tests {
         // never cut.
         let mut counted = ResultTable::new(vec!["friends".into()], json!([{"friends": 1}]), None);
         counted.types = vec![Some("BigInt?".into())];
-        assert!(counted.column_width(0) >= 7. * 7.5 + 6. + 7. * 6.6 + 24.);
+        assert!(
+            counted.column_width(0)
+                >= 7. * 7.5 + studio_ui::ds::HEADER_ICON_WIDTH + 6. + 7. * 6.6 + 24.
+        );
     }
 
     #[test]

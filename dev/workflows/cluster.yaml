@@ -1,0 +1,14 @@
+version: 1
+metadata:
+  name: studio-workflows
+graphs:
+  tasks:
+    schema: tasks.pg
+    queries: queries/
+policies:
+  graph-access:
+    file: graph.policy.yaml
+    applies_to: [tasks]
+  server-access:
+    file: server.policy.yaml
+    applies_to: [cluster]
