@@ -1504,9 +1504,12 @@ impl Connection {
             && !failed.not_admitted
             && failed.token_serial != self.client.current_token_serial()
         {
-            // The list was refused before renewal. Probe with the replacement already held.
-            self.token_fresh = true;
-            self.connect(cx);
+            // Only probe with an actual replacement. A cleared token has
+            // its own connection state and no request to send.
+            if self.has_token() {
+                self.token_fresh = true;
+                self.connect(cx);
+            }
             return;
         }
         // What the server serves decides how its refusal reads, so it is kept first.
@@ -3726,6 +3729,19 @@ mod tests {
         connection.read_with(cx, |connection, _| {
             assert_eq!(connection.state, ConnectionState::Ready)
         });
+
+        sent.lock().unwrap().clear();
+        connection.update(cx, |connection, cx| {
+            let failed = Failed {
+                token_serial: connection.client.current_token_serial(),
+                ..ConnectionState::Unauthorized.into()
+            };
+            connection.client.set_token(None);
+            connection.refused(failed, cx);
+        });
+        cx.run_until_parked();
+        assert!(sent.lock().unwrap().is_empty(), "no anonymous probe");
+        assert_eq!(source.asked.load(Ordering::SeqCst), 1);
     }
 
     /// A request's 401 beside an ask after a refusal already out (a probe's) asks nothing more:
