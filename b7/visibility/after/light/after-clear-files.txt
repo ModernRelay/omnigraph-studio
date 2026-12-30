@@ -1,0 +1,4 @@
+./graph-picker.json
+./graphs.json
+./queries/server_http_~~127.0.0.1_8787~notes/keep.gq
+./settings.json
