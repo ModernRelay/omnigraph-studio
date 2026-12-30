@@ -16,7 +16,7 @@ use std::collections::HashSet;
 
 use command_palette::{graph_prefs, organizations, place_of_connection, place_words, waitlist};
 use control_client::ClusterView;
-use editor::Editor;
+use editor::{Editor, EditorEvent};
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Entity, EntityId, Focusable as _, SharedString,
     Subscription, Task, Window,
@@ -31,6 +31,19 @@ use studio_actions::workspace::OpenListedGraph;
 use studio_ui::ds::{self, Dotted as _, Tipped as _, space};
 use studio_workspace::open_failure::{self, Offer, OpenFailure};
 use ui::prelude::*;
+
+/// Sources beyond which a filter is offered: a short list needs none.
+const FILTER_FROM: usize = 8;
+
+/// Whether `haystack` holds every word of `query`, ignoring case: the filter's one rule. An
+/// empty query holds everything.
+pub(crate) fn matches_filter(query: &str, haystack: &str) -> bool {
+    let haystack = haystack.to_lowercase();
+    query
+        .to_lowercase()
+        .split_whitespace()
+        .all(|word| haystack.contains(word))
+}
 
 /// The most graph chips a source shows before "Show all": every list is bounded (constitution IX).
 const GRAPHS_SHOWN: usize = 8;
@@ -151,6 +164,9 @@ pub(crate) fn served(connection: &Connection) -> Served {
 pub(crate) struct ConnectionsPage {
     /// The address to look up.
     address: Entity<Editor>,
+    /// Narrows the sources shown by name, address, origin, organization or cluster. It only
+    /// changes what is drawn: no source, connection or setting changes with it.
+    filter: Entity<Editor>,
     /// A token, or a graph's ID, being typed for a source, by the source's key and what for.
     fields: Vec<(String, Entity<Editor>)>,
     /// A lookup under way.
@@ -179,8 +195,19 @@ impl ConnectionsPage {
             );
             editor
         });
+        let filter = cx.new(|cx| {
+            let mut editor = Editor::single_line(window, cx);
+            editor.set_placeholder_text("Filter sources by name, address or origin…", window, cx);
+            editor
+        });
+        let subscription = cx.subscribe(&filter, |_, _, event: &EditorEvent, cx| {
+            if let EditorEvent::BufferEdited = event {
+                cx.notify();
+            }
+        });
         let mut this = Self {
             address,
+            filter,
             fields: Vec::new(),
             probing: None,
             said: None,
@@ -188,7 +215,7 @@ impl ConnectionsPage {
             all_graphs: HashSet::new(),
             followed: HashSet::new(),
             asking: None,
-            _subscriptions: Vec::new(),
+            _subscriptions: vec![subscription],
         };
         if let Some(registry) = ConnectionRegistry::try_global(cx) {
             this._subscriptions
@@ -511,8 +538,10 @@ struct Block {
     fields: Vec<AnyElement>,
     /// Buttons and the controls that act on the source.
     actions: Vec<AnyElement>,
-    /// Sources inside it: a control plane's clusters.
-    inside: Vec<AnyElement>,
+    /// Sources inside it: a control plane's clusters, each with the words the filter reads.
+    inside: Vec<(String, AnyElement)>,
+    /// The words the filter reads: name, origin, address.
+    haystack: String,
     /// Whether a link asked for this one.
     asked: bool,
 }
@@ -530,6 +559,7 @@ impl Block {
             fields: Vec::new(),
             actions: Vec::new(),
             inside: Vec::new(),
+            haystack: String::new(),
             asked: false,
         }
     }
@@ -603,16 +633,21 @@ impl Block {
             )
             .when(!self.inside.is_empty(), |row| {
                 let last = self.inside.len();
-                row.child(v_flex().w_full().min_w_0().pl(px(space::XXL)).children(
-                    self.inside.into_iter().enumerate().map(|(index, inside)| {
-                        let inside = v_flex().w_full().child(inside);
-                        if index + 1 < last {
-                            inside.border_b_1().dotted(cx).into_any_element()
-                        } else {
-                            inside.into_any_element()
-                        }
-                    }),
-                ))
+                row.child(
+                    v_flex().w_full().min_w_0().pl(px(space::XXL)).children(
+                        self.inside
+                            .into_iter()
+                            .enumerate()
+                            .map(|(index, (_, inside))| {
+                                let inside = v_flex().w_full().child(inside);
+                                if index + 1 < last {
+                                    inside.border_b_1().dotted(cx).into_any_element()
+                                } else {
+                                    inside.into_any_element()
+                                }
+                            }),
+                    ),
+                )
             })
             .into_any_element()
     }
@@ -634,8 +669,11 @@ impl Render for ConnectionsPage {
         // Cluster connections a control plane's list names are drawn inside its row; the rest are
         // servers in their own right.
         let mut inside_a_plane: HashSet<EntityId> = HashSet::new();
+        let mut total = 0;
         for plane in &planes {
-            blocks.push(self.plane_block(plane, &mut inside_a_plane, window, cx));
+            let (block, held) = self.plane_block(plane, &mut inside_a_plane, window, cx);
+            total += held;
+            blocks.extend(block);
         }
         let mut servers: Vec<(String, Entity<Connection>)> = connections
             .iter()
@@ -649,10 +687,22 @@ impl Render for ConnectionsPage {
             .collect();
         servers.sort_by(|a, b| a.0.cmp(&b.0));
         for (_, connection) in servers {
-            blocks.push(self.server_block(&connection, window, cx));
+            total += 1;
+            blocks.extend(self.server_block(&connection, window, cx));
         }
         let count = blocks.len();
-        let list = if blocks.is_empty() {
+        let query = self.filter.read(cx).text(cx);
+        let filtering = !query.trim().is_empty();
+        let list = if blocks.is_empty() && filtering {
+            ds::card(cx)
+                .px(px(space::XL))
+                .py(px(space::LG))
+                .child(ds::text::muted(format!(
+                    "No source matches “{}”.",
+                    query.trim()
+                )))
+                .into_any_element()
+        } else if blocks.is_empty() {
             ds::card(cx)
                 .px(px(space::XL))
                 .py(px(space::LG))
@@ -712,6 +762,9 @@ impl Render for ConnectionsPage {
                 v_flex()
                     .gap(px(space::SM))
                     .child(ds::text::body("Sources"))
+                    .when(total > FILTER_FROM || filtering, |col| {
+                        col.child(self.filter_row(total, filtering, cx))
+                    })
                     .child(list),
             )
             .child(
@@ -737,6 +790,49 @@ impl Render for ConnectionsPage {
 }
 
 impl ConnectionsPage {
+    /// The filter for a long list of sources: its own field, apart from the address to look up,
+    /// with how many sources it leaves in view, and Clear (Esc in the field does the same).
+    fn filter_row(&self, total: usize, filtering: bool, cx: &mut Context<Self>) -> AnyElement {
+        h_flex()
+            .w_full()
+            .min_w_0()
+            .flex_wrap()
+            .gap(px(space::SM))
+            .items_center()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(ds::size::FIELD * 0.7))
+                    .debug_selector(|| "source-filter".into())
+                    .child(
+                        ds::search_field(self.filter.clone(), cx)
+                            .key_context("SettingsField")
+                            .on_action(cx.listener(|this, _: &menu::Cancel, window, cx| {
+                                this.clear_filter(window, cx)
+                            })),
+                    ),
+            )
+            .when(filtering, |row| {
+                row.child(
+                    div().debug_selector(|| "source-filter-clear".into()).child(
+                        ds::button("clear-source-filter", "Clear")
+                            .style(ButtonStyle::Subtle)
+                            .tip(ds::tooltip("Show every source again · Esc"))
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.clear_filter(window, cx)),
+                            ),
+                    ),
+                )
+            })
+            .child(ds::text::meta(format!("{total} sources")))
+            .into_any_element()
+    }
+
+    fn clear_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.filter
+            .update(cx, |filter, cx| filter.set_text("", window, cx));
+    }
+
     /// The row for a control plane: its sign-in, and when signed in its organizations' clusters.
     fn plane_block(
         &mut self,
@@ -744,7 +840,7 @@ impl ConnectionsPage {
         inside_a_plane: &mut HashSet<EntityId>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> (Option<AnyElement>, usize) {
         let (key, name, route, standing, signed) = {
             let p = plane.read(cx);
             (
@@ -762,10 +858,24 @@ impl ConnectionsPage {
         let (account, control) = crate::cloud_settings::account(plane, cx);
         block.notes.push(ds::text::meta(account).into_any_element());
         block.actions.push(control);
+        block.haystack = format!("{} {}", block.title, block.origin);
         if signed {
             self.plane_clusters(plane, &mut block, inside_a_plane, window, cx);
         }
-        block.draw(false, cx)
+        let total = 1 + block.inside.len();
+        // A control plane that matches shows all its clusters; one that does not shows the
+        // clusters that do, under it, so a match keeps its parent and nothing is hidden by
+        // accident.
+        let query = self.filter.read(cx).text(cx);
+        if !matches_filter(&query, &block.haystack) {
+            block
+                .inside
+                .retain(|(held, _)| matches_filter(&query, held));
+            if block.inside.is_empty() {
+                return (None, total);
+            }
+        }
+        (Some(block.draw(false, cx)), total)
     }
 
     /// A signed-in control plane's organizations and their clusters, inside its row.
@@ -870,7 +980,8 @@ impl ConnectionsPage {
                     ds::command_field("create-cluster", organizations::create_command(), cx)
                         .into_any_element(),
                 );
-                block.inside.push(empty.draw(true, cx));
+                let words = format!("{organization_name} no clusters");
+                block.inside.push((words, empty.draw(true, cx)));
             }
             for cluster in clusters {
                 let shown = organizations::cluster_row(&cluster, &managed, &route, &id);
@@ -956,7 +1067,15 @@ impl ConnectionsPage {
                             })),
                     ));
                 }
-                block.inside.push(inner.draw(true, cx));
+                let words = format!(
+                    "{} {} {} {} {}",
+                    cluster.name,
+                    inner.origin,
+                    cluster.data_endpoint.as_deref().unwrap_or_default(),
+                    cluster.cluster_id,
+                    plane_name
+                );
+                block.inside.push((words, inner.draw(true, cx)));
             }
             if purged > 0 {
                 block.notes.push(note(organizations::purged_note(purged)));
@@ -970,7 +1089,7 @@ impl ConnectionsPage {
         connection: &Entity<Connection>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> Option<AnyElement> {
         let registry = ConnectionRegistry::global(cx);
         let (name, url, source, origin, plane) = {
             let registry = registry.read(cx);
@@ -999,8 +1118,12 @@ impl ConnectionsPage {
             origin_words(source, &origin, &url, plane.as_deref()),
             graph_list::server_name(&url)
         );
+        block.haystack = format!("{} {} {url}", block.title, block.origin);
+        if !matches_filter(&self.filter.read(cx).text(cx), &block.haystack) {
+            return None;
+        }
         self.connection_parts(&key, connection, &mut block, window, cx);
-        block.draw(false, cx)
+        Some(block.draw(false, cx))
     }
 
     /// What a connection adds to its row: its standing, what it needs and the fix for it, the
@@ -1823,5 +1946,138 @@ mod tests {
         let held = registry.read_with(cx, |registry, _| registry.connections.len());
         assert_eq!(held, 1, "the cluster's connection is held now");
         assert!(drawn(&format!("source-{cluster}"), cx));
+    }
+
+    /// The filter's rule: every word, any case, anywhere in the name, address or origin.
+    #[test]
+    fn the_filter_reads_every_word_in_any_case() {
+        assert!(matches_filter("", "anything"));
+        assert!(matches_filter(
+            "ACME prod",
+            "Acme · prod-1 · https://acme.test"
+        ));
+        assert!(!matches_filter("acme staging", "Acme · prod-1"));
+    }
+
+    /// A short list has no filter; a long one has it, apart from the address field, and
+    /// narrows by name, address or origin, says when nothing matches and clears with Esc.
+    /// Filtering draws less and changes nothing: every connection and entry stays.
+    #[gpui::test]
+    fn a_long_list_is_filtered_and_nothing_changes(cx: &mut TestAppContext) {
+        let (registry, _world) = world(OperatorFile::default(), cx);
+        add(&registry, "https://ok.test", cx);
+        let (page, cx) = page(900., cx);
+        assert!(!drawn("source-filter", cx), "a tiny list needs none");
+        for n in 0..9 {
+            add(&registry, &format!("https://s{n}.test"), cx);
+        }
+        cx.run_until_parked();
+        assert!(drawn("source-filter", cx));
+        assert!(drawn("connections-address", cx), "apart from the address");
+        let filter = page.read_with(cx, |page, _| page.filter.clone());
+        type_in(&filter, "s3.test", cx);
+        cx.run_until_parked();
+        assert!(drawn("source-server:https://s3.test", cx));
+        assert!(!drawn("source-server:https://s4.test", cx));
+        assert!(!drawn("source-server:https://ok.test", cx));
+        // By origin: every one was added by address.
+        type_in(&filter, "added by address", cx);
+        cx.run_until_parked();
+        assert!(drawn("source-server:https://s4.test", cx));
+        type_in(&filter, "nothing like this", cx);
+        cx.run_until_parked();
+        assert!(!drawn("source-server:https://s4.test", cx));
+        assert!(drawn("source-filter-clear", cx), "the way back is offered");
+        // Esc in the field clears it.
+        filter.update_in(cx, |field, window, cx| {
+            window.focus(&field.focus_handle(cx), cx)
+        });
+        cx.dispatch_action(menu::Cancel);
+        cx.run_until_parked();
+        assert!(filter.read_with(cx, |field, cx| field.text(cx)).is_empty());
+        assert!(drawn("source-server:https://s4.test", cx));
+        let held = registry.read_with(cx, |registry, _| {
+            (registry.connections.len(), registry.entries().len())
+        });
+        assert_eq!(held, (10, 0), "filtering mutates nothing");
+    }
+
+    /// A cluster is found by its name, its organization or its endpoint, and its control plane
+    /// stays above it with only the clusters that match; a control plane that matches itself
+    /// keeps all of them.
+    #[gpui::test]
+    fn a_cluster_found_by_name_keeps_its_control_plane(cx: &mut TestAppContext) {
+        let (registry, _world) = world(OperatorFile::default(), cx);
+        let plane = registry.update(cx, |registry, cx| {
+            registry.hold_cloud_for_tests("https://plane.test", cx)
+        });
+        let meta = json!({"provenance": "service_db", "assurance": "observed", "stale": false,
+                          "observed_at": "2026-11-05T00:00:00Z"});
+        let cluster = |id: &str, name: &str| {
+            json!({
+                "cluster_id": id, "name": name, "incarnation": "01I",
+                "canonical_root": "s3://b/c",
+                "binding": {"mode": "github", "repository": "a/g", "ref": "main"},
+                "state": "ready", "cell": {"namespace": "ns", "cluster": "cell"},
+                "created_by": "u", "created_at": "2026-11-01T00:00:00Z",
+                "data_endpoint": format!("https://{name}.test"),
+                "mcp_url": format!("https://{name}.test/mcp"),
+            })
+        };
+        let list = |clusters: Vec<serde_json::Value>| -> Listing {
+            Listing::Listed(
+                serde_json::from_value::<control_client::Envelope<control_client::ClusterList>>(
+                    json!({"data": {"clusters": clusters}, "meta": meta}),
+                )
+                .unwrap(),
+            )
+        };
+        plane.update(cx, |plane, cx| {
+            plane.signed_in_for_test(
+                vec![
+                    control_client::OrganizationSummary {
+                        organization_id: "org_1".into(),
+                        name: Some("Acme".into()),
+                    },
+                    control_client::OrganizationSummary {
+                        organization_id: "org_2".into(),
+                        name: Some("Globex".into()),
+                    },
+                ],
+                vec![
+                    (
+                        "org_1".into(),
+                        list(vec![cluster("01A", "alpha"), cluster("01B", "beta")]),
+                    ),
+                    ("org_2".into(), list(vec![cluster("01C", "gamma")])),
+                ],
+                cx,
+            )
+        });
+        for n in 0..6 {
+            add(&registry, &format!("https://s{n}.test"), cx);
+        }
+        let (page, cx) = page(900., cx);
+        let key = plane.read_with(cx, |plane, _| plane.key());
+        let filter = page.read_with(cx, |page, _| page.filter.clone());
+        assert!(drawn("source-filter", cx), "nine sources are many");
+        // By cluster name: its plane stays, its sibling goes.
+        type_in(&filter, "beta", cx);
+        cx.run_until_parked();
+        assert!(drawn(&format!("source-plane-{key}"), cx));
+        assert!(drawn("source-cluster:https://plane.test/org_1/01B", cx));
+        assert!(!drawn("source-cluster:https://plane.test/org_1/01A", cx));
+        assert!(!drawn("source-server:https://s1.test", cx));
+        // By organization.
+        type_in(&filter, "globex", cx);
+        cx.run_until_parked();
+        assert!(drawn("source-cluster:https://plane.test/org_2/01C", cx));
+        assert!(!drawn("source-cluster:https://plane.test/org_1/01B", cx));
+        // By the control plane's own name: all its clusters.
+        type_in(&filter, "control plane", cx);
+        cx.run_until_parked();
+        assert!(drawn("source-cluster:https://plane.test/org_1/01A", cx));
+        assert!(drawn("source-cluster:https://plane.test/org_2/01C", cx));
+        assert!(!drawn("source-server:https://s1.test", cx));
     }
 }

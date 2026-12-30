@@ -40,6 +40,13 @@ server settings, then the hidden graphs (067).
      (`cloud_settings::account`), then organizations → clusters as nested rows (no clusters, read
      failures, waitlist, purged count); a cluster offers Show graphs, Copy MCP link, endpoint, ID;
    - environment server: listed, nothing to fix.
+   **Filter.** Beyond eight sources (control planes, their clusters and servers counted together) a
+   filter field sits above the list, apart from the address to look up. It reads every word, in any
+   case, in a source's name, address and origin; for a cluster also its organization, endpoint and ID.
+   A control plane that matches shows all its clusters; one that does not shows only the clusters that
+   do, under it, so a match keeps its parent. It says how many sources there are, "No source matches
+   “…”." when none does, and clears with Clear or Esc in the field. It only changes what is drawn:
+   no connection, entry or setting changes. A short list has no filter.
 3. *On this computer*: the recipe for a first graph, always shown.
 
 The picker keeps its list of graphs and one last row, "Connections…" (with a count of what needs the
@@ -63,6 +70,9 @@ used by the graph's page and the page; the registry's `keep_token`, `try_graph`,
 - Derived rows over a stored model: a source that appears or fails shows without bookkeeping.
 - Clusters connect on request over auto-connecting every cluster: bounded work (IX); the picker's
   discovery still lists graphs of clusters it looks into.
+- Filter on the page over searching in the picker: the list lives here now, and the picker's
+  search (059) found clusters only because it listed them. Shown past eight sources so a short
+  list carries no clutter; one rule (`matches_filter`) for servers, planes and clusters.
 - Trade: the picker no longer fixes a source in place; a graph row that needs the person still does.
 
 ## Validation log
@@ -77,6 +87,8 @@ used by the graph's page and the page; the registry's `keep_token`, `try_graph`,
 | 2026-12-30 | Look up adds a server; empty is said | `an_address_is_looked_up_and_the_server_joins_the_sources` | Pass |
 | 2026-12-30 | A graph opens and joins the list; hidden is marked | `a_graph_of_a_source_opens_and_joins_the_list`, `a_hidden_graph_is_marked_on_its_source` | Pass |
 | 2026-12-30 | Control plane, clusters, Show graphs | `a_control_plane_lists_its_organizations_and_clusters` | Pass |
+| 2026-12-30 | Filter: none for a short list; by name, origin, address; Esc clears; mutates nothing | `a_long_list_is_filtered_and_nothing_changes`, `the_filter_reads_every_word_in_any_case` | Pass |
+| 2026-12-30 | A cluster is found by name, organization or plane, with its control plane kept above it (replaces the picker's cluster search test) | `a_cluster_found_by_name_keeps_its_control_plane` | Pass |
 | 2026-12-30 | Narrow (320, 360, 640) stays inside | `at_a_narrow_width_every_source_stays_inside` | Pass |
 | 2026-12-30 | First run | `a_first_run_has_no_sources_and_two_ways_to_make_one` | Pass |
 | 2026-12-30 | Picker row and links open the page | `the_picker_and_links_open_settings_on_connections`, `graphs_is_one_list_of_what_is_known_and_what_is_offered` | Pass |
