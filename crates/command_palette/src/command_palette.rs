@@ -19,6 +19,7 @@
 pub mod first_run;
 pub mod graph_prefs;
 mod graphs;
+pub use graphs::{place_of_connection, place_words};
 mod matching;
 pub mod organizations;
 mod recent;
@@ -47,7 +48,7 @@ use studio_actions::palette::TogglePinnedGraph;
 use studio_actions::palette::{NextScope, OpenGraphMenu, PreviousScope, ShowScope};
 use studio_actions::registry::{self, Palette};
 use studio_actions::workspace::{
-    GoTo, OpenConnections, OpenGraph, ShowKeyBindings, SwitchBranch, ToggleCommandPalette,
+    GoTo, OpenGraph, ShowKeyBindings, SwitchBranch, ToggleCommandPalette,
 };
 use studio_ui::ds::Tipped;
 use studio_ui::ds::{InsetEdge, KeyCaps, MenuRow, elevation, radii, size, space, surface};
@@ -70,9 +71,6 @@ pub fn init(cx: &mut App) {
         });
         workspace.register_action(|workspace, _: &OpenGraph, window, cx| {
             open(workspace, Mode::Picker(Scope::Graphs), window, cx);
-        });
-        workspace.register_action(|workspace, _: &OpenConnections, window, cx| {
-            open_graphs(workspace, GraphsAt::Connections, window, cx);
         });
         workspace.register_action(|workspace, _: &GoTo, window, cx| {
             open(workspace, Mode::Picker(Scope::Nodes), window, cx);
@@ -130,41 +128,15 @@ fn open(
     });
 }
 
-/// Where the Graphs scope opens.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum GraphsAt {
-    /// The graphs, the first highlighted.
-    Graphs,
-    /// Connections: an address to connect, what needs a sign-in or a retry, each control
-    /// plane's clusters.
-    Connections,
-    /// The sign-in of the control plane whose key ([`graph_store::ControlPlane::key`]) this is:
-    /// what a link to one of its clusters asks for first.
-    SignIn(String),
-}
-
 /// Opens the palette on its Graphs scope (spec 053): "Open a graph", from wherever Studio
-/// offers it, at `at`.
+/// offers it.
 pub fn open_graphs(
     workspace: &mut Workspace,
-    at: GraphsAt,
     window: &mut Window,
     cx: &mut gpui::Context<Workspace>,
 ) {
     workspace.hide_modal(window, cx);
     open(workspace, Mode::Picker(Scope::Graphs), window, cx);
-    let Some(palette) = workspace.active_modal::<CommandPalette>() else {
-        return;
-    };
-    palette.update(cx, |palette, cx| match at {
-        GraphsAt::Graphs => {}
-        GraphsAt::Connections => palette.show_view(graphs::View::Connections, window, cx),
-        GraphsAt::SignIn(plane) => {
-            // A control plane's sign-in is a connection, and its row is there.
-            palette.show_view(graphs::View::Connections, window, cx);
-            palette.select_key(Some(format!("sign-in:{plane}")), cx)
-        }
-    });
 }
 
 /// Whether `workspace` shows the palette on its Graphs scope.
@@ -234,11 +206,8 @@ impl Scope {
 
     fn includes(self, group: Group) -> bool {
         match self {
-            Scope::All => group != Group::Cluster,
-            Scope::Graphs => matches!(
-                group,
-                Group::Graph | Group::Offer | Group::Way | Group::Cluster
-            ),
+            Scope::All => true,
+            Scope::Graphs => matches!(group, Group::Graph | Group::Way),
             Scope::Types => matches!(group, Group::NodeType | Group::EdgeType | Group::View),
             Scope::Nodes => group == Group::Node,
             Scope::Queries => group == Group::Query,
@@ -502,9 +471,7 @@ fn heading(group: Group) -> &'static str {
         // Graphs a source offers are not "yours" until opened (spec 059).
         Group::Graph => "Graphs",
         // Each offered graph is titled by its source; these name only what has none.
-        Group::Offer => "Connect",
         Group::Way => "More",
-        Group::Cluster => "Clusters",
         Group::Other => "Other commands",
     }
 }
@@ -1246,16 +1213,10 @@ impl CommandPalette {
         let include =
             |candidate: &Candidate| scope.is_none_or(|scope| scope.includes(candidate.group));
         let fixed = &self.candidates[..self.fixed];
-        let view = self
-            .graphs
-            .as_ref()
-            .map_or(graphs::View::Graphs, |graphs| graphs.view);
-        let in_order = self.mode == Mode::Picker(Scope::Graphs)
-            && (view != graphs::View::Graphs || query.is_empty());
+        let in_order = self.mode == Mode::Picker(Scope::Graphs) && query.is_empty();
         self.matches = if in_order {
             // The graphs keep the order of the list (its sections, then place) until text is
-            // typed, and Connections its rows in order, the clusters under their organizations
-            // with their graphs after them: matched, not ranked.
+            // typed: matched, not ranked.
             let pattern = Pattern::new(&normalize_query(&query));
             fixed
                 .iter()
@@ -1370,17 +1331,12 @@ impl CommandPalette {
             }
         } else {
             let recent = recent::keys(cx);
-            let view = self
-                .graphs
-                .as_ref()
-                .map_or(graphs::View::Graphs, |graphs| graphs.view);
             let graphs_tab = self.mode == Mode::Picker(Scope::Graphs);
             for (at, ranked) in self.matches.iter().enumerate() {
                 let candidate = &self.candidates[ranked.index];
                 let title: SharedString = match &self.rows[ranked.index] {
-                    // A cluster is listed under its organization, an offered graph under its
-                    // source.
-                    Row::Graph(row) if let Some(title) = row.title(view, graphs_tab, cx) => title,
+                    // A graph is listed under its section.
+                    Row::Graph(row) if let Some(title) = row.title(graphs_tab, cx) => title,
                     _ if recent.contains(&candidate.key) => "Recent".into(),
                     _ => heading(candidate.group).into(),
                 };
@@ -3313,37 +3269,34 @@ mod tests {
                 .rows
                 .iter()
                 .filter_map(|row| match row {
-                    Row::Graph(row) => row.title(graphs::View::Graphs, true, cx),
+                    Row::Graph(row) => row.title(true, cx),
                     _ => None,
                 })
                 .collect::<Vec<_>>()
         });
         assert_eq!(titles, ["server.test", "server.test"]);
-        palette.update_in(cx, |palette, window, cx| {
-            palette.show_view(graphs::View::Connections, window, cx)
-        });
-        cx.run_until_parked();
-        assert_eq!(
-            listed(&palette, cx),
-            vec!["show:graphs", "local-graph"],
-            "a healthy server has nothing to connect"
-        );
-        palette.update_in(cx, |palette, window, cx| {
-            palette.show_view(graphs::View::Graphs, window, cx)
-        });
         type_text(&palette, "https://graphs.example.com", cx);
         assert_eq!(listed(&palette, cx), vec!["show:connections"]);
+        let opens = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        cx.update(|_, cx| {
+            let opens = opens.clone();
+            cx.on_action(
+                move |action: &studio_actions::workspace::OpenConnections, _| {
+                    opens.borrow_mut().push(action.clone())
+                },
+            );
+        });
         palette.update_in(cx, |palette, window, cx| {
             palette.run_selected(false, window, cx)
         });
-        let text = palette.read_with(cx, |palette, cx| palette.query.read(cx).text(cx));
+        cx.run_until_parked();
         assert_eq!(
-            text, "https://graphs.example.com",
-            "the address goes to Connections"
-        );
-        assert_eq!(
-            listed(&palette, cx).first().map(String::as_str),
-            Some("add-address")
+            *opens.borrow(),
+            [studio_actions::workspace::OpenConnections {
+                address: Some("https://graphs.example.com".into()),
+                plane: None,
+            }],
+            "the address goes to Settings › Connections, ready to look up"
         );
     }
 
@@ -3426,42 +3379,6 @@ mod tests {
         cx.run_until_parked();
         let entries = cx.update(|_, cx| ConnectionRegistry::global(cx).read(cx).entries().len());
         assert_eq!(entries, 0, "nothing is added to the list");
-    }
-
-    /// A server that asks for a token before it lists its graphs is a row of Connections, under
-    /// its source, marked so; its panel holds the token field and Connect, as a listed graph's
-    /// does. The list of graphs says only that Connections has something to look at.
-    #[gpui::test]
-    async fn connections_lists_a_server_that_asks_for_a_token(cx: &mut TestAppContext) {
-        listed_server(true, cx);
-        let session = session(cx);
-        let (palette, cx) = palette(Scope::Graphs, session, cx);
-        let label = palette.read_with(cx, |palette, _| {
-            let last = palette.matches.last().expect("rows");
-            palette.candidates[last.index].label.clone()
-        });
-        assert_eq!(label, "Connections… · 1 to look at");
-        palette.update_in(cx, |palette, window, cx| {
-            palette.show_view(graphs::View::Connections, window, cx)
-        });
-        cx.run_until_parked();
-        let rows = listed(&palette, cx);
-        let at = rows
-            .iter()
-            .position(|key| key == "server:https://server.test")
-            .unwrap_or_else(|| panic!("the server's row: {rows:?}"));
-        palette.update_in(cx, |palette, _, cx| palette.select(at, cx));
-        let mark = palette.read_with(cx, |palette, _| match palette.selected_graph_row() {
-            Some(graphs::GraphRow::Server { failure, .. }) => {
-                Some(graphs::Need::Failure(failure.clone()).mark())
-            }
-            _ => None,
-        });
-        assert_eq!(mark, Some("Needs a token"));
-        assert!(
-            cx.debug_bounds("palette-graph-panel").is_some(),
-            "its panel is drawn"
-        );
     }
 
     /// ↵ on a graph offered opens it, and keeps it in the list: no step of adding comes first.
@@ -3584,117 +3501,11 @@ mod tests {
         assert_eq!(Scope::TABS[1], Scope::Graphs);
         assert_eq!(Scope::TABS.len(), 7);
         assert!(Scope::Graphs.includes(Group::Graph));
-        assert!(Scope::Graphs.includes(Group::Offer));
         assert!(Scope::Graphs.includes(Group::Way));
         assert!(Scope::All.includes(Group::Graph));
-        assert!(!Scope::All.includes(Group::Cluster));
         assert!(!Scope::Types.includes(Group::Graph));
     }
 
-    /// Connections lists each organization's clusters under its name, says why an organization
-    /// shows none, and draws a cluster's panel.
-    #[gpui::test]
-    async fn connections_lists_clusters_and_manages_one(cx: &mut TestAppContext) {
-        listed_server(false, cx);
-        let plane = cx.update(|cx| {
-            ConnectionRegistry::global(cx).update(cx, |registry, cx| {
-                registry.hold_cloud_for_tests("https://control.test", cx)
-            })
-        });
-        let acme: control_client::Envelope<control_client::ClusterList> =
-            serde_json::from_value(json!({
-                "data": {"clusters": [{
-                    "cluster_id": "01C", "name": "acme", "incarnation": "01I",
-                    "canonical_root": "s3://b/c",
-                    "binding": {"mode": "github", "repository": "a/g", "ref": "main"},
-                    "state": "ready", "cell": {"namespace": "ns", "cluster": "cell"},
-                    "created_by": "u", "created_at": "2026-11-01T00:00:00Z",
-                    "data_endpoint": "https://acme.test",
-                    "mcp_url": "https://acme.test/mcp",
-                }]},
-                "meta": {"provenance": "service_db", "assurance": "observed", "stale": false,
-                         "observed_at": "2026-11-05T00:00:00Z"},
-            }))
-            .unwrap();
-        let empty: control_client::Envelope<control_client::ClusterList> =
-            serde_json::from_value(json!({
-                "data": {"clusters": []},
-                "meta": {"provenance": "service_db", "assurance": "observed", "stale": false,
-                         "observed_at": "2026-11-05T00:00:00Z"},
-            }))
-            .unwrap();
-        plane.update(cx, |plane, cx| {
-            plane.signed_in_for_test(
-                vec![
-                    control_client::OrganizationSummary {
-                        organization_id: "org_1".into(),
-                        name: Some("Acme".into()),
-                    },
-                    control_client::OrganizationSummary {
-                        organization_id: "org_2".into(),
-                        name: Some("Quiet".into()),
-                    },
-                    control_client::OrganizationSummary {
-                        organization_id: "org_3".into(),
-                        name: Some("Refused".into()),
-                    },
-                ],
-                vec![
-                    ("org_1".into(), graph_store::Listing::Listed(acme)),
-                    ("org_2".into(), graph_store::Listing::Listed(empty)),
-                    (
-                        "org_3".into(),
-                        graph_store::Listing::Failed(control_client::ControlError::SignInRefused(
-                            None,
-                        )),
-                    ),
-                ],
-                cx,
-            )
-        });
-        let session = session(cx);
-        let (palette, cx) = palette(Scope::Graphs, session, cx);
-        palette.update_in(cx, |palette, window, cx| {
-            palette.show_view(graphs::View::Connections, window, cx)
-        });
-        cx.run_until_parked();
-        let rows = listed(&palette, cx);
-        // The picker looked into the cluster by itself, and its server does not answer here: it
-        // is a connection to look at, before the clusters.
-        assert_eq!(rows.len(), 6, "{rows:?}");
-        assert_eq!(rows[0], "show:graphs");
-        assert_eq!(rows[1], "server:https://acme.test");
-        assert!(
-            rows[2].starts_with("cluster:") && rows[2].ends_with("/org_1/01C"),
-            "{rows:?}"
-        );
-        assert_eq!(rows[3], "note:Quiet:No clusters yet");
-        // A read the control plane refused offers what ends it.
-        assert_eq!(rows[4], "note:Refused:Refused's clusters could not be read");
-        assert_eq!(
-            rows[5], "local-graph",
-            "a graph on this computer stays reachable"
-        );
-        palette.update_in(cx, |palette, _, cx| palette.select(4, cx));
-        cx.run_until_parked();
-        assert_eq!(
-            palette.update_in(cx, |palette, window, cx| palette.enter_says(window, cx)),
-            Some(("Sign in with another account", false))
-        );
-        palette.update_in(cx, |palette, _, cx| palette.select(3, cx));
-        cx.run_until_parked();
-        assert_eq!(
-            palette.update_in(cx, |palette, window, cx| palette.enter_says(window, cx)),
-            None,
-            "a note with nothing to run runs nothing"
-        );
-        palette.update_in(cx, |palette, _, cx| palette.select(2, cx));
-        cx.run_until_parked();
-        assert!(
-            cx.debug_bounds("palette-graph-panel").is_some(),
-            "the cluster's panel is drawn"
-        );
-    }
     /// The graph rows' keys in the order listed.
     fn graph_keys(palette: &Entity<CommandPalette>, cx: &mut VisualTestContext) -> Vec<String> {
         sections(palette, cx)
@@ -3952,9 +3763,9 @@ mod tests {
         assert!(palette.read_with(cx, |palette, _| palette.graph_menu.is_some()));
         cx.dispatch_action(menu::Cancel);
         cx.run_until_parked();
-        // Connections' rows are no graphs: no menu.
+        // The way to Connections is no graph: no menu.
+        type_text(&palette, "Connections", cx);
         palette.update_in(cx, |palette, window, cx| {
-            palette.show_view(graphs::View::Connections, window, cx);
             palette.open_graph_menu_action(&OpenGraphMenu, window, cx)
         });
         assert!(palette.read_with(cx, |palette, _| palette.graph_menu.is_none()));
@@ -3985,7 +3796,7 @@ mod tests {
                 .filter_map(|ranked| match &palette.rows[ranked.index] {
                     Row::Graph(row) if row.pinnable().is_some() => Some((
                         palette.candidates[ranked.index].key.clone(),
-                        row.title(graphs::View::Graphs, true, cx)
+                        row.title(true, cx)
                             .map(|title| title.to_string())
                             .unwrap_or_default(),
                     )),
@@ -4182,119 +3993,6 @@ mod tests {
                 .iter()
                 .any(|label| label.starts_with("notes · other.test")),
             "{notes:?}"
-        );
-    }
-
-    /// A server whose credential may neither list nor discover graphs: it answers its health and
-    /// refuses the rest.
-    fn locked_server(cx: &mut TestAppContext) {
-        let http = FakeHttpClient::create(move |request| {
-            let path = request.uri().path().to_owned();
-            async move {
-                let (status, body) = if path.ends_with("/healthz") {
-                    (
-                        200,
-                        json!({"status": "ok", "version": "0.14.0", "internal_schema_version": 16})
-                            .to_string(),
-                    )
-                } else {
-                    (
-                        403,
-                        json!({"error": "forbidden", "code": "forbidden"}).to_string(),
-                    )
-                };
-                Ok(Response::builder()
-                    .status(status)
-                    .header(graph_client::CONTRACT_HEADER, graph_client::CONTRACT)
-                    .body(AsyncBody::from(body))
-                    .unwrap())
-            }
-        });
-        cx.update(|cx| {
-            let registry = ConnectionRegistry::init_with_for_tests(
-                http,
-                Arc::new(graph_store::sign_in::MemoryKeychain::default()),
-                graph_store::graph_list::GraphList::new(),
-                graph_store::operator_file::OperatorFile::default(),
-                cx,
-            );
-            registry.update(cx, |registry, cx| {
-                let connection = registry
-                    .add_server("https://locked.test", cx)
-                    .expect("a usable server address");
-                connection.update(cx, |c, cx| c.connect(cx));
-            });
-        });
-        cx.run_until_parked();
-    }
-
-    /// A server that lists no graphs to the person's credential is asked for a graph by its ID,
-    /// in Connections, and opening it keeps it in the list.
-    #[gpui::test]
-    async fn a_graph_is_opened_by_id_where_listing_is_denied(cx: &mut TestAppContext) {
-        locked_server(cx);
-        cx.run_until_parked();
-        let session = session(cx);
-        let (palette, cx) = palette(Scope::Graphs, session, cx);
-        palette.update_in(cx, |palette, window, cx| {
-            palette.show_view(graphs::View::Connections, window, cx)
-        });
-        cx.run_until_parked();
-        assert!(
-            listed(&palette, cx).contains(&"open-by-id:https://locked.test".to_owned()),
-            "{:?}",
-            listed(&palette, cx)
-        );
-        type_text(&palette, "secrets", cx);
-        assert_eq!(
-            listed(&palette, cx),
-            ["open-by-id:https://locked.test"],
-            "what is typed names the graph"
-        );
-        assert_eq!(
-            palette.update_in(cx, |palette, window, cx| palette.enter_says(window, cx)),
-            Some(("Open", true))
-        );
-        palette.update_in(cx, |palette, window, cx| {
-            palette.run_selected(false, window, cx)
-        });
-        cx.run_until_parked();
-        let address =
-            graph_store::graph_list::Address::server("https://locked.test", "secrets").unwrap();
-        cx.update(|_, cx| {
-            let registry = ConnectionRegistry::global(cx).read(cx);
-            assert!(
-                !registry.lists(&address),
-                "an ID nothing says exists is not saved before a window opens it"
-            );
-            assert!(registry.tried(&address.key()).is_some(), "it is tried");
-        });
-    }
-
-    /// What is typed to find a cluster also reads as an ID: the cluster takes the highlight, and
-    /// the way to open it by ID follows the rows that name something.
-    #[gpui::test]
-    async fn a_cluster_found_by_name_outranks_opening_it_by_id(cx: &mut TestAppContext) {
-        locked_server(cx);
-        plane_with_cluster_names(&["prod", "staging"], cx);
-        let session = session(cx);
-        let (palette, cx) = palette(Scope::Graphs, session, cx);
-        palette.update_in(cx, |palette, window, cx| {
-            palette.show_view(graphs::View::Connections, window, cx)
-        });
-        type_text(&palette, "prod", cx);
-        let rows = listed(&palette, cx);
-        assert_eq!(
-            rows.last().map(String::as_str),
-            Some("open-by-id:https://locked.test"),
-            "{rows:?}"
-        );
-        assert!(rows.len() > 1, "the cluster is listed too: {rows:?}");
-        let selected = palette.read_with(cx, |palette, _| palette.selected_key());
-        assert_ne!(
-            selected.as_deref(),
-            Some("open-by-id:https://locked.test"),
-            "the cluster is highlighted, not a guess at an ID"
         );
     }
 

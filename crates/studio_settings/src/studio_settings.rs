@@ -178,7 +178,7 @@ pub struct StudioOptions {
     #[schemars(
         title = "Health check interval",
         range(min = 5, max = 600),
-        extend("x-section" = "Connection", "x-step" = 5)
+        extend("x-section" = "Connections", "x-step" = 5)
     )]
     pub health_check_seconds: u64,
     /// Show Studio's memory and CPU use at the end of the footer.

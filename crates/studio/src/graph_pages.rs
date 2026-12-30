@@ -1,5 +1,5 @@
-//! Settings › Connections and Settings › Storage (spec 067): what the graph picker leaves out of
-//! its sight, and what Studio keeps on this computer for a graph. Three things that were one
+//! Settings › Connections' hidden graphs and Settings › Storage (spec 067): what the graph picker
+//! leaves out of its sight, and what Studio keeps on this computer for a graph. Three things that were one
 //! "Remove" are three separate, named choices:
 //!
 //! - **Selecting** a graph is the picker's, and it never deletes (spec 059).
@@ -9,15 +9,13 @@
 //!   drafts, after a confirmation that says what goes and what stays. It is offered only for a
 //!   graph no window has open, and asked again when it runs.
 //!
-//! Connections also leads to the picker's own Connections view (`OpenConnections`), where
-//! servers, control planes and clusters are connected, signed in to and tried again: the one
-//! place for them, not a copy here.
+//! The sources themselves, with their sign-in, token and graphs, are the page above the hidden
+//! graphs ([`crate::connections_page`], spec 068).
 
 use command_palette::graph_prefs::{self, Hidden};
 use gpui::{AnyElement, Context, SharedString, Subscription};
 use graph_store::ConnectionRegistry;
 use graph_store::graph_list::{Address, Entry};
-use studio_actions::workspace::OpenConnections;
 use studio_ui::ds::{self, Dotted as _, Tipped as _, space};
 use ui::prelude::*;
 
@@ -36,7 +34,16 @@ impl Page {
     /// offers, as the settings' own search matches a title.
     pub(crate) fn found_by(self, query: &str) -> bool {
         let words: &[&str] = match self {
-            Page::Connections => &["connection", "sources", "hidden graphs", "hide", "manage"],
+            Page::Connections => &[
+                "connection",
+                "sources",
+                "hidden graphs",
+                "hide",
+                "manage",
+                "token",
+                "sign in",
+                "server",
+            ],
             Page::Storage => &["storage", "clear", "workspace", "tabs", "drafts"],
         };
         words.iter().any(|word| word.contains(query))
@@ -113,7 +120,7 @@ impl GraphPages {
         cx.notify();
     }
 
-    /// The Connections page: the way to the picker's Connections view, and the hidden graphs.
+    /// The hidden graphs, each with Show: the end of Settings › Connections.
     pub(crate) fn connections(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let hidden = graph_prefs::hidden(cx);
         let rows: Vec<AnyElement> = hidden
@@ -124,7 +131,7 @@ impl GraphPages {
                 let button = ds::button(("show-hidden", index), "Show")
                     .style(ButtonStyle::Outlined)
                     .tip(ds::tooltip(format!(
-                        "Show {} in Open a graph again",
+                        "Show {} in the graph picker again",
                         graph.name
                     )))
                     .on_click(cx.listener(move |this, _, _, cx| this.show_again(&shown, cx)));
@@ -149,21 +156,6 @@ impl GraphPages {
         v_flex()
             .w_full()
             .gap(px(space::BETWEEN))
-            .child(
-                ds::card(cx).px(px(space::XL)).child(ds::setting_row(
-                    "connection-sources",
-                    "Sources",
-                    "Servers and control planes that offer graphs.",
-                    div().debug_selector(|| "manage-connections".into()).child(
-                        ds::button("manage-connections", "Manage connections…")
-                            .style(ButtonStyle::Outlined)
-                            .on_click(|_, window, cx| {
-                                window.dispatch_action(Box::new(OpenConnections), cx)
-                            }),
-                    ),
-                    None,
-                )),
-            )
             .child(
                 v_flex()
                     .gap(px(space::SM))

@@ -465,6 +465,35 @@ pub fn plane_of(connection: &Connection, cx: &App) -> Option<Entity<ControlPlane
         .plane_at(&cluster.route, cx)
 }
 
+/// Runs the offers that act on `connection` alone: signing in to its control plane or to the
+/// server, as another account, and cancelling a sign-in under way. The graph's page and
+/// Settings › Connections run them alike. Returns whether `offer` was one of them; the others
+/// need what only their surface holds (a field's token, a graph, a window).
+pub fn run_connection_offer(offer: &Offer, connection: &Entity<Connection>, cx: &mut App) -> bool {
+    let plane = plane_of(connection.read(cx), cx);
+    match offer {
+        Offer::SignInToPlane => {
+            if let Some(plane) = plane {
+                plane.update(cx, |plane, cx| plane.sign_in(cx));
+            }
+        }
+        // A cluster's account is its control plane's; a server's, its own sign-in's.
+        Offer::SignInAsAnotherAccount => match plane {
+            Some(plane) => plane.update(cx, |plane, cx| plane.sign_in(cx)),
+            None => connection.update(cx, |c, cx| c.sign_in(cx)),
+        },
+        Offer::CancelPlaneSignIn => {
+            if let Some(plane) = plane {
+                plane.update(cx, |plane, cx| plane.cancel_sign_in(cx));
+            }
+        }
+        Offer::SignInToServer => connection.update(cx, |c, cx| c.sign_in(cx)),
+        Offer::CancelServerSignIn => connection.update(cx, |c, cx| c.cancel_sign_in(cx)),
+        _ => return false,
+    }
+    true
+}
+
 /// Why a cluster's connection has no data token, when it is a cluster's and was refused: its
 /// control plane's sign-in decides, never a token typed in (spec 053, Credentials, rule 1). The
 /// graph's page and the Open dialog ask this alike.
@@ -768,17 +797,10 @@ impl OpenFailureView {
     fn run(&mut self, offer: &Offer, window: &mut Window, cx: &mut Context<Self>) {
         let session = self.session.clone();
         let connection = session.read(cx).connection.clone();
+        if run_connection_offer(offer, &connection, cx) {
+            return;
+        }
         match offer {
-            Offer::SignInToPlane => {
-                if let Some(plane) = plane_of(connection.read(cx), cx) {
-                    plane.update(cx, |plane, cx| plane.sign_in(cx));
-                }
-            }
-            // A cluster's account is its control plane's; a server's, its own sign-in's.
-            Offer::SignInAsAnotherAccount => match plane_of(connection.read(cx), cx) {
-                Some(plane) => plane.update(cx, |plane, cx| plane.sign_in(cx)),
-                None => connection.update(cx, |c, cx| c.sign_in(cx)),
-            },
             Offer::CopyAccessRequest => {
                 let s = session.read(cx);
                 if let Some(failure) = open_failure_of(s, cx)
@@ -790,13 +812,6 @@ impl OpenFailureView {
                     cx.notify();
                 }
             }
-            Offer::CancelPlaneSignIn => {
-                if let Some(plane) = plane_of(connection.read(cx), cx) {
-                    plane.update(cx, |plane, cx| plane.cancel_sign_in(cx));
-                }
-            }
-            Offer::SignInToServer => connection.update(cx, |c, cx| c.sign_in(cx)),
-            Offer::CancelServerSignIn => connection.update(cx, |c, cx| c.cancel_sign_in(cx)),
             Offer::Token { .. } => self.connect(window, cx),
             Offer::TryAgain => session.update(cx, |session, cx| {
                 session.connection.update(cx, |c, cx| c.connect(cx));
@@ -812,6 +827,12 @@ impl OpenFailureView {
             Offer::OpenGraph => {
                 window.dispatch_action(Box::new(studio_actions::workspace::OpenGraph), cx)
             }
+            // Acted on the connection alone, above.
+            Offer::SignInToPlane
+            | Offer::SignInAsAnotherAccount
+            | Offer::CancelPlaneSignIn
+            | Offer::SignInToServer
+            | Offer::CancelServerSignIn => {}
         }
     }
 

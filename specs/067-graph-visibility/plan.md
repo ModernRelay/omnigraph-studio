@@ -1,6 +1,6 @@
 # 067: Choosing a graph, hiding it, and clearing what Studio keeps of it
 
-Status: built 2026-12-30; revised 2026-12-31 (one Connection section, narrow layout, no cap on hidden graphs; branch `feat/graph-visibility-b7`). Builds on [053](../053-graph-list/plan.md)
+Status: its Connection section's "Manage connections…" is replaced by [068](../068-connections-page/plan.md); built 2026-12-30; revised 2026-12-31 (one Connection section, narrow layout, no cap on hidden graphs; branch `feat/graph-visibility-b7`). Builds on [053](../053-graph-list/plan.md)
 and [059](../059-unified-graph-picker/plan.md); replaces their Remove….
 
 ## Problem

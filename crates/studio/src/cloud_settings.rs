@@ -85,6 +85,18 @@ fn account_row(
     title: &'static str,
     cx: &mut Context<CloudPage>,
 ) -> AnyElement {
+    let id = plane.entity_id().as_u64();
+    let (description, control) = account(plane, cx);
+    ds::setting_row(("cloud-account", id), title, description, control, None).into_any_element()
+}
+
+/// What a control plane's sign-in says and the buttons that act on it: Sign in, Cancel, Try
+/// again, Refresh and Sign out. Settings › Omnigraph Cloud and Settings › Connections show it
+/// alike.
+pub(crate) fn account<T: 'static>(
+    plane: &Entity<ControlPlane>,
+    cx: &mut Context<T>,
+) -> (String, AnyElement) {
     let (route, cloud, state, account) = {
         let p = plane.read(cx);
         (
@@ -186,10 +198,14 @@ fn account_row(
                         ))
                     })
                     .child(
-                        ds::action_button(("cloud-sign-in", id), "Sign in")
-                            .tip(ds::tooltip(format!("Opens {host} in your browser")))
-                            .on_click(
-                                cx.listener(move |_, _, _, cx| p.update(cx, |p, cx| p.sign_in(cx))),
+                        div()
+                            .debug_selector(move || format!("cloud-sign-in-{id}"))
+                            .child(
+                                ds::action_button(("cloud-sign-in", id), "Sign in")
+                                    .tip(ds::tooltip(format!("Opens {host} in your browser")))
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        p.update(cx, |p, cx| p.sign_in(cx))
+                                    })),
                             ),
                     )
                     .into_any_element(),
@@ -200,7 +216,7 @@ fn account_row(
             div().into_any_element(),
         ),
     };
-    ds::setting_row(("cloud-account", id), title, description, control, None).into_any_element()
+    (description, control)
 }
 
 #[cfg(test)]

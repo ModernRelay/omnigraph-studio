@@ -472,9 +472,6 @@ pub mod workspace {
             ToggleFocusMode: person(Window),
             /// Connect to a server or open a graph.
             OpenGraph: person(Window),
-            /// Manage where graphs come from: connect a server or control plane by its address,
-            /// sign in, try a connection again, and open a graph by its ID.
-            OpenConnections: person(Window).unbound(),
             /// Read the open graph's schema, branches and counts again, and the view in
             /// focus; connect again to a server that did not answer.
             Refresh: person(Window),
@@ -491,6 +488,21 @@ pub mod workspace {
             ResetFontSize: person(Outside),
         ]
     );
+
+    /// Open Settings › Connections: every source of graphs, its sign-in or token, and its graphs.
+    /// Connect a server or control plane by its address, sign in, try a connection again, and
+    /// open a graph by its ID.
+    #[derive(Clone, Debug, Default, PartialEq, Deserialize, JsonSchema, Action)]
+    #[action(namespace = studio)]
+    #[serde(default)]
+    pub struct OpenConnections {
+        /// An address to put in the page's field, ready to look up.
+        pub address: Option<String>,
+        /// The key of a control plane whose row to show first: what a link to one of its
+        /// clusters asks the person to sign in to.
+        pub plane: Option<String>,
+    }
+    entry!(OpenConnections: person(Window).unbound());
 
     /// Join the Omnigraph Cloud waitlist: opens its page on omnigraph.dev in the browser.
     /// Studio sends nothing itself. Offered while Omnigraph Cloud is on at its own address and

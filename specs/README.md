@@ -83,6 +83,7 @@ Add tasks, contracts or data-model files only for large features.
 | 065 | [Every read with rows is a view of its answer](065-universal-read-views/plan.md) | built 2026-12-28 |
 | 066 | [A view's tab and its result workspace](066-view-answer-scope/plan.md) | built 2026-12-29 |
 | 067 | [Choosing a graph, hiding it, and clearing what Studio keeps of it](067-graph-visibility/plan.md) | built 2026-12-30 |
+| 068 | [Connections, a settings page](068-connections-page/plan.md) | built 2026-12-30 |
 
 Each plan's first line holds its full status. 012 is not scheduled: it records every Omnigraph change Studio would use, what Studio does
 without it, and which plan waits on it. Each feature plan's Deferred section names its IDs.

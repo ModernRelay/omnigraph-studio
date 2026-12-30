@@ -4,6 +4,7 @@
 mod about;
 mod activity;
 mod cloud_settings;
+mod connections_page;
 pub mod deep_link;
 #[cfg(debug_assertions)]
 mod design_gallery;
@@ -197,6 +198,17 @@ pub fn init(cx: &mut App) {
         workspace.register_action(|workspace, _: &OpenSettings, window, cx| {
             open_settings(workspace, window, cx);
         });
+        workspace.register_action(
+            |workspace, action: &studio_actions::workspace::OpenConnections, window, cx| {
+                open_connections(
+                    workspace,
+                    action.address.clone(),
+                    action.plane.clone(),
+                    window,
+                    cx,
+                );
+            },
+        );
         workspace.register_action_when(
             |workspace, _| workspace.session().is_some(),
             |workspace, _: &studio_actions::workspace::CopyLink, _, cx| copy_link(workspace, cx),
@@ -335,6 +347,23 @@ fn open_settings(
         return Some(view);
     }
     None
+}
+
+/// Opens the settings tab on Connections: every source of graphs, with what each needs. The
+/// graph picker, a status mark and a link that asks for a sign-in all lead here.
+fn open_connections(
+    workspace: &mut Workspace,
+    address: Option<String>,
+    plane: Option<String>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    workspace.hide_modal(window, cx);
+    if let Some(view) = open_settings(workspace, window, cx) {
+        view.update(cx, |view, cx| {
+            view.show_connections(address, plane, window, cx)
+        });
+    }
 }
 
 /// A window's options, at `bounds` or else where the last moved window was.
@@ -802,7 +831,7 @@ fn link_opened(cx: &mut App) {
 /// Opens "Open a graph", the palette's Graphs scope, which checks the servers it lists.
 fn show_open_dialog(workspace: &Entity<Workspace>, window: &mut Window, cx: &mut App) {
     workspace.update(cx, |workspace, cx| {
-        command_palette::open_graphs(workspace, command_palette::GraphsAt::Graphs, window, cx)
+        command_palette::open_graphs(workspace, window, cx)
     });
 }
 
@@ -1080,17 +1109,13 @@ fn open_cluster_link(
     .detach();
 }
 
-/// Shows "Open a graph" at `plane`'s sign-in: what a link to one of its clusters asks for first.
+/// Shows Settings › Connections at `plane`'s sign-in: what a link to one of its clusters asks for
+/// first.
 fn ask_for_sign_in(plane: &Entity<graph_store::ControlPlane>, cx: &mut App) {
     let key = plane.read(cx).key();
     let show = move |workspace: &Entity<Workspace>, window: &mut Window, cx: &mut App| {
         workspace.update(cx, |workspace, cx| {
-            command_palette::open_graphs(
-                workspace,
-                command_palette::GraphsAt::SignIn(key.clone()),
-                window,
-                cx,
-            )
+            open_connections(workspace, None, Some(key.clone()), window, cx)
         });
         window.activate_window();
     };
@@ -2786,7 +2811,6 @@ mod start_tests {
             )
         });
         cx.run_until_parked();
-        assert!(cx.debug_bounds("manage-connections").is_some());
         click("show-hidden-0", cx);
         assert!(
             cx.update(|_, cx| command_palette::graph_prefs::hidden(cx))
@@ -2795,6 +2819,36 @@ mod start_tests {
         assert!(cx.debug_bounds("show-hidden-0").is_none());
         let said = pages.read_with(cx, |p, _| p.said.clone()).unwrap();
         assert!(!said.1 && said.0.contains("ghost"));
+    }
+
+    /// The picker, a status mark and a link lead to Settings › Connections: the tab opens on it,
+    /// the address typed is in its field with the keyboard there, and the control plane a link
+    /// asks to sign in to is the row marked.
+    #[gpui::test]
+    fn the_picker_and_links_open_settings_on_connections(cx: &mut TestAppContext) {
+        let (_registry, _servers, _asked) = studio_with_servers(cx);
+        let (workspace, cx) = cx.add_window_view(Workspace::new);
+        workspace.update_in(cx, |workspace, window, cx| {
+            open_connections(
+                workspace,
+                Some("https://typed.test".into()),
+                None,
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        let view = workspace.read_with(cx, |workspace, _| {
+            workspace
+                .all_items()
+                .find_map(|item| item.to_any().downcast::<settings_view::SettingsView>().ok())
+                .expect("the settings tab is open")
+        });
+        let (section, typed) =
+            view.read_with(cx, |view, cx| (view.section(), view.address_typed(cx)));
+        assert_eq!(section, Some("Connections"));
+        assert_eq!(typed, "https://typed.test");
+        assert!(cx.update(|window, cx| view.read(cx).address_has_keyboard(window, cx)));
     }
 
     /// A graph Studio's environment server serves that no list holds (one other than the graph

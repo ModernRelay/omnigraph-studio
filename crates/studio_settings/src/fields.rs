@@ -448,7 +448,7 @@ mod tests {
             [
                 "Appearance",
                 "Browsing",
-                "Connection",
+                "Connections",
                 "Updates",
                 "Omnigraph Cloud",
                 "Models"

@@ -15,7 +15,7 @@
 
 use std::collections::HashSet;
 
-use control_client::{ClusterView, ControlError, Remedy};
+use control_client::ClusterView;
 use editor::Editor;
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Entity, Focusable, SharedString, Subscription, Task,
@@ -23,11 +23,11 @@ use gpui::{
 };
 use graph_store::graph_list::{self, Address, At, Drift, Entry, Origin};
 use graph_store::{
-    ClusterIdentity, Connection, ConnectionRegistry, ConnectionWatch, ControlPlane, Found, Listing,
+    ClusterIdentity, Connection, ConnectionRegistry, ConnectionWatch, ControlPlane, Listing,
     Organizations, ServerSource,
 };
 use studio_actions::palette::{OpenGraphMenu, TogglePinnedGraph};
-use studio_actions::workspace::{OpenListedGraph, UpdateListedGraph};
+use studio_actions::workspace::{OpenConnections, OpenListedGraph, UpdateListedGraph};
 use studio_ui::ds::{self, Tipped as _, space};
 use studio_workspace::graph_windows::GraphWindow;
 use studio_workspace::open_failure::{self, Offer, OpenFailure, Place};
@@ -74,42 +74,6 @@ impl Need {
     }
 }
 
-/// What the Graphs scope lists: one at a time, each reached by a row of the other.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum View {
-    /// Every graph known or reachable, once each.
-    Graphs,
-    /// What is not a graph: an address to connect, what needs a sign-in or a retry, the
-    /// clusters of each control plane, a graph's id to open by hand, a graph on this computer.
-    Connections,
-}
-
-impl View {
-    /// The words of the row that shows it, and its row key. `attention` counts what needs the
-    /// person there.
-    fn row(self, typed: &str, attention: usize) -> (String, &'static str) {
-        match self {
-            View::Graphs => ("All graphs".into(), "show:graphs"),
-            View::Connections if looks_like_address(typed) => {
-                (format!("Connect {typed}…"), "show:connections")
-            }
-            View::Connections if attention > 0 => (
-                format!("Connections… · {attention} to look at"),
-                "show:connections",
-            ),
-            View::Connections => ("Connections…".into(), "show:connections"),
-        }
-    }
-
-    /// What the search field asks for while it shows.
-    pub(crate) fn placeholder(self) -> Option<&'static str> {
-        match self {
-            View::Connections => Some("Paste a server's or a control plane's address…"),
-            View::Graphs => None,
-        }
-    }
-}
-
 /// One row of the Graphs scope.
 #[derive(Clone)]
 pub(crate) enum GraphRow {
@@ -144,97 +108,13 @@ pub(crate) enum GraphRow {
         source: String,
         pinned: bool,
     },
-    /// A server added by its address that cannot list its graphs yet, under its source: its
-    /// panel holds what it needs, a token or a sign-in, as a listed graph's does.
-    Server {
-        connection: Entity<Connection>,
-        place: Place,
-        failure: OpenFailure,
-        source: String,
+    /// The way to Settings › Connections (spec 068): every source of graphs, with what each
+    /// needs. `typed` is the text typed, when it reads as an address, which Connections puts in
+    /// its field ready to look up; `attention` counts what needs the person there.
+    Connections {
+        typed: Option<String>,
+        attention: usize,
     },
-    /// A graph the person names by its id on a server that does not list its graphs: ↵ adds it
-    /// and opens it, and the server answers whether it is there.
-    OpenById {
-        connection: Entity<Connection>,
-        place: Place,
-        /// The id typed; none while nothing is typed, when the row says what to do.
-        graph: Option<String>,
-    },
-    /// The text typed in Connections, when it reads as an address: ↵ looks at what answers
-    /// there.
-    AddAddress { url: String },
-    /// A control plane Studio holds with no sign-in: ↵ signs in.
-    SignIn { plane: Entity<ControlPlane> },
-    /// Shows another view of the scope.
-    Show(View),
-    /// The recipe for a graph on this computer (spec 029).
-    Local,
-    /// A cluster of an organization: ↵ shows or hides its graphs; its panel copies its links.
-    Cluster {
-        plane: Entity<ControlPlane>,
-        organization: String,
-        organization_name: String,
-        cluster: ClusterView,
-        /// How it is shown: its state, and the operator file's target that names it.
-        shown: crate::organizations::ClusterRow,
-        expanded: bool,
-    },
-    /// What an organization's place in By cluster says instead of clusters: none yet, a read
-    /// that failed, a sign-in in no organization, clusters purged. The cases are data: its words,
-    /// the CLI command that helps, and whether Omnigraph Cloud's waitlist is offered.
-    Note {
-        organization_name: String,
-        says: String,
-        command: Option<String>,
-        waitlist: bool,
-        /// What ends it, when the person can: ↵ runs it.
-        act: Option<NoteAct>,
-    },
-    /// A graph of a cluster shown: ↵ opens it.
-    ClusterGraph {
-        plane: Entity<ControlPlane>,
-        organization: String,
-        organization_name: String,
-        cluster: ClusterView,
-        graph: String,
-    },
-}
-
-/// What a note's row runs: what ends a failed read, by who can end it ([`Remedy`]).
-#[derive(Clone)]
-pub(crate) struct NoteAct {
-    pub(crate) plane: Entity<ControlPlane>,
-    pub(crate) label: &'static str,
-    /// Signs in (again, or as another account); else reads the organizations again.
-    pub(crate) sign_in: bool,
-}
-
-impl NoteAct {
-    /// What ends `error` from `plane`, when the person can: sign in, sign in as another account,
-    /// or read again. One an admin or the operator ends is said in the note, with nothing to run.
-    pub(crate) fn ending(plane: &Entity<ControlPlane>, error: &ControlError) -> Option<Self> {
-        let (label, sign_in) = match error.remedy() {
-            Remedy::SignIn => ("Sign in", true),
-            Remedy::AnotherAccount => ("Sign in with another account", true),
-            Remedy::TryAgain => ("Try again", false),
-            Remedy::OrganizationAdmin | Remedy::PlaneOperator | Remedy::Gone => return None,
-        };
-        Some(Self {
-            plane: plane.clone(),
-            label,
-            sign_in,
-        })
-    }
-
-    fn run(&self, cx: &mut App) {
-        self.plane.update(cx, |plane, cx| {
-            if self.sign_in {
-                plane.sign_in(cx);
-            } else {
-                plane.read_clusters(cx);
-            }
-        });
-    }
 }
 
 /// Where a graph falls in the list while nothing is typed: the sections, each graph in the first
@@ -296,15 +176,15 @@ impl GraphRow {
     }
 
     /// What titles the row's group, in place of its kind's heading: in the Graphs tab's list its
-    /// section (Pinned, Recent, else the place it lives), and in Connections what the row is
-    /// for. In the All scope the graphs are one group among the types and commands, under the
-    /// graphs' own heading: a heading and a panel for every place would push the rest far down.
-    pub(crate) fn title(&self, view: View, graphs_tab: bool, cx: &App) -> Option<SharedString> {
+    /// section (Pinned, Recent, else the place it lives). In the All scope the graphs are one
+    /// group among the types and commands, under the graphs' own heading: a heading and a panel
+    /// for every place would push the rest far down.
+    pub(crate) fn title(&self, graphs_tab: bool, cx: &App) -> Option<SharedString> {
         match self {
             GraphRow::Listed { place, .. }
             | GraphRow::Offered { place, .. }
             | GraphRow::Served { place, .. }
-                if view == View::Graphs && graphs_tab =>
+                if graphs_tab =>
             {
                 let section = match self.pinnable() {
                     Some(address) => {
@@ -323,21 +203,6 @@ impl GraphRow {
                     Section::Place => place_words(place).into(),
                 })
             }
-            GraphRow::Server { source, .. } => Some(source.clone().into()),
-            GraphRow::SignIn { plane } => Some(format!("From {}", plane.read(cx).name()).into()),
-            GraphRow::Show(View::Graphs) => Some("Graphs".into()),
-            GraphRow::AddAddress { .. } => Some("Connect".into()),
-            GraphRow::OpenById { .. } => Some("Open by ID".into()),
-            GraphRow::Local => Some("On this computer".into()),
-            GraphRow::Cluster {
-                organization_name, ..
-            }
-            | GraphRow::ClusterGraph {
-                organization_name, ..
-            }
-            | GraphRow::Note {
-                organization_name, ..
-            } => Some(organization_name.clone().into()),
             _ => None,
         }
     }
@@ -345,44 +210,21 @@ impl GraphRow {
     /// Its tile's icon.
     pub(crate) fn icon(&self) -> IconName {
         match self {
-            GraphRow::Server { .. } | GraphRow::Served { .. } => IconName::Server,
+            GraphRow::Served { .. } => IconName::Server,
             GraphRow::Listed { place, .. } | GraphRow::Offered { place, .. } => match place {
                 Place::Cluster { .. } => IconName::Public,
                 Place::Server { .. } => IconName::Server,
             },
-            GraphRow::OpenById { .. } => IconName::Plus,
-            GraphRow::AddAddress { .. } => IconName::MagnifyingGlass,
-            GraphRow::SignIn { .. } => IconName::UserCheck,
-            GraphRow::Show(View::Connections) => IconName::Server,
-            GraphRow::Local => IconName::Terminal,
-            GraphRow::Show(View::Graphs) => IconName::ArrowLeft,
-            GraphRow::Cluster { expanded, .. } => {
-                if *expanded {
-                    IconName::ChevronDown
-                } else {
-                    IconName::ChevronRight
-                }
-            }
-            GraphRow::ClusterGraph { .. } => IconName::Blocks,
-            GraphRow::Note { .. } => IconName::Info,
+            GraphRow::Connections { .. } => IconName::Server,
         }
     }
 
-    /// Whether it is a graph or a cluster, which a count of matches counts; the others are ways
-    /// on (a view, a sign-in, the address typed, a note).
+    /// Whether it is a graph, which a count of matches counts; the other is the way on.
     pub(crate) fn is_result(&self) -> bool {
-        matches!(
-            self,
-            GraphRow::Listed { .. }
-                | GraphRow::Served { .. }
-                | GraphRow::Offered { .. }
-                | GraphRow::Server { .. }
-                | GraphRow::Cluster { .. }
-                | GraphRow::ClusterGraph { .. }
-        )
+        !matches!(self, GraphRow::Connections { .. })
     }
 
-    /// What its end says: a mark, a source, or what ↵ does.
+    /// What its end says: a mark, or the way on.
     pub(crate) fn end(&self) -> (String, bool) {
         match self {
             GraphRow::Listed {
@@ -397,17 +239,8 @@ impl GraphRow {
             GraphRow::Served { .. } => (String::new(), false),
             GraphRow::Offered { pinned: true, .. } => ("Pinned".into(), false),
             GraphRow::Offered { .. } => (String::new(), false),
-            GraphRow::Server { failure, .. } => {
-                (Need::Failure(failure.clone()).mark().to_owned(), true)
-            }
-            GraphRow::OpenById { graph: Some(_), .. } => ("Open".into(), false),
-            GraphRow::OpenById { graph: None, .. } => (String::new(), false),
-            GraphRow::AddAddress { .. } => ("Look up".into(), false),
-            GraphRow::SignIn { .. } => ("Sign in".into(), false),
-            GraphRow::Show(_) | GraphRow::Local => (String::new(), false),
-            GraphRow::Cluster { shown, .. } => (shown.meta.clone(), false),
-            GraphRow::Note { .. } => (String::new(), false),
-            GraphRow::ClusterGraph { .. } => (String::new(), false),
+            GraphRow::Connections { typed: Some(_), .. } => ("Look up".into(), false),
+            GraphRow::Connections { .. } => (String::new(), false),
         }
     }
 }
@@ -425,7 +258,7 @@ struct Failing {
 
 impl GraphRow {
     /// What its panel's offers act on, for a row whose connection can need the person.
-    fn failing(&self, cx: &App) -> Option<Failing> {
+    fn failing(&self) -> Option<Failing> {
         match self {
             GraphRow::Listed {
                 address,
@@ -442,18 +275,6 @@ impl GraphRow {
                     Some(Need::Failure(failure)) => Some(failure.clone()),
                     _ => None,
                 },
-            }),
-            GraphRow::Server {
-                connection,
-                place,
-                failure,
-                ..
-            } => Some(Failing {
-                connection: Some(connection.clone()),
-                at: connection.read(cx).server.at(),
-                address: None,
-                place: place.clone(),
-                failure: Some(failure.clone()),
             }),
             _ => None,
         }
@@ -509,10 +330,6 @@ struct Discovering {
 
 /// What the Graphs scope keeps while the palette is open.
 pub(crate) struct GraphsState {
-    /// What the scope lists.
-    pub(crate) view: View,
-    /// The clusters whose graphs are shown, by row key.
-    expanded: HashSet<String>,
     /// The clusters Studio has started to look into while the picker has been open, by row key,
     /// each once, and the control planes whose clusters it has asked to be read.
     discovered: HashSet<String>,
@@ -530,10 +347,6 @@ pub(crate) struct GraphsState {
     pub(crate) naming: Option<Address>,
     /// What the last action in the panel said, and whether it went wrong.
     pub(crate) said: Option<(SharedString, bool)>,
-    /// What answers at an address typed, while Studio looks.
-    probing: Option<Task<()>>,
-    /// The server a lookup found, highlighted once the rows are listed for the cleared text.
-    answered: Option<String>,
     /// Keeps the health of each server and cluster listed checked while the palette shows it.
     watches: Vec<ConnectionWatch>,
     _subscriptions: Vec<Subscription>,
@@ -559,8 +372,6 @@ impl GraphsState {
             editor
         });
         let mut state = Self {
-            view: View::Graphs,
-            expanded: HashSet::new(),
             discovered: HashSet::new(),
             read_planes: HashSet::new(),
             discovering: std::collections::HashMap::new(),
@@ -570,8 +381,6 @@ impl GraphsState {
             label,
             naming: None,
             said: None,
-            probing: None,
-            answered: None,
             watches: Vec::new(),
             _subscriptions: Vec::new(),
             observed: HashSet::new(),
@@ -743,8 +552,24 @@ fn place_at(
     }
 }
 
+/// Where `connection`'s graphs live, as a page names it: Settings › Connections says a server or
+/// a cluster as the graph's page does.
+pub fn place_of_connection(
+    connection: &Connection,
+    registry: &ConnectionRegistry,
+    cx: &App,
+) -> Place {
+    place_at(
+        &connection.server.at(),
+        None,
+        Some(connection),
+        registry,
+        cx,
+    )
+}
+
 /// A row's place, as words: "Organization · cluster", or a server's host.
-pub(crate) fn place_words(place: &Place) -> String {
+pub fn place_words(place: &Place) -> String {
     match place {
         Place::Cluster {
             organization,
@@ -783,7 +608,6 @@ pub(crate) fn boosted(cx: &App) -> Vec<String> {
 
 /// The rows of the Graphs scope for the text typed, with their candidates.
 pub(crate) fn rows(
-    state: &GraphsState,
     text: &str,
     here: Option<&Address>,
     cx: &App,
@@ -794,46 +618,8 @@ pub(crate) fn rows(
     };
     let registry = registry.read(cx);
     let typed = text.trim();
-    match state.view {
-        View::Graphs => graph_rows(registry, typed, here, cx, &mut out),
-        View::Connections => connection_rows(state, registry, typed, cx, &mut out),
-    }
+    graph_rows(registry, typed, here, cx, &mut out);
     out.into_iter().unzip()
-}
-
-/// The row that shows `view`, in a group of `group`.
-fn show_row(view: View, typed: &str, attention: usize, group: Group) -> (GraphRow, Candidate) {
-    let (label, key) = view.row(typed, attention);
-    (
-        GraphRow::Show(view),
-        Candidate {
-            label,
-            key: key.into(),
-            group,
-            also: String::new(),
-        },
-    )
-}
-
-/// A row for each control plane Studio holds with no sign-in.
-fn sign_in_rows(registry: &ConnectionRegistry, cx: &App, out: &mut Vec<(GraphRow, Candidate)>) {
-    for plane in &registry.control_planes {
-        let p = plane.read(cx);
-        if signed_in(p) {
-            continue;
-        }
-        out.push((
-            GraphRow::SignIn {
-                plane: plane.clone(),
-            },
-            Candidate {
-                label: format!("Sign in to {}", p.name()),
-                key: format!("sign-in:{}", p.key()),
-                group: Group::Way,
-                also: String::new(),
-            },
-        ));
-    }
 }
 
 /// The connection that reaches `at`, when Studio holds one.
@@ -949,60 +735,25 @@ fn offered_graphs(registry: &ConnectionRegistry, cx: &App) -> Vec<(Entry, String
     offered
 }
 
-/// The servers and clusters Studio holds that need the person (a sign-in, a token, access) or
-/// that do not answer, each as the row Connections lists them by: its panel holds the field or
-/// the button that fixes it, or Try again. The environment's server is left out: it is the
-/// development server's, and no row of the person's.
-fn server_rows(registry: &ConnectionRegistry, cx: &App) -> Vec<(GraphRow, Candidate)> {
-    let mut rows = Vec::new();
-    for connection in &registry.connections {
-        let c = connection.read(cx);
-        if c.server.source == ServerSource::Environment {
-            continue;
-        }
-        let Some(failure) = open_failure::connection_failure(c, cx) else {
-            continue;
-        };
-        let origin = registry.origin_for(connection, cx);
-        let source = match (&origin, &c.server.cluster) {
-            (Origin::ControlPlane, Some(cluster)) => format!(
-                "From {}",
-                registry
-                    .plane_at(&cluster.route, cx)
-                    .map(|plane| plane.read(cx).name())
-                    .unwrap_or_else(|| "a control plane".into())
-            ),
-            (Origin::Config { .. }, _) => "From your config file".to_owned(),
-            _ => format!("From {}", graph_list::server_name(&c.server.url)),
-        };
-        let place = place_at(&c.server.at(), None, Some(c), registry, cx);
-        rows.push((
-            GraphRow::Server {
-                connection: connection.clone(),
-                place: place.clone(),
-                failure,
-                source,
-            },
-            Candidate {
-                label: place_words(&place),
-                key: format!("server:{}", c.server.url),
-                group: Group::Offer,
-                also: String::new(),
-            },
-        ));
-    }
-    rows
-}
-
 /// How many things Connections holds that need the person: a server or cluster that asks for
-/// something or does not answer, and a control plane with no sign-in.
+/// something or does not answer, and a control plane with no sign-in. The environment's server
+/// is Studio's own development server, and no row of the person's.
 fn attention(registry: &ConnectionRegistry, cx: &App) -> usize {
     let planes = registry
         .control_planes
         .iter()
         .filter(|plane| !signed_in(plane.read(cx)))
         .count();
-    planes + server_rows(registry, cx).len()
+    let servers = registry
+        .connections
+        .iter()
+        .filter(|connection| {
+            let c = connection.read(cx);
+            c.server.source != ServerSource::Environment
+                && open_failure::connection_failure(c, cx).is_some()
+        })
+        .count();
+    planes + servers
 }
 
 /// The rows Graphs lists: every graph known or reachable, once each; and the way to Connections.
@@ -1164,263 +915,22 @@ fn graph_rows(
             .into_iter()
             .map(|(_, row, candidate)| (row, candidate)),
     );
-    out.push(show_row(
-        View::Connections,
-        typed,
-        attention(registry, cx),
-        Group::Way,
-    ));
-}
-
-/// The rows Connections lists: back to the graphs, the address typed, what needs the person
-/// (a server or cluster that asks for a token, a sign-in or a retry; a control plane to sign in
-/// to), each control plane's clusters, a graph to open by its id, and the recipe for a graph on
-/// this computer.
-fn connection_rows(
-    state: &GraphsState,
-    registry: &ConnectionRegistry,
-    typed: &str,
-    cx: &App,
-    out: &mut Vec<(GraphRow, Candidate)>,
-) {
-    out.push(show_row(View::Graphs, typed, 0, Group::Offer));
-    if looks_like_address(typed) {
-        out.push((
-            GraphRow::AddAddress {
-                url: typed.to_owned(),
-            },
-            Candidate {
-                label: format!("Look up {typed}"),
-                key: "add-address".into(),
-                group: Group::Offer,
-                also: String::new(),
-            },
-        ));
-    }
-    let mut servers = server_rows(registry, cx);
-    servers.sort_by_cached_key(|(row, candidate)| match row {
-        GraphRow::Server { source, .. } => (source.clone(), candidate.label.to_lowercase()),
-        _ => Default::default(),
-    });
-    out.extend(servers);
-    sign_in_rows(registry, cx, out);
-    cluster_rows(state, registry, cx, out);
-    // A server that lists no graphs to the person's credential is asked for the graph by its
-    // id: what was typed names it, else the row says to type it. These rows come after every
-    // row that names something the person has (a cluster, a server, a sign-in): what is typed
-    // to find one of those also reads as an id, and must not take the highlight from it.
-    if !looks_like_address(typed) {
-        let graph =
-            (!typed.is_empty() && !typed.contains(char::is_whitespace)).then(|| typed.to_owned());
-        for connection in &registry.connections {
-            let c = connection.read(cx);
-            if c.server.source == ServerSource::Environment || !c.listing_denied() {
-                continue;
-            }
-            let place = place_at(&c.server.at(), None, Some(c), registry, cx);
-            let label = match &graph {
-                Some(graph) => format!("Open {graph} on {}", place_words(&place)),
-                None => format!("Open a graph by its ID on {}", place_words(&place)),
-            };
-            out.push((
-                GraphRow::OpenById {
-                    connection: connection.clone(),
-                    place,
-                    graph: graph.clone(),
-                },
-                Candidate {
-                    label,
-                    key: format!("open-by-id:{}", c.server.url),
-                    group: Group::Offer,
-                    also: String::new(),
-                },
-            ));
-        }
-    }
+    let attention = attention(registry, cx);
+    let typed = looks_like_address(typed).then(|| typed.to_owned());
+    let label = match (&typed, attention) {
+        (Some(typed), _) => format!("Connect {typed}…"),
+        (None, 0) => "Connections…".to_owned(),
+        (None, attention) => format!("Connections… · {attention} to look at"),
+    };
     out.push((
-        GraphRow::Local,
+        GraphRow::Connections { typed, attention },
         Candidate {
-            label: "Make a graph on this computer".into(),
-            key: "local-graph".into(),
+            label,
+            key: "show:connections".into(),
             group: Group::Way,
             also: String::new(),
         },
     ));
-}
-
-/// The clusters Connections lists: each signed in control plane's organizations and their
-/// clusters, a cluster shown with its graphs.
-fn cluster_rows(
-    state: &GraphsState,
-    registry: &ConnectionRegistry,
-    cx: &App,
-    out: &mut Vec<(GraphRow, Candidate)>,
-) {
-    let managed = registry.operator().managed();
-    let note = |organization_name: String,
-                title: String,
-                says: String,
-                command,
-                waitlist,
-                act: Option<NoteAct>| {
-        let key = format!("note:{organization_name}:{title}");
-        (
-            GraphRow::Note {
-                organization_name,
-                says,
-                command,
-                waitlist,
-                act,
-            },
-            Candidate {
-                label: title,
-                key,
-                group: Group::Cluster,
-                also: String::new(),
-            },
-        )
-    };
-    for plane in &registry.control_planes {
-        let p = plane.read(cx);
-        if !signed_in(p) {
-            continue;
-        }
-        let organizations = match p.organizations() {
-            Some(Organizations::Listed(organizations)) => organizations,
-            Some(Organizations::Failed(error)) => {
-                out.push(note(
-                    p.name(),
-                    format!("{} could not list your organizations", p.name()),
-                    crate::organizations::failure(error, &p.name()),
-                    None,
-                    false,
-                    NoteAct::ending(plane, error),
-                ));
-                continue;
-            }
-            _ => continue,
-        };
-        if organizations.is_empty() {
-            let account = p.account_name().unwrap_or_else(|| "this account".into());
-            out.push(note(
-                p.name(),
-                "In no organization yet".into(),
-                crate::organizations::no_organizations(p, &account),
-                None,
-                crate::waitlist::offered(p),
-                None,
-            ));
-            continue;
-        }
-        for organization in organizations {
-            let id = &organization.organization_id;
-            let organization_name = p.organization_name(id);
-            let listed = match p.listing(id) {
-                Some(Listing::Listed(listed)) => listed,
-                Some(Listing::Failed(error)) => {
-                    out.push(note(
-                        organization_name.clone(),
-                        format!("{organization_name}'s clusters could not be read"),
-                        crate::organizations::failure(error, &organization_name),
-                        None,
-                        false,
-                        NoteAct::ending(plane, error),
-                    ));
-                    continue;
-                }
-                _ => continue,
-            };
-            let purged = listed
-                .data
-                .clusters
-                .iter()
-                .filter(|cluster| crate::organizations::is_purged(cluster))
-                .count();
-            let clusters: Vec<&ClusterView> = listed
-                .data
-                .clusters
-                .iter()
-                .filter(|cluster| !crate::organizations::is_purged(cluster))
-                .collect();
-            if clusters.is_empty() {
-                out.push(note(
-                    organization_name.clone(),
-                    "No clusters yet".into(),
-                    crate::organizations::NO_CLUSTERS.into(),
-                    Some(crate::organizations::create_command()),
-                    false,
-                    None,
-                ));
-            }
-            for cluster in clusters {
-                let key = cluster_key(p, id, &cluster.cluster_id);
-                let expanded = state.expanded.contains(&key);
-                out.push((
-                    GraphRow::Cluster {
-                        plane: plane.clone(),
-                        organization: id.clone(),
-                        organization_name: organization_name.clone(),
-                        cluster: cluster.clone(),
-                        shown: crate::organizations::cluster_row(cluster, &managed, &p.route, id),
-                        expanded,
-                    },
-                    Candidate {
-                        label: cluster.name.clone(),
-                        key: key.clone(),
-                        group: Group::Cluster,
-                        also: String::new(),
-                    },
-                ));
-                if !expanded {
-                    continue;
-                }
-                let identity = ClusterIdentity {
-                    route: p.route.clone(),
-                    organization: id.clone(),
-                    cluster_id: cluster.cluster_id.clone(),
-                    incarnation: cluster.incarnation.clone(),
-                };
-                let Some(at) = At::cluster(&identity) else {
-                    continue;
-                };
-                let connection = registry
-                    .connections
-                    .iter()
-                    .find(|connection| connection.read(cx).server.at() == at);
-                let graphs = connection
-                    .and_then(|c| c.read(cx).listed_graph_ids())
-                    .unwrap_or_default();
-                for graph in graphs {
-                    out.push((
-                        GraphRow::ClusterGraph {
-                            plane: plane.clone(),
-                            organization: id.clone(),
-                            organization_name: organization_name.clone(),
-                            cluster: cluster.clone(),
-                            graph: graph.clone(),
-                        },
-                        Candidate {
-                            // Under its cluster, a graph is named alone.
-                            label: graph.clone(),
-                            key: format!("{key}/{graph}"),
-                            group: Group::Cluster,
-                            also: String::new(),
-                        },
-                    ));
-                }
-            }
-            if purged > 0 {
-                out.push(note(
-                    organization_name.clone(),
-                    crate::organizations::purged_note(purged),
-                    "A purged cluster's data is gone; the control plane still lists it.".into(),
-                    None,
-                    false,
-                    None,
-                ));
-            }
-        }
-    }
 }
 
 impl CommandPalette {
@@ -1618,22 +1128,19 @@ impl CommandPalette {
     pub(crate) fn graphs_for_text(&mut self, cx: &mut Context<Self>) {
         self.list_graphs(cx);
         self.update_matches(cx);
-        if let Some(server) = self.graphs.as_mut().and_then(|state| state.answered.take()) {
-            self.select_server(&server, cx);
-        }
     }
 
     /// Puts the Graphs scope's rows, for the text typed, at the head of the fixed rows.
     fn list_graphs(&mut self, cx: &mut Context<Self>) {
-        let Some(state) = &self.graphs else {
+        if self.graphs.is_none() {
             return;
-        };
+        }
         let text = self.query.read(cx).text(cx);
         let here = self
             .session
             .as_ref()
             .map(|session| session.read(cx).address.clone());
-        let (rows, candidates) = rows(state, &text, here.as_ref(), cx);
+        let (rows, candidates) = rows(&text, here.as_ref(), cx);
         // The graph rows lead the fixed rows; the others keep their order after them.
         let mut kept_rows = Vec::new();
         let mut kept_candidates = Vec::new();
@@ -1699,23 +1206,11 @@ impl CommandPalette {
             return Some(("Save", false));
         }
         Some(match self.selected_graph_row()? {
-            GraphRow::Listed { .. }
-            | GraphRow::Served { .. }
-            | GraphRow::Offered { .. }
-            | GraphRow::ClusterGraph { .. } => ("Open", true),
-            GraphRow::OpenById { graph: Some(_), .. } => ("Open", true),
-            GraphRow::OpenById { graph: None, .. } => return None,
-            GraphRow::AddAddress { .. } => ("Look up", false),
-            // Its panel's field and buttons act; the row itself opens nothing.
-            GraphRow::Server { .. } => return None,
-            GraphRow::SignIn { .. } => ("Sign in", false),
-            GraphRow::Show(_) => ("Show", false),
-            GraphRow::Cluster { expanded: true, .. } => ("Hide graphs", false),
-            GraphRow::Cluster {
-                expanded: false, ..
-            } => ("Show graphs", false),
-            GraphRow::Note { act: Some(act), .. } => (act.label, false),
-            GraphRow::Local | GraphRow::Note { .. } => return None,
+            GraphRow::Listed { .. } | GraphRow::Served { .. } | GraphRow::Offered { .. } => {
+                ("Open", true)
+            }
+            GraphRow::Connections { typed: Some(_), .. } => ("Look up", false),
+            GraphRow::Connections { .. } => ("Show", false),
         })
     }
 
@@ -1737,193 +1232,19 @@ impl CommandPalette {
                 registry.update(cx, |registry, cx| registry.add_entry(entry, cx));
                 self.open_address(&address, keep, window, cx);
             }
-            GraphRow::OpenById {
-                connection,
-                graph: Some(graph),
-                ..
-            } => {
-                // Only tried: the list takes the graph once its window has read its schema, so a
-                // mistyped id, or a server that has no such graph, saves nothing.
-                let address = registry.update(cx, |registry, cx| {
-                    registry.try_graph(&connection, &graph, cx)
-                });
-                self.open_address(&address, keep, window, cx);
+            // The sources are Settings' page: this closes the picker and shows it, with an
+            // address typed put in its field.
+            GraphRow::Connections { typed, .. } => {
+                self.give_back_focus(window, cx);
+                cx.emit(gpui::DismissEvent);
+                window.dispatch_action(
+                    Box::new(OpenConnections {
+                        address: typed,
+                        plane: None,
+                    }),
+                    cx,
+                );
             }
-            // Nothing is typed: the panel says to type the graph's id.
-            GraphRow::OpenById { graph: None, .. } => {}
-            GraphRow::AddAddress { url } => self.add_address(url, window, cx),
-            GraphRow::SignIn { plane } => plane.update(cx, |plane, cx| plane.sign_in(cx)),
-            GraphRow::Show(view) => self.show_view(view, window, cx),
-            GraphRow::Note { act: Some(act), .. } => act.run(cx),
-            // The panel shows the recipe, the note's words and command, or what the server needs.
-            GraphRow::Local | GraphRow::Note { .. } | GraphRow::Server { .. } => {}
-            GraphRow::Cluster {
-                plane,
-                organization,
-                cluster,
-                ..
-            } => {
-                let key = cluster_key(plane.read(cx), &organization, &cluster.cluster_id);
-                let Some(state) = self.graphs.as_mut() else {
-                    return;
-                };
-                if !state.expanded.remove(&key) {
-                    state.expanded.insert(key);
-                    let connection = registry.update(cx, |registry, cx| {
-                        registry.open_cluster(&plane, &organization, &cluster, cx)
-                    });
-                    if let Some(connection) = connection {
-                        state.watch(&connection, cx);
-                        state.observe(&connection, cx);
-                    }
-                }
-                self.refresh_graphs(cx);
-            }
-            GraphRow::ClusterGraph {
-                plane,
-                organization,
-                cluster,
-                graph,
-                ..
-            } => {
-                let address = registry.update(cx, |registry, cx| {
-                    let connection = registry.open_cluster(&plane, &organization, &cluster, cx)?;
-                    Some(registry.add_graph(&connection, &graph, cx))
-                });
-                if let Some(address) = address {
-                    self.open_address(&address, keep, window, cx);
-                }
-            }
-        }
-    }
-
-    /// Shows `view` in place of the one shown. An address typed in Graphs goes to Connections
-    /// with it, which looks at it at once; every other way starts with nothing typed.
-    pub(crate) fn show_view(&mut self, view: View, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(state) = self.graphs.as_mut() else {
-            return;
-        };
-        let typed = self.query.read(cx).text(cx).trim().to_owned();
-        let carried =
-            (state.view == View::Graphs && view == View::Connections && looks_like_address(&typed))
-                .then_some(typed);
-        state.view = view;
-        state.said = None;
-        if view == View::Connections {
-            // Each organization's clusters are read once a sign-in is held; read them now when
-            // nothing is.
-            for plane in ConnectionRegistry::global(cx)
-                .read(cx)
-                .control_planes
-                .clone()
-            {
-                let unread = {
-                    let plane = plane.read(cx);
-                    signed_in(plane) && plane.organizations().is_none()
-                };
-                if unread {
-                    plane.update(cx, |plane, cx| plane.read_clusters(cx));
-                }
-            }
-        }
-        let placeholder = view.placeholder().unwrap_or(self.mode.placeholder());
-        self.query.update(cx, |query, cx| {
-            query.set_placeholder_text(placeholder, window, cx);
-            query.set_text(carried.clone().unwrap_or_default(), window, cx)
-        });
-        self.refresh_graphs(cx);
-        // The first row past the way back, or the address carried.
-        self.select((view == View::Connections) as usize, cx);
-        if let Some(url) = carried {
-            self.add_address(url, window, cx);
-        }
-    }
-
-    /// Add by address: what answers at `url` is added, a server to choose a graph of, a control
-    /// plane to sign in to (spec 053, Add by address).
-    fn add_address(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(state) = self.graphs.as_mut() else {
-            return;
-        };
-        if state.probing.is_some() {
-            return;
-        }
-        let registry = ConnectionRegistry::global(cx);
-        let probing = registry.read(cx).probe_address(&url, cx);
-        state.said = Some((format!("Looking at {url}…").into(), false));
-        state.probing = Some(cx.spawn_in(window, async move |this, cx| {
-            let found = probing.await;
-            this.update_in(cx, |this, window, cx| {
-                let registry = ConnectionRegistry::global(cx);
-                let server = match &found {
-                    Ok(Found::Server(url)) => Some(url.clone()),
-                    _ => None,
-                };
-                let said = match found {
-                    Ok(Found::Server(url)) => {
-                        let connection =
-                            registry.update(cx, |registry, cx| registry.add_server(&url, cx));
-                        if let Some(connection) = connection {
-                            connection.update(cx, |c, cx| c.connect_if_idle(cx));
-                            if let Some(state) = this.graphs.as_mut() {
-                                state.watch(&connection, cx);
-                                state.observe(&connection, cx);
-                            }
-                        }
-                        (
-                            format!(
-                                "An Omnigraph server answers at {}.",
-                                graph_list::server_name(&url)
-                            ),
-                            false,
-                        )
-                    }
-                    Ok(Found::ControlPlane(route)) => {
-                        let plane = registry
-                            .update(cx, |registry, cx| registry.add_control_plane(&route, cx));
-                        if let Some((plane, state)) = plane.zip(this.graphs.as_mut()) {
-                            state.observe(&plane, cx);
-                        }
-                        (
-                            format!(
-                                "Added the control plane {}: sign in to list its clusters.",
-                                graph_list::server_name(&route)
-                            ),
-                            false,
-                        )
-                    }
-                    Err(error) => (error, true),
-                };
-                if let Some(state) = this.graphs.as_mut() {
-                    state.probing = None;
-                    state.said = Some((said.0.into(), said.1));
-                }
-                // The highlight goes to what answered: the server's own row, or its first graph,
-                // so its panel says what comes next, once the cleared text lists the rows again.
-                if let Some(state) = this.graphs.as_mut() {
-                    state.answered = server;
-                }
-                if !said.1 {
-                    this.query
-                        .update(cx, |query, cx| query.set_text("", window, cx));
-                }
-                this.refresh_graphs(cx);
-            })
-            .ok();
-        }));
-        cx.notify();
-    }
-
-    /// Highlights the row of the server at `url`, or its first graph offered.
-    fn select_server(&mut self, url: &str, cx: &mut Context<Self>) {
-        let own = format!("server:{url}");
-        let graph = format!("offer:server:{url}/");
-        let at = self.matches.iter().position(|ranked| {
-            let key = &self.candidates[ranked.index].key;
-            *key == own || key.starts_with(&graph)
-        });
-        if let Some(at) = at {
-            self.select(at, cx);
         }
     }
 
@@ -1948,7 +1269,7 @@ impl CommandPalette {
     fn keep_token(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(connection) = self
             .selected_graph_row()
-            .and_then(|row| row.failing(cx))
+            .and_then(|row| row.failing())
             .and_then(|failing| failing.connection)
         else {
             return;
@@ -2226,7 +1547,7 @@ impl CommandPalette {
             address,
             place,
             failure,
-        }) = row.failing(cx)
+        }) = row.failing()
         else {
             return;
         };
@@ -2483,34 +1804,10 @@ impl CommandPalette {
                     }
                 }
             }
-            GraphRow::Server { place, failure, .. } => {
-                status = Some(Need::Failure(failure.clone()).mark().into());
-                self.failure_parts(
-                    failure,
-                    &place_words(place),
-                    place,
-                    &row,
-                    window,
-                    cx,
-                    &mut lines,
-                    &mut rows,
-                    &mut buttons,
-                );
-            }
             GraphRow::Offered { source, .. } => {
                 status = Some(source.clone().into());
                 lines.push(text("↵ opens it; ⌘↵ in a window of its own.".into()));
             }
-            GraphRow::OpenById { place, graph, .. } => lines.push(text(match graph {
-                Some(graph) => format!(
-                    "{} does not list its graphs to you. ↵ opens {graph} there if it is there.",
-                    place_words(place)
-                ),
-                None => format!(
-                    "{} does not list its graphs to you. Type a graph's ID to open it there.",
-                    place_words(place)
-                ),
-            })),
             GraphRow::Served { here, .. } => {
                 if *here {
                     status = Some("Open in this window".into());
@@ -2521,105 +1818,22 @@ impl CommandPalette {
                         .into(),
                 ));
             }
-            GraphRow::AddAddress { .. } => lines.push(text(
-                "↵ looks at what answers there: a server's graphs are then listed with the \
-                 others, a control plane asks you to sign in."
-                    .into(),
-            )),
-            GraphRow::Show(View::Connections) => lines.push(text(
-                "Connect a server or a control plane by its address, sign in, try again, or \
-                 open a graph by its ID."
-                    .into(),
-            )),
-            GraphRow::SignIn { plane } => lines.push(text(format!(
-                "Signs in to {} in your browser: the graphs of its clusters are then listed.",
-                plane.read(cx).name()
-            ))),
-            // A view's row says nothing of its own; what the last action said still shows.
-            GraphRow::Show(_) if state.said.is_none() => return None,
-            GraphRow::Show(_) => {}
-            GraphRow::Local => {
-                lines.push(text(
-                    "Paste this into your coding agent. It installs Omnigraph, makes a graph on \
-                     this computer and opens it here."
-                        .into(),
-                ));
-                rows.push(
-                    ds::prompt_field("local-prompt", crate::first_run::PROMPT, cx)
-                        .into_any_element(),
-                );
+            GraphRow::Connections { typed, attention } => {
+                lines.push(text(match (typed, attention) {
+                    (Some(typed), _) => format!(
+                        "↵ opens Settings › Connections with {typed} ready to look up: a \
+                         server's graphs are then listed with the others, a control plane asks \
+                         you to sign in."
+                    ),
+                    (None, 0) => "↵ opens Settings › Connections: every source of graphs, its \
+                                  sign-in, token and graphs."
+                        .to_owned(),
+                    (None, attention) => format!(
+                        "{attention} to look at. ↵ opens Settings › Connections, where each \
+                         source says what it needs."
+                    ),
+                }));
             }
-            GraphRow::Cluster { cluster, .. } => {
-                if cluster.data_endpoint.is_none() {
-                    lines.push(text(
-                        "This cluster has no data endpoint yet, so it has no graphs to open."
-                            .into(),
-                    ));
-                }
-                let copies = [
-                    ("Copy MCP link", cluster.mcp_url.clone()),
-                    ("Copy endpoint", cluster.data_endpoint.clone()),
-                    ("Copy cluster ID", Some(cluster.cluster_id.clone())),
-                ];
-                for (index, (label, value)) in copies.into_iter().enumerate() {
-                    let Some(value) = value else {
-                        continue;
-                    };
-                    buttons.push(
-                        button(&format!("cluster-copy-{index}"), label, ButtonStyle::Subtle)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
-                                if let Some(state) = this.graphs.as_mut() {
-                                    state.said = Some(("Copied.".into(), false));
-                                }
-                                cx.notify();
-                            })),
-                    );
-                }
-            }
-            GraphRow::Note {
-                says,
-                command,
-                waitlist,
-                act,
-                ..
-            } => {
-                lines.push(text(says.clone()));
-                if let Some(act) = act {
-                    let act = act.clone();
-                    buttons.push(
-                        button("note-act", act.label, ButtonStyle::Filled)
-                            .on_click(move |_, _, cx| act.run(cx)),
-                    );
-                }
-                if let Some(command) = command {
-                    rows.push(
-                        ds::command_field("command-note", command.clone(), cx).into_any_element(),
-                    );
-                }
-                if *waitlist {
-                    buttons.push(
-                        button(
-                            "note-waitlist",
-                            crate::waitlist::JOIN,
-                            ButtonStyle::Outlined,
-                        )
-                        .on_click(|_, window, cx| {
-                            window.dispatch_action(
-                                Box::new(studio_actions::workspace::JoinCloudWaitlist {
-                                    from: Some(
-                                        crate::waitlist::Surface::NoOrganizations
-                                            .content()
-                                            .to_owned(),
-                                    ),
-                                }),
-                                cx,
-                            )
-                        }),
-                    );
-                }
-            }
-            GraphRow::ClusterGraph { .. } => lines.push(text("↵ opens it.".into())),
         }
         let said = state.said.clone().map(|(words, error)| {
             if error {

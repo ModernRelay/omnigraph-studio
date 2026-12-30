@@ -10,6 +10,7 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
+use crate::connections_page::ConnectionsPage;
 use crate::graph_pages::{GraphPages, Page};
 use editor::{Editor, EditorEvent};
 use gpui::{
@@ -56,8 +57,10 @@ pub struct SettingsView {
     values: SettingsValues,
     /// Omnigraph Cloud's sign-in, under its address (spec 021).
     cloud: Entity<crate::cloud_settings::CloudPage>,
-    /// The Connections page (hidden graphs, the way to the picker's connections) and the Storage
-    /// page (clearing a graph's local workspace), spec 067.
+    /// Every source of graphs, with its sign-in, token and graphs (spec 068).
+    sources: Entity<ConnectionsPage>,
+    /// The hidden graphs, the end of the Connections page, and the Storage page (clearing a
+    /// graph's local workspace), spec 067.
     connections: Entity<GraphPages>,
     storage: Entity<GraphPages>,
     /// The window's graph changing, which the tab follows.
@@ -88,9 +91,9 @@ const KEY_SENDS: &str = "Lets Studio send a task's input to OpenRouter: a filter
 /// A dropdown's choices: each label and the value it sets.
 type Options = Rc<[(SharedString, Value)]>;
 
-/// The existing section of the server connection's settings, which also holds the graph
-/// picker's sources and hidden graphs (spec 067).
-pub(crate) const CONNECTION: &str = "Connection";
+/// The section of the server connection's settings, which leads with every source of graphs and
+/// ends with the hidden ones (specs 067 and 068).
+pub(crate) const CONNECTION: &str = "Connections";
 
 /// The section of what Studio keeps on this computer for a graph (spec 067).
 pub(crate) const STORAGE: &str = "Storage";
@@ -233,6 +236,7 @@ impl SettingsView {
             key_test: None,
             values: SettingsValues::of(StudioSettings::get(cx)),
             cloud: cx.new(crate::cloud_settings::CloudPage::new),
+            sources: cx.new(|cx| ConnectionsPage::new(window, cx)),
             connections: cx.new(|cx| GraphPages::new(Page::Connections, cx)),
             storage: cx.new(|cx| GraphPages::new(Page::Storage, cx)),
             _workspace_subscription: None,
@@ -260,6 +264,42 @@ impl SettingsView {
             }
             input.shown = text;
         }
+    }
+
+    /// Shows Settings › Connections, as the picker and a link ask for it: with `address` put in
+    /// the field for a lookup, and `plane`'s row marked as asking, with the keyboard in the
+    /// field.
+    pub fn show_connections(
+        &mut self,
+        address: Option<String>,
+        plane: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.section = Some(CONNECTION);
+        self.search
+            .update(cx, |search, cx| search.set_text("", window, cx));
+        self.sources
+            .update(cx, |sources, cx| sources.show(address, plane, window, cx));
+        cx.notify();
+    }
+
+    /// The section shown, for a test.
+    #[cfg(test)]
+    pub(crate) fn section(&self) -> Option<&'static str> {
+        self.section
+    }
+
+    /// What is typed in Connections' address field, for a test.
+    #[cfg(test)]
+    pub(crate) fn address_typed(&self, cx: &App) -> String {
+        self.sources.read(cx).address_text(cx)
+    }
+
+    /// Whether the keyboard is in Connections' address field, for a test.
+    #[cfg(test)]
+    pub(crate) fn address_has_keyboard(&self, window: &Window, cx: &App) -> bool {
+        self.sources.read(cx).address_focus(cx).is_focused(window)
     }
 
     /// The graph whose scope the tab offers: the window's, which can change while the tab is
@@ -1129,10 +1169,13 @@ impl Render for SettingsView {
             && !cloud_shown
             && !connections_shown
             && !storage_shown;
+        // The sources lead their page; a search finds them among the settings it lists.
+        let sources_first = connections_shown && !searching;
         let body = v_flex()
             .w_full()
             .max_w(px(ds::size::READING_WIDTH))
             .gap(px(space::BETWEEN))
+            .when(sources_first, |body| body.child(self.sources.clone()))
             .children(groups.into_iter().map(|(section, fields)| {
                 let count = fields.len();
                 v_flex()
@@ -1206,6 +1249,9 @@ impl Render for SettingsView {
                     .child(ds::card(cx).px(px(space::XL)).children(rows))
             }))
             .when(cloud_shown, |body| body.child(self.cloud.clone()))
+            .when(connections_shown && searching, |body| {
+                body.child(self.sources.clone())
+            })
             .when(connections_shown, |body| {
                 body.child(self.connections.clone())
             })
@@ -1492,6 +1538,7 @@ mod tests {
             studio_theme::init_test(cx);
             editor::init(cx);
             studio_settings::init_test(cx);
+            graph_store::ConnectionRegistry::init_for_tests(cx);
         });
         let (view, cx): (_, &mut VisualTestContext) =
             cx.add_window_view(|window, cx| SettingsView::new(None, crate::tell, window, cx));
@@ -1510,8 +1557,8 @@ mod tests {
             );
             assert_eq!(cx.debug_bounds("settings-nav").is_some(), !chips, "{width}");
             let page = cx
-                .debug_bounds("manage-connections")
-                .expect("the sources button");
+                .debug_bounds("connections-address")
+                .expect("the address field");
             assert!(
                 page.right() <= px(width) && page.left() >= px(0.),
                 "the button is inside the tab at {width}: {page:?}"

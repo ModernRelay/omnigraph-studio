@@ -1,6 +1,6 @@
 # 059: One list of graphs, and Connections apart
 
-Status: built 2026-12-26; its Remove… is replaced by [067](../067-graph-visibility/plan.md) (renumbered from 058, which spec 058 of #257 takes) (branch `feat/unified-graphs-b7`). Builds on [053](../053-graph-list/plan.md)
+Status: built 2026-12-26; its Connections view is replaced by Settings › Connections ([068](../068-connections-page/plan.md)); its Remove… is replaced by [067](../067-graph-visibility/plan.md) (renumbered from 058, which spec 058 of #257 takes) (branch `feat/unified-graphs-b7`). Builds on [053](../053-graph-list/plan.md)
 (its "Open a graph" is replaced by this plan's); leaves its list, sources, credentials, links and
 moves as they are.
 
