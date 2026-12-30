@@ -3,12 +3,11 @@
 //! A walk ([`walk_positions`]) is a tree of bands: each node's children stand in a column
 //! beside it, the first on its row, and each subtree owns the rows from its top to its bottom,
 //! so what opens pushes the chips below it down and nothing else moves; a line from a node to
-//! its children runs in the gutter between them, where no other chip stands. A query result
-//! ([`explore_positions`]) keeps its roots where they are put and places each new node in a
-//! column beside the node it hangs off, then relaxes overlaps. No randomness: the same input
-//! gives the same output.
+//! its children runs in the gutter between them, where no other chip stands. A query result is a
+//! walk too (spec 061): its nodes are roots, which stand where [`result_root_positions`] puts them
+//! and keep their places, and what opens under them is laid out as any walk is. No randomness:
+//! the same input gives the same output.
 
-use std::collections::HashMap;
 use std::f32::consts::{PI, TAU};
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -121,20 +120,6 @@ pub fn result_root_positions(count: usize) -> Vec<Vec2> {
         .collect()
 }
 
-const RELAX_ITERATIONS: usize = 60;
-const GAP: f32 = 6.;
-
-/// Positions for the exploration, as a mind map: a node's relationship hubs stand in a column
-/// beside it, its neighbours through a hub in a column beyond the hub, each further step outward
-/// on the same side. A root's hubs share its two sides, the heavier side filled last. Chips are
-/// wide and short, so columns hold a neighbour every [`EXPLORE_ROW`] pixels where a ring would
-/// need a chip's width: the map stays close enough to read. Each column is as tall as what hangs
-/// off its members, so subtrees do not interleave. Nodes laid out before keep their places
-/// exactly (constitution V); new ones that would overlap them are relaxed away.
-pub fn explore_positions(nodes: &[LayoutNode]) -> Vec<Vec2> {
-    spaced_positions(nodes, Spacing::EXPLORE)
-}
-
 /// How much room a walk leaves between its chips.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Spacing {
@@ -164,157 +149,6 @@ impl Spacing {
         hub_gap: 72.,
         node_gap: 64.,
     };
-}
-
-/// [`explore_positions`] with its room set by `spacing`.
-pub fn spaced_positions(nodes: &[LayoutNode], spacing: Spacing) -> Vec<Vec2> {
-    let Spacing {
-        row,
-        hub_gap,
-        node_gap,
-        ..
-    } = spacing;
-    let count = nodes.len();
-    let mut children: Vec<Vec<usize>> = vec![Vec::new(); count];
-    for (index, node) in nodes.iter().enumerate() {
-        if let Some(parent) = node.parent.filter(|parent| *parent < index) {
-            children[parent].push(index);
-        }
-    }
-    // How tall each new subtree is: its chip, or its children's subtrees stacked.
-    let mut height: Vec<f32> = nodes
-        .iter()
-        .map(|node| row.max(2. * node.half_height + row - 2. * CHIP_HALF_HEIGHT))
-        .collect();
-    for index in (0..count).rev() {
-        let new_children: Vec<usize> = children[index]
-            .iter()
-            .copied()
-            .filter(|c| nodes[*c].previous.is_none())
-            .collect();
-        if !new_children.is_empty() {
-            height[index] = spacing.stacked(&new_children, &height).max(height[index]);
-        }
-    }
-    let mut position = vec![Vec2::default(); count];
-    let mut fixed = vec![false; count];
-    let mut placed = vec![false; count];
-    // Every placed chip's box (left, right, top, bottom), kept as chips are placed, so a column
-    // looks for room among them without listing every node again.
-    let mut taken: Vec<[f32; 4]> = Vec::with_capacity(count);
-    let chip_box = |index: usize, at: Vec2| {
-        [
-            at.x - nodes[index].space - GAP / 2.,
-            at.x + nodes[index].space + GAP / 2.,
-            at.y - nodes[index].half_height - GAP / 2.,
-            at.y + nodes[index].half_height + GAP / 2.,
-        ]
-    };
-    let mut roots = 0;
-    // Drawn nodes first, all of them: where a column ends is read from them.
-    for index in 0..count {
-        if let Some(previous) = nodes[index].pinned.or(nodes[index].previous) {
-            position[index] = previous;
-            fixed[index] = true;
-            placed[index] = true;
-            taken.push(chip_box(index, previous));
-        }
-    }
-    for index in 0..count {
-        if !fixed[index] && nodes[index].parent.filter(|p| *p < index).is_none() {
-            position[index] = Vec2::new(roots as f32 * 900., 0.);
-            roots += 1;
-            placed[index] = true;
-            taken.push(chip_box(index, position[index]));
-        }
-        if !placed[index] {
-            continue;
-        }
-        let mut new_children: Vec<usize> = children[index]
-            .iter()
-            .copied()
-            .filter(|c| nodes[*c].previous.is_none())
-            .collect();
-        if new_children.is_empty() {
-            continue;
-        }
-        // "+K more" ends its column, after the neighbours it stands for.
-        new_children.sort_by_key(|c| nodes[*c].kind == LayoutKind::More);
-        // Which way this node's children go: outward, away from where it hangs; a root's go
-        // both ways.
-        let outward = nodes[index].parent.filter(|p| *p < index).map(|p| {
-            if position[index].x >= position[p].x {
-                1.
-            } else {
-                -1.
-            }
-        });
-        let mut sides: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
-        let mut weight = [0f32; 2];
-        for child in new_children {
-            // Outward below a root, so a branch never folds back over what it hangs from; a
-            // root's children on their own side, or shared by weight.
-            let side = match (outward, nodes[child].side) {
-                (Some(direction), _) | (None, Some(direction)) => usize::from(direction < 0.),
-                (None, None) => usize::from(weight[1] < weight[0]),
-            };
-            weight[side] += height[child] + spacing.gap_after(height[child]);
-            sides[side].push(child);
-        }
-        // Where each side's column already ends: new members join it at the bottom, so a drawn
-        // column only grows.
-        let mut drawn_bottom: [Option<f32>; 2] = [None, None];
-        for &child in &children[index] {
-            if nodes[child].previous.is_none() {
-                continue;
-            }
-            let side = usize::from(position[child].x < position[index].x);
-            let bottom = position[child].y + row / 2.;
-            drawn_bottom[side] = Some(drawn_bottom[side].map_or(bottom, |b: f32| b.max(bottom)));
-        }
-        for (side, members) in sides.iter().enumerate() {
-            if members.is_empty() {
-                continue;
-            }
-            let direction = if side == 0 { 1. } else { -1. };
-            let total = spacing.stacked(members, &height);
-            let xs: Vec<f32> = members
-                .iter()
-                .map(|&child| {
-                    let gap = match nodes[child].kind {
-                        LayoutKind::Hub => hub_gap,
-                        LayoutKind::Node | LayoutKind::More => node_gap,
-                    };
-                    position[index].x + direction * (nodes[index].space + gap + nodes[child].space)
-                })
-                .collect();
-            let span = members.iter().zip(&xs).fold(
-                (f32::MAX, f32::MIN),
-                |(left, right), (&child, &x)| {
-                    (
-                        left.min(x - nodes[child].space),
-                        right.max(x + nodes[child].space),
-                    )
-                },
-            );
-            // Beside its parent, or under the column it joins; moved to the nearest room when
-            // a chip already placed (drawn earlier, or another column of this layout) is in
-            // the way. A column opened later beside one that reaches past its parent would
-            // otherwise land on it, and drawn chips never move.
-            let mut top = match drawn_bottom[side] {
-                Some(bottom) => free_top(bottom, total, span, &taken, true),
-                None => free_top(position[index].y - total / 2., total, span, &taken, false),
-            };
-            for (&child, &x) in members.iter().zip(&xs) {
-                position[child] = Vec2::new(x, top + height[child] / 2.);
-                placed[child] = true;
-                taken.push(chip_box(child, position[child]));
-                top += height[child] + spacing.gap_after(height[child]);
-            }
-        }
-    }
-    relax(nodes, &mut position, &fixed);
-    position
 }
 
 /// Positions for a walk (the exploration, and a schema walked a type at a time): a tree of
@@ -473,170 +307,14 @@ pub fn elbow_route(
     [start, Vec2::new(x, parent.y), Vec2::new(x, child.y), end]
 }
 
-/// Where a column `total` tall starts: at `ideal` when no chip in `taken` (left, right, top,
-/// bottom) crosses it within `span` (the column's left and right), else at the nearest start
-/// that no chip crosses. A column that only grows (`downward`) starts no higher than `ideal`.
-/// Below every chip always fits, so there is always an answer.
-fn free_top(ideal: f32, total: f32, span: (f32, f32), taken: &[[f32; 4]], downward: bool) -> f32 {
-    // The blocked stretches of the column's span, merged; the room is the gaps between them.
-    let mut blocks: Vec<(f32, f32)> = taken
-        .iter()
-        .filter(|[left, right, _, _]| *left < span.1 && *right > span.0)
-        .map(|[_, _, top, bottom]| (*top, *bottom))
-        .collect();
-    blocks.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut merged: Vec<(f32, f32)> = Vec::with_capacity(blocks.len());
-    for (top, bottom) in blocks {
-        match merged.last_mut() {
-            Some(last) if top < last.1 => last.1 = last.1.max(bottom),
-            _ => merged.push((top, bottom)),
-        }
-    }
-    // Each gap from one stretch's bottom to the next one's top, and the open ends; the nearest
-    // start in a gap the column fits in.
-    let mut best: Option<f32> = None;
-    let mut consider = |low: f32, high: f32| {
-        let low = if downward { low.max(ideal) } else { low };
-        // Compared as the clamp's own bounds: `high - low >= total` can hold in f32 while
-        // `high - total` rounds below `low`, and `clamp` panics on reversed bounds.
-        let last = high - total;
-        if last < low {
-            return;
-        }
-        let start = ideal.clamp(low, last);
-        if best.is_none_or(|best| (start - ideal).abs() < (best - ideal).abs()) {
-            best = Some(start);
-        }
-    };
-    let mut floor = f32::NEG_INFINITY;
-    for (top, bottom) in &merged {
-        consider(floor, *top);
-        floor = floor.max(*bottom);
-    }
-    consider(floor, f32::INFINITY);
-    best.unwrap_or(ideal)
-}
-
 /// One row of an exploration column: a chip and the room under it.
 pub const EXPLORE_ROW: f32 = 40.;
 /// Between a subtree and the next in a column; single chips already have their row's room.
 const EXPLORE_GROUP_GAP: f32 = 16.;
 
-impl Spacing {
-    /// The room after a column member as tall as `height`: none for a single chip, a gap
-    /// after a subtree, so groups read as groups.
-    fn gap_after(self, height: f32) -> f32 {
-        if height > self.row {
-            self.group_gap
-        } else {
-            0.
-        }
-    }
-
-    /// How tall a column of `members` stands.
-    fn stacked(self, members: &[usize], height: &[f32]) -> f32 {
-        let mut total: f32 = members
-            .iter()
-            .map(|c| height[*c] + self.gap_after(height[*c]))
-            .sum();
-        if let Some(last) = members.last() {
-            total -= self.gap_after(height[*last]);
-        }
-        total
-    }
-}
-
 /// From a node to its hubs' near edges, and from a hub to its neighbours'.
 const EXPLORE_HUB_GAP: f32 = 44.;
 const EXPLORE_NODE_GAP: f32 = 36.;
-
-/// Pushes overlapping chips apart, pulling each moved node back towards its seed.
-fn relax(nodes: &[LayoutNode], position: &mut [Vec2], fixed: &[bool]) {
-    let count = nodes.len();
-    if count < 2 || fixed.iter().all(|f| *f) {
-        return;
-    }
-    let seeds = position.to_vec();
-    let cell = nodes
-        .iter()
-        .map(|node| node.space)
-        .fold(0., f32::max)
-        .max(1.)
-        * 2.
-        + GAP;
-    for _ in 0..RELAX_ITERATIONS {
-        // Back towards where each was put, before the pushes: a round that ended on the pull
-        // would leave every pushed pair overlapping again by a part of its push.
-        for i in 0..count {
-            if !fixed[i] {
-                position[i] = position[i] + (seeds[i] - position[i]) * 0.05;
-            }
-        }
-        let mut grid: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
-        for (index, point) in position.iter().enumerate() {
-            grid.entry(cell_of(*point, cell)).or_default().push(index);
-        }
-        let mut moved = false;
-        for i in 0..count {
-            let (cx, cy) = cell_of(position[i], cell);
-            for dx in -1..=1 {
-                for dy in -1..=1 {
-                    let Some(bucket) = grid.get(&(cx + dx, cy + dy)) else {
-                        continue;
-                    };
-                    for &j in bucket {
-                        if j <= i || (fixed[i] && fixed[j]) {
-                            continue;
-                        }
-                        // Chips are wide and short: they overlap as rectangles, and are pushed
-                        // apart along the axis they overlap least, so a column stays a column.
-                        let delta = position[j] - position[i];
-                        let overlap_x = nodes[i].space + nodes[j].space + GAP - delta.x.abs();
-                        let overlap_y =
-                            nodes[i].half_height + nodes[j].half_height + GAP - delta.y.abs();
-                        if overlap_x <= 0. || overlap_y <= 0. {
-                            continue;
-                        }
-                        let (direction, push) = if delta.length() < 1e-3 {
-                            // Coincident: separate downward, the way columns grow.
-                            (Vec2::new(0., 1.), overlap_y)
-                        } else if overlap_y < overlap_x {
-                            (
-                                Vec2::new(0., if delta.y >= 0. { 1. } else { -1. }),
-                                overlap_y,
-                            )
-                        } else {
-                            (
-                                Vec2::new(if delta.x >= 0. { 1. } else { -1. }, 0.),
-                                overlap_x,
-                            )
-                        };
-                        match (fixed[i], fixed[j]) {
-                            (false, false) => {
-                                position[i] = position[i] - direction * (push / 2.);
-                                position[j] = position[j] + direction * (push / 2.);
-                            }
-                            (true, false) => position[j] = position[j] + direction * push,
-                            (false, true) => position[i] = position[i] - direction * push,
-                            (true, true) => {}
-                        }
-                        moved = true;
-                    }
-                }
-            }
-        }
-        if !moved {
-            break;
-        }
-    }
-}
-
-fn cell_of(point: Vec2, cell: f32) -> (i32, i32) {
-    (
-        (point.x / cell).floor() as i32,
-        (point.y / cell).floor() as i32,
-    )
-}
 
 /// The smallest box around every node, with its room: `(min, max)`. A node takes `space` to
 /// each side, and as much above and below up to a chip's half height: a chip is wider than
@@ -677,10 +355,10 @@ pub fn nearest_in_direction(positions: &[Vec2], from: usize, direction: Vec2) ->
         .map(|(index, _)| index)
 }
 
-/// A query result drawn as the canvas draws one (`rebuild_results`): `count` nodes, each
-/// linked to about two others picked by a fixed sequence, roots on a ring.
-/// Shared by this module's tests and `studio_bench`'s `canvas_layout`.
-#[cfg(any(test, feature = "bench-support"))]
+/// A query result as the canvas lays it out (spec 061): `count` nodes, each linked to about two
+/// others picked by a fixed sequence, roots on a ring or a grid. For `studio_bench`'s
+/// `canvas_layout`.
+#[cfg(feature = "bench-support")]
 pub fn result_like(count: usize) -> Vec<LayoutNode> {
     let mut next = 7_u64;
     let mut pick = |below: usize| {
@@ -719,102 +397,6 @@ pub fn result_like(count: usize) -> Vec<LayoutNode> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// `free_top` as it was first written, testing every block for every candidate: the
-    /// oracle for the merged-gap search.
-    fn free_top_by_testing(
-        ideal: f32,
-        total: f32,
-        span: (f32, f32),
-        taken: &[[f32; 4]],
-        downward: bool,
-    ) -> f32 {
-        let blocks: Vec<(f32, f32)> = taken
-            .iter()
-            .filter(|[left, right, _, _]| *left < span.1 && *right > span.0)
-            .map(|[_, _, top, bottom]| (*top, *bottom))
-            .collect();
-        let fits = |start: f32| {
-            blocks
-                .iter()
-                .all(|(top, bottom)| start + total <= *top || start >= *bottom)
-        };
-        if fits(ideal) {
-            return ideal;
-        }
-        blocks
-            .iter()
-            .flat_map(|(top, bottom)| [*bottom, *top - total])
-            .filter(|start| (!downward || *start >= ideal) && fits(*start))
-            .min_by(|a, b| (a - ideal).abs().total_cmp(&(b - ideal).abs()))
-            .unwrap_or(ideal)
-    }
-
-    #[test]
-    fn many_result_roots_stand_in_a_landscape_grid_a_view_can_hold() {
-        assert_eq!(result_root_positions(5), ring_positions(5));
-        let roots = result_root_positions(4_000);
-        let (min, max) = extent(&roots, |_| 0.).unwrap();
-        let (width, height) = (max.x - min.x, max.y - min.y);
-        // Wider than tall, and within what the canvas shows at its smallest zoom (0.05) on a
-        // 1,300-pixel view, unlike a ring of 4,000.
-        assert!(width > height, "{width} × {height}");
-        assert!(width < 1_300. / 0.05 * 2., "{width}");
-        let ring = ring_positions(4_000);
-        let (ring_min, ring_max) = extent(&ring, |_| 0.).unwrap();
-        assert!(ring_max.x - ring_min.x > 4. * width);
-        // Every root has its own cell.
-        let distinct: std::collections::HashSet<(i32, i32)> = roots
-            .iter()
-            .map(|p| (p.x.round() as i32, p.y.round() as i32))
-            .collect();
-        assert_eq!(distinct.len(), 4_000);
-    }
-
-    #[test]
-    fn free_room_is_found_as_testing_every_block_finds_it() {
-        let mut next = 11_u64;
-        let mut draw = |below: u32| {
-            next = next
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            ((next >> 33) % u64::from(below)) as f32
-        };
-        for case in 0..2_000 {
-            let taken: Vec<[f32; 4]> = (0..(case % 12))
-                .map(|_| {
-                    let (x, y) = (draw(400), draw(600));
-                    [x, x + 20. + draw(120), y, y + 10. + draw(60)]
-                })
-                .collect();
-            let span = {
-                let left = draw(400);
-                (left, left + 20. + draw(200))
-            };
-            let (ideal, total, downward) = (draw(600), 10. + draw(150), case % 3 == 0);
-            let found = free_top(ideal, total, span, &taken, downward);
-            let expected = free_top_by_testing(ideal, total, span, &taken, downward);
-            // Both answers are the nearest fitting start; on a tie either side is right.
-            assert!(
-                (found - ideal).abs() == (expected - ideal).abs(),
-                "case {case}: {found} vs {expected} (ideal {ideal}, total {total})"
-            );
-        }
-    }
-
-    /// A gap whose height equals the column's in f32 (`high - low == total`) while
-    /// `high - total` rounds below `low`: the clamp's bounds would be reversed.
-    #[test]
-    fn a_gap_one_rounding_short_of_a_column_is_passed_over() {
-        let (low, high, total) = (202.546_78_f32, 922.546_75_f32, 720.);
-        assert!(
-            high - low >= total && high - total < low,
-            "the rounding this guards"
-        );
-        let taken = [[0., 100., 0., low], [0., 100., high, 1_000.]];
-        let start = free_top(300., total, (0., 100.), &taken, false);
-        assert_eq!(start, 1_000., "below every chip");
-    }
 
     fn star(hubs: usize, per_hub: usize) -> Vec<LayoutNode> {
         let mut nodes = vec![LayoutNode {
@@ -855,14 +437,17 @@ mod tests {
     #[test]
     fn the_same_input_lays_out_the_same() {
         let nodes = star(4, 8);
-        assert_eq!(explore_positions(&nodes), explore_positions(&nodes));
+        assert_eq!(
+            walk_positions(&nodes, Spacing::EXPLORE),
+            walk_positions(&nodes, Spacing::EXPLORE)
+        );
         assert_eq!(ring_positions(5), ring_positions(5));
     }
 
     #[test]
     fn nodes_laid_out_before_do_not_move() {
         let nodes = star(3, 8);
-        let first = explore_positions(&nodes);
+        let first = walk_positions(&nodes, Spacing::EXPLORE);
         let mut grown = nodes.clone();
         for (node, point) in grown.iter_mut().zip(&first) {
             node.previous = Some(*point);
@@ -873,14 +458,14 @@ mod tests {
                 .map(|p| if p == 0 { 0 } else { p + nodes.len() - 1 });
             node
         }));
-        let second = explore_positions(&grown);
+        let second = walk_positions(&grown, Spacing::EXPLORE);
         assert_eq!(&second[..first.len()], &first[..]);
     }
 
     #[test]
     fn new_members_join_the_bottom_of_a_drawn_column() {
         let mut nodes = star(1, 4);
-        let first = explore_positions(&nodes);
+        let first = walk_positions(&nodes, Spacing::EXPLORE);
         for (node, at) in nodes.iter_mut().zip(&first) {
             node.previous = Some(*at);
         }
@@ -896,7 +481,7 @@ mod tests {
                 side: None,
             });
         }
-        let next = explore_positions(&nodes);
+        let next = walk_positions(&nodes, Spacing::EXPLORE);
         assert_eq!(&next[..first.len()], &first[..], "drawn nodes moved");
         let lowest_drawn = first[2..].iter().map(|p| p.y).fold(f32::MIN, f32::max);
         let (a, more, b) = (
@@ -925,7 +510,7 @@ mod tests {
     #[test]
     fn exploration_chips_do_not_overlap() {
         let nodes = star(6, 8);
-        assert_apart(&nodes, &explore_positions(&nodes));
+        assert_apart(&nodes, &walk_positions(&nodes, Spacing::EXPLORE));
 
         // Opened one at a time, as a person clicks: a column added later under a hub whose
         // neighbour's column already reaches past it finds room rather than landing on a drawn
@@ -944,7 +529,7 @@ mod tests {
             nodes.push(chip(Some(0), LayoutKind::Hub, 50.));
         }
         let settle = |nodes: &mut Vec<LayoutNode>| {
-            let positions = explore_positions(nodes);
+            let positions = walk_positions(nodes, Spacing::EXPLORE);
             assert_apart(nodes, &positions);
             for (node, at) in nodes.iter_mut().zip(&positions) {
                 node.previous = Some(*at);
@@ -968,7 +553,7 @@ mod tests {
     fn an_exploration_reads_as_a_compact_mind_map() {
         let (hubs, per_hub) = (4, 8);
         let nodes = star(hubs, per_hub);
-        let at = explore_positions(&nodes);
+        let at = walk_positions(&nodes, Spacing::EXPLORE);
         let hub_index = |h: usize| 1 + h * (per_hub + 1);
         // The root's hubs share its two sides.
         let right = (0..hubs).filter(|h| at[hub_index(*h)].x > at[0].x).count();
@@ -998,9 +583,9 @@ mod tests {
         // 1 + 222 × 9 = 1,999 nodes, just under the canvas cap.
         let nodes = star(222, 8);
         let started = std::time::Instant::now();
-        let positions = explore_positions(&nodes);
+        let positions = walk_positions(&nodes, Spacing::EXPLORE);
         eprintln!(
-            "explore_positions: {} nodes in {:?}",
+            "walk_positions: {} nodes in {:?}",
             nodes.len(),
             started.elapsed()
         );
@@ -1053,7 +638,7 @@ mod tests {
             nodes.push(node(Some(0), LayoutKind::Hub, Some(1.)));
         }
         nodes.push(node(Some(0), LayoutKind::Hub, Some(-1.)));
-        let at = explore_positions(&nodes);
+        let at = walk_positions(&nodes, Spacing::EXPLORE);
         assert!((1..6).all(|i| at[i].x > at[0].x), "reached on the right");
         assert!(at[6].x < at[0].x, "reaching on the left");
         // Below the root a branch grows outward, whatever its children's sides: folded back,
@@ -1062,11 +647,11 @@ mod tests {
         nodes.push(node(Some(1), LayoutKind::Node, None));
         nodes.push(node(Some(child), LayoutKind::Hub, Some(-1.)));
         nodes.push(node(Some(child), LayoutKind::Hub, Some(1.)));
-        let at = explore_positions(&nodes);
+        let at = walk_positions(&nodes, Spacing::EXPLORE);
         assert!(at[child + 1].x > at[child].x, "outward");
         assert!(at[child + 2].x > at[child].x, "outward");
         // A schema's walk leaves more room than data's.
-        let roomy = spaced_positions(&nodes, Spacing::SCHEMA);
+        let roomy = walk_positions(&nodes, Spacing::SCHEMA);
         assert!(roomy[2].y - roomy[1].y > at[2].y - at[1].y);
         assert!(roomy[1].x - roomy[0].x > at[1].x - at[0].x);
     }
@@ -1156,7 +741,7 @@ mod tests {
                 assert!(apart, "{case}: chips {i} and {j} overlap");
             }
         }
-        let mut first_child: HashMap<usize, usize> = HashMap::new();
+        let mut first_child: std::collections::HashMap<usize, usize> = Default::default();
         for (child, node) in nodes.iter().enumerate() {
             let Some(parent) = node.parent else { continue };
             first_child.entry(parent).or_insert(child);

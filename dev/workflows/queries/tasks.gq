@@ -1,0 +1,54 @@
+query outstanding_tasks()
+  @description("Tasks nobody has finished yet")
+{
+    match { $t: Task  $t.status = "open" }
+    return { $t.slug, $t.title, $t.priority }
+    order { $t.priority desc, $t.slug }
+}
+
+query tasks_with_priority_at_least($priority: I32)
+  @description("Open tasks at or above a priority")
+{
+    match { $t: Task  $t.status = "open"  $t.priority >= $priority }
+    return { $t.slug, $t.title, $t.priority }
+    order { $t.priority desc, $t.slug }
+}
+
+query tasks_owned_by($owner: String)
+  @description("Open tasks one person owns")
+{
+    match {
+        $p: Person { slug: $owner }
+        $t ownedBy $p
+        $t.status = "open"
+    }
+    return { $t.slug, $t.title }
+    order { $t.slug }
+}
+
+query task_details($slug: String)
+  @description("One task, with the person who owns it")
+{
+    match {
+        $t: Task { slug: $slug }
+        $t ownedBy $p
+    }
+    return { $t.slug, $t.title, $t.status, $p.name as owner }
+}
+
+query open_tasks_with_owners()
+  @description("Open tasks beside the person who owns each")
+{
+    match {
+        $t: Task  $t.status = "open"
+        $t ownedBy $p
+    }
+    return { $t.slug, $t.title, $p.slug as owner }
+    order { $t.slug }
+}
+
+query close_task($slug: String)
+  @description("Mark one task done")
+{
+    update Task set { status: "done" } where slug = $slug
+}

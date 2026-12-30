@@ -228,6 +228,23 @@ pub struct GraphOverrides {
     /// types show the default card (spec 048, "Format").
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub cards: BTreeMap<String, CardFormat>,
+    /// For a stored read, the node type each of its result columns holds the key of, by
+    /// column, where the person said so (spec 060): `{"outstanding_tasks": {"t.slug": "Task"}}`.
+    /// The catalog does not say which node a column names until Omnigraph adds it (E43).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub row_nodes: BTreeMap<String, BTreeMap<String, String>>,
+    /// For a stored read, the result column whose text names the nodes a linked key column holds,
+    /// by key column, where the person chose one (spec 061): `{"outstanding_tasks": {"t.slug":
+    /// "t.title"}}` shows "Fix the export timeout" for `t-103` in a tree and on a canvas. Never
+    /// guessed from a column's name; a column the result no longer has is ignored.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub row_labels: BTreeMap<String, BTreeMap<String, String>>,
+    /// For a stored query, the node type each of its `String` parameters takes the key of, by
+    /// parameter, where the person said so (spec 060): `{"close_task": {"slug": "Task"}}`. The
+    /// query is then offered on that type's nodes, with the node's key filled in. The catalog
+    /// does not say which node a parameter names until Omnigraph adds it (E68).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub node_params: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 /// What a type's cards show (spec 048, "Format"): their fields in order, their cover, the
@@ -396,44 +413,261 @@ pub struct SavedView {
     /// Column keys in the order the table shows them; empty is schema order.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub order: Vec<String>,
+    /// A query view of a stored read the person put into branch review (spec 060): a branch's
+    /// review shows how its answer, with these values, changes between the commits reviewed.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub in_review: bool,
 }
 
-/// The query a view runs (spec 024): a stored query the server serves by name, or one query of
-/// a `.gq` file, with the values of its parameters. The parameters are the view's filters.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(default)]
+/// How a view arranges the rows and columns of an answer it already holds (spec 063): the
+/// fields of a [`SavedView`] that say which rows, in what order, grouped how, and which columns.
+/// One value, so the tab's working copy, the saved view and a review's watch all compare and
+/// copy the same five fields.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Arrangement {
+    pub filters: Vec<SavedFilter>,
+    pub sort: Option<SavedSort>,
+    pub group_by: Option<String>,
+    pub hidden: Vec<String>,
+    pub order: Vec<String>,
+}
+
+impl Arrangement {
+    /// Whether it changes nothing: every row, in the order read, every column.
+    pub fn is_plain(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Whether it narrows, orders or groups rows (what needs the whole answer), not only which
+    /// columns show.
+    pub fn touches_rows(&self) -> bool {
+        !self.filters.is_empty() || self.sort.is_some() || self.group_by.is_some()
+    }
+
+    /// The same arrangement, whatever order its hidden keys were listed in.
+    pub fn same_as(&self, other: &Arrangement) -> bool {
+        let sorted = |a: &Arrangement| {
+            let mut hidden = a.hidden.clone();
+            hidden.sort();
+            hidden
+        };
+        self.filters == other.filters
+            && self.sort == other.sort
+            && self.group_by == other.group_by
+            && self.order == other.order
+            && sorted(self) == sorted(other)
+    }
+}
+
+/// Where a view's rows come from (spec 024, 065): exactly one of a stored query, a query of a
+/// `.gq` file, or a query the view holds itself. Settings are the person's text, so a record that
+/// names none of them or several is read as [`ViewSource::Unusable`], kept as written and never
+/// run, rather than guessed at by which field comes first.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ViewSource {
+    /// A stored query the server serves by name.
+    Stored(String),
+    /// A query of a `.gq` file, by the file's path, named by [`ViewQuery::name`].
+    File(String),
+    /// A query the view holds itself, as written in a scratch tab (spec 065): the one
+    /// declaration with only what it needs ahead of it, exactly as the answer the view was made
+    /// from ran, named by [`ViewQuery::name`]. It is read before it runs.
+    Inline(String),
+    /// What the settings hold names no source, or more than one, or a query without its name.
+    Unusable(Unusable),
+}
+
+/// The fields of a view's query as the settings hold them, for a record that names no one source.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Unusable {
+    stored: String,
+    file: String,
+    text: String,
+}
+
+impl Unusable {
+    /// Why the view cannot run, in words.
+    pub fn why(&self, name: &str) -> &'static str {
+        let named = [&self.stored, &self.file, &self.text]
+            .iter()
+            .filter(|field| !field.is_empty())
+            .count();
+        match named {
+            0 => "it names no query to run",
+            1 if name.is_empty() => "it does not name the query in its file or text",
+            _ => "it names more than one source for its query",
+        }
+    }
+}
+
+/// The query a view runs (spec 024): its [`ViewSource`], the query's name where the source holds
+/// several, and the values of its parameters. The parameters are the view's filters.
+///
+/// Settings keep it flat, as they always have: `stored`, or `file` and `name`, or `text` and
+/// `name`, and `params`; see [`ViewQueryWire`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(from = "ViewQueryWire", into = "ViewQueryWire")]
+#[schemars(with = "ViewQueryWire")]
 pub struct ViewQuery {
-    /// The stored query's name in the graph's catalog; empty in a view of a file's query.
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub stored: String,
-    /// The `.gq` file whose query the view runs, by its path; empty in a view of a stored query.
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub file: String,
-    /// The name of the query in `file` the view runs.
-    #[serde(skip_serializing_if = "String::is_empty")]
+    pub source: ViewSource,
+    /// The name of the query in a file or in held text; empty for a stored query.
     pub name: String,
     /// The parameters' values, as the parameter bar holds them.
+    pub params: serde_json::Map<String, serde_json::Value>,
+}
+
+/// A view's query as the settings file writes it: the one shape every release read and wrote.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct ViewQueryWire {
+    /// The stored query's name in the graph's catalog.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub stored: String,
+    /// The `.gq` file whose query the view runs, by its path.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub file: String,
+    /// The name of the query in `file`, or in `text`, the view runs.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    /// A query the view holds itself (spec 065).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub text: String,
     #[serde(skip_serializing_if = "serde_json::Map::is_empty")]
     pub params: serde_json::Map<String, serde_json::Value>,
 }
 
-impl ViewQuery {
-    /// What the view runs, as a row's tooltip says it: the stored query's name, or the file's
-    /// query as `people in people.gq`.
-    pub fn label(&self) -> String {
-        if self.file.is_empty() {
-            return self.stored.clone();
+impl From<ViewQueryWire> for ViewQuery {
+    fn from(wire: ViewQueryWire) -> Self {
+        let ViewQueryWire {
+            stored,
+            file,
+            name,
+            text,
+            params,
+        } = wire;
+        let named = [&stored, &file, &text]
+            .iter()
+            .filter(|field| !field.is_empty())
+            .count();
+        let source = match (named, name.is_empty()) {
+            (1, _) if !stored.is_empty() => ViewSource::Stored(stored),
+            (1, false) if !file.is_empty() => ViewSource::File(file),
+            (1, false) => ViewSource::Inline(text),
+            _ => ViewSource::Unusable(Unusable { stored, file, text }),
+        };
+        ViewQuery {
+            source,
+            name,
+            params,
         }
-        let file = std::path::Path::new(&self.file)
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| self.file.clone());
-        format!("{} in {file}", self.name)
+    }
+}
+
+impl From<ViewQuery> for ViewQueryWire {
+    fn from(query: ViewQuery) -> Self {
+        let mut wire = ViewQueryWire {
+            name: query.name,
+            params: query.params,
+            ..Default::default()
+        };
+        match query.source {
+            ViewSource::Stored(stored) => wire.stored = stored,
+            ViewSource::File(file) => wire.file = file,
+            ViewSource::Inline(text) => wire.text = text,
+            ViewSource::Unusable(Unusable { stored, file, text }) => {
+                (wire.stored, wire.file, wire.text) = (stored, file, text)
+            }
+        }
+        wire
+    }
+}
+
+impl ViewQuery {
+    fn of(source: ViewSource, name: String) -> Self {
+        ViewQuery {
+            source,
+            name,
+            params: serde_json::Map::new(),
+        }
     }
 
-    /// The view runs a query of a `.gq` file, not a stored one.
-    pub fn is_file(&self) -> bool {
-        !self.file.is_empty()
+    /// A view of the stored query `stored`.
+    pub fn stored(stored: impl Into<String>) -> Self {
+        Self::of(ViewSource::Stored(stored.into()), String::new())
+    }
+
+    /// A view of the query `name` of the file at `path`.
+    pub fn file(path: impl Into<String>, name: impl Into<String>) -> Self {
+        Self::of(ViewSource::File(path.into()), name.into())
+    }
+
+    /// A view that holds the query `name` as `text`.
+    pub fn inline(text: impl Into<String>, name: impl Into<String>) -> Self {
+        Self::of(ViewSource::Inline(text.into()), name.into())
+    }
+
+    /// With these parameter values.
+    pub fn with_params(mut self, params: serde_json::Map<String, serde_json::Value>) -> Self {
+        self.params = params;
+        self
+    }
+
+    /// The stored query's name, when the source is one.
+    pub fn stored_name(&self) -> Option<&str> {
+        match &self.source {
+            ViewSource::Stored(name) => Some(name),
+            _ => None,
+        }
+    }
+
+    /// The file's path, when the source is a file's query.
+    pub fn file_path(&self) -> Option<&str> {
+        match &self.source {
+            ViewSource::File(path) => Some(path),
+            _ => None,
+        }
+    }
+
+    /// Moves a file's query to `path`; any other source is left as it is.
+    pub fn set_file_path(&mut self, path: String) {
+        if let ViewSource::File(file) = &mut self.source {
+            *file = path;
+        }
+    }
+
+    /// What the view runs, as a row's tooltip says it: the stored query's name, the file's
+    /// query as `people in people.gq`, or the scratch query's name.
+    pub fn label(&self) -> String {
+        match &self.source {
+            ViewSource::Stored(stored) => stored.clone(),
+            ViewSource::File(path) => {
+                let file = std::path::Path::new(path)
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.clone());
+                format!("{} in {file}", self.name)
+            }
+            ViewSource::Inline(_) => format!("{} (scratch query)", self.name),
+            ViewSource::Unusable(_) => "a query it cannot run".to_owned(),
+        }
+    }
+
+    /// Why the view cannot run, when the settings name no one source for it.
+    pub fn fault(&self) -> Option<&'static str> {
+        match &self.source {
+            ViewSource::Unusable(fault) => Some(fault.why(&self.name)),
+            _ => None,
+        }
+    }
+
+    /// Whether `other` runs the same query with the same values: a query's text is the same
+    /// whatever whitespace trails it, which a declaration read from an editor does not have.
+    pub fn same_as(&self, other: &ViewQuery) -> bool {
+        let same_source = match (&self.source, &other.source) {
+            (ViewSource::Inline(a), ViewSource::Inline(b)) => a.trim_end() == b.trim_end(),
+            (a, b) => a == b,
+        };
+        same_source && self.name == other.name && self.params == other.params
     }
 }
 
@@ -461,6 +695,29 @@ impl SavedView {
             format!("{}/{}", self.type_name, self.name)
         } else {
             self.id.clone()
+        }
+    }
+
+    /// How the view arranges an answer's rows and columns.
+    pub fn arrangement(&self) -> Arrangement {
+        Arrangement {
+            filters: self.filters.clone(),
+            sort: self.sort.clone(),
+            group_by: self.group_by.clone(),
+            hidden: self.hidden.clone(),
+            order: self.order.clone(),
+        }
+    }
+
+    /// The view with `arrangement` in place of its own.
+    pub fn arranged(self, arrangement: Arrangement) -> SavedView {
+        SavedView {
+            filters: arrangement.filters,
+            sort: arrangement.sort,
+            group_by: arrangement.group_by,
+            hidden: arrangement.hidden,
+            order: arrangement.order,
+            ..self
         }
     }
 
@@ -511,6 +768,25 @@ pub struct SavedFilter {
 pub struct SavedSort {
     pub property: String,
     pub descending: bool,
+}
+
+/// Sets or clears one entry of a two-level map, leaving no empty level.
+fn set_link(
+    links: &mut BTreeMap<String, BTreeMap<String, String>>,
+    outer: &str,
+    inner: &str,
+    value: Option<String>,
+) {
+    let level = links.entry(outer.to_owned()).or_default();
+    match value {
+        Some(value) => {
+            level.insert(inner.to_owned(), value);
+        }
+        None => {
+            level.remove(inner);
+        }
+    }
+    links.retain(|_, level| !level.is_empty());
 }
 
 impl GraphOverrides {
@@ -982,6 +1258,17 @@ impl StudioSettings {
     /// Saves a new view of a stored query for a graph, named `name`, opening as a table.
     /// Returns its id, or `None` when the name is blank or another view of the graph has it.
     pub fn save_query_view(&mut self, graph: &str, name: &str, query: ViewQuery) -> Option<String> {
+        self.save_arranged_view(graph, name, query, Arrangement::default())
+    }
+
+    /// As [`Self::save_query_view`], arranging the answer as `arrangement` does (spec 063).
+    pub fn save_arranged_view(
+        &mut self,
+        graph: &str,
+        name: &str,
+        query: ViewQuery,
+        arrangement: Arrangement,
+    ) -> Option<String> {
         let name = name.trim();
         if name.is_empty() || self.view_name_taken(graph, name, None) {
             return None;
@@ -991,7 +1278,8 @@ impl StudioSettings {
             name: name.to_owned(),
             query: Some(query),
             ..SavedView::default()
-        };
+        }
+        .arranged(arrangement);
         let id = view.id.clone();
         self.graphs
             .entry(graph.to_owned())
@@ -1031,6 +1319,9 @@ impl StudioSettings {
             id: view.key(),
             name: view.name.clone(),
             shape: view.shape,
+            // Whether a review shows it is the person's choice about the view, not part of
+            // what the tab changed.
+            in_review: view.in_review,
             ..shown.clone()
         };
         true
@@ -1152,6 +1443,102 @@ impl StudioSettings {
             }
         }
         self.graphs.retain(|_, overrides| !overrides.is_empty());
+    }
+
+    /// The links of the stored read `query`'s columns, borrowed: what a frame reads (spec 060).
+    pub fn row_node_links(&self, graph: &str, query: &str) -> Option<&BTreeMap<String, String>> {
+        self.graphs.get(graph)?.row_nodes.get(query)
+    }
+
+    /// The display column chosen for each linked key column of the stored read `query`, by key
+    /// column (spec 061), borrowed.
+    pub fn row_label_links(&self, graph: &str, query: &str) -> Option<&BTreeMap<String, String>> {
+        self.graphs.get(graph)?.row_labels.get(query)
+    }
+
+    /// Says the text of `display` names the nodes `key_column` holds the key of, or nothing with
+    /// `None`.
+    pub fn set_row_label(
+        &mut self,
+        graph: &str,
+        query: &str,
+        key_column: &str,
+        display: Option<String>,
+    ) {
+        let overrides = self.graphs.entry(graph.to_owned()).or_default();
+        set_link(&mut overrides.row_labels, query, key_column, display);
+        self.graphs.retain(|_, overrides| !overrides.is_empty());
+    }
+
+    /// Every stored query's parameter links of a graph, borrowed: what a frame reads without
+    /// copying the map (spec 060).
+    pub fn node_param_links(
+        &self,
+        graph: &str,
+    ) -> Option<&BTreeMap<String, BTreeMap<String, String>>> {
+        let links = &self.graphs.get(graph)?.node_params;
+        (!links.is_empty()).then_some(links)
+    }
+
+    /// The node type each column of the stored read `query` holds the key of, by column
+    /// (spec 060).
+    pub fn row_nodes(&self, graph: &str, query: &str) -> BTreeMap<String, String> {
+        self.graphs
+            .get(graph)
+            .and_then(|overrides| overrides.row_nodes.get(query))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Says column `column` of the stored read `query` holds the key of `type_name`'s nodes, or
+    /// nothing with `None`.
+    pub fn set_row_node(
+        &mut self,
+        graph: &str,
+        query: &str,
+        column: &str,
+        type_name: Option<String>,
+    ) {
+        let overrides = self.graphs.entry(graph.to_owned()).or_default();
+        // A key column taken back names no nodes, so nothing shows them by another column.
+        if type_name.is_none() {
+            set_link(&mut overrides.row_labels, query, column, None);
+        }
+        set_link(&mut overrides.row_nodes, query, column, type_name);
+        self.graphs.retain(|_, overrides| !overrides.is_empty());
+    }
+
+    /// Every stored query's parameters that take a node's key, by query, then parameter, with
+    /// the node type each names (spec 060).
+    pub fn node_params(&self, graph: &str) -> BTreeMap<String, BTreeMap<String, String>> {
+        self.graphs
+            .get(graph)
+            .map(|overrides| overrides.node_params.clone())
+            .unwrap_or_default()
+    }
+
+    /// Says parameter `param` of the stored query `query` takes the key of `type_name`'s
+    /// nodes, or nothing with `None`.
+    pub fn set_node_param(
+        &mut self,
+        graph: &str,
+        query: &str,
+        param: &str,
+        type_name: Option<String>,
+    ) {
+        let overrides = self.graphs.entry(graph.to_owned()).or_default();
+        set_link(&mut overrides.node_params, query, param, type_name);
+        self.graphs.retain(|_, overrides| !overrides.is_empty());
+    }
+
+    /// Puts the view with `id` into branch review, or takes it out (spec 060). False when the
+    /// graph has no such view.
+    pub fn set_view_in_review(&mut self, graph: &str, id: &str, in_review: bool) -> bool {
+        let Some(view) = self.view_mut(graph, id) else {
+            return false;
+        };
+        view.in_review = in_review;
+        true
     }
 
     /// Removes a graph's view of a type by name.
@@ -2014,11 +2401,7 @@ mod tests {
         );
         let mut params = serde_json::Map::new();
         params.insert("city".into(), serde_json::json!("Berlin"));
-        let query = ViewQuery {
-            stored: "people_in".into(),
-            params,
-            ..Default::default()
-        };
+        let query = ViewQuery::stored("people_in").with_params(params);
         assert_eq!(
             settings.save_query_view("dev/k", "Founders", query.clone()),
             None,
@@ -2340,6 +2723,186 @@ mod tests {
         let cleared = document::edit(&rewritten, &moved, &reset).unwrap();
         assert_eq!(read_clean(&cleared), before, "{cleared}");
         assert!(!cleared.contains("written"), "{cleared}");
+    }
+
+    /// Spec 060: what the person said of a graph's stored queries is kept per graph, and taking
+    /// it back leaves no entry; a view's place in review survives a change of its values.
+    #[test]
+    fn node_links_and_review_are_kept_per_graph() {
+        let mut settings = StudioSettings::default();
+        settings.set_row_node("local/tasks", "outstanding", "t.slug", Some("Task".into()));
+        settings.set_node_param("local/tasks", "close_task", "slug", Some("Task".into()));
+        assert_eq!(
+            settings.row_nodes("local/tasks", "outstanding")["t.slug"],
+            "Task"
+        );
+        assert!(settings.row_nodes("local/other", "outstanding").is_empty());
+        assert_eq!(
+            settings.node_params("local/tasks")["close_task"]["slug"],
+            "Task"
+        );
+        // A display column for a linked key (spec 061): kept per graph and query, and taking
+        // the key's link back takes it too.
+        settings.set_row_label(
+            "local/tasks",
+            "outstanding",
+            "t.slug",
+            Some("t.title".into()),
+        );
+        assert_eq!(
+            settings
+                .row_label_links("local/tasks", "outstanding")
+                .unwrap()["t.slug"],
+            "t.title"
+        );
+        assert!(
+            settings
+                .row_label_links("local/other", "outstanding")
+                .is_none()
+        );
+        settings.set_row_node("local/tasks", "outstanding", "t.slug", None);
+        assert!(
+            settings
+                .row_label_links("local/tasks", "outstanding")
+                .is_none()
+        );
+        settings.set_row_node("local/tasks", "outstanding", "t.slug", Some("Task".into()));
+        let text = serde_json::to_string(&settings).unwrap();
+        assert_eq!(read_clean(&text), settings);
+        settings.set_row_node("local/tasks", "outstanding", "t.slug", None);
+        settings.set_node_param("local/tasks", "close_task", "slug", None);
+        assert!(settings.graphs.is_empty(), "nothing said leaves no entry");
+
+        let id = settings
+            .save_query_view(
+                "local/tasks",
+                "Outstanding",
+                ViewQuery::stored("outstanding"),
+            )
+            .expect("a view");
+        assert!(!settings.view("local/tasks", &id).unwrap().in_review);
+        assert!(settings.set_view_in_review("local/tasks", &id, true));
+        let shown = SavedView {
+            query: Some(ViewQuery::stored("outstanding")),
+            ..SavedView::default()
+        };
+        assert!(settings.update_view("local/tasks", &id, &shown));
+        assert!(settings.view("local/tasks", &id).unwrap().in_review);
+        assert!(!settings.set_view_in_review("local/tasks", "nope", true));
+    }
+
+    /// A view's query is exactly one source (spec 065), written flat as it always was: existing
+    /// settings read as they did, a scratch view holds its text, and a record that names none or
+    /// several is kept as written, said unusable, and never guessed at by which field comes first.
+    #[test]
+    fn a_views_query_is_exactly_one_source_in_the_flat_shape() {
+        let text = "query all() { match { $p: Person } return { $p.slug, $p.name } }\n";
+        let read = |json: serde_json::Value| -> ViewQuery { serde_json::from_value(json).unwrap() };
+        // The shapes every release wrote.
+        let stored = read(serde_json::json!({"stored": "outstanding", "params": {"n": 1}}));
+        assert_eq!(stored.stored_name(), Some("outstanding"));
+        assert_eq!(stored.params["n"], 1);
+        let file = read(serde_json::json!({"file": "/q/people.gq", "name": "all"}));
+        assert_eq!(file.file_path(), Some("/q/people.gq"));
+        assert_eq!(file.label(), "all in people.gq");
+        let held = read(serde_json::json!({"text": text, "name": "all"}));
+        assert_eq!(held.source, ViewSource::Inline(text.into()));
+        assert_eq!(held.label(), "all (scratch query)");
+        for query in [&stored, &file, &held] {
+            assert!(query.fault().is_none());
+            // Written as it was read, with no field of another source.
+            let json = serde_json::to_value(query).unwrap();
+            assert_eq!(read(json.clone()), *query);
+            assert_eq!(json.as_object().unwrap().len(), 2);
+        }
+        assert_eq!(
+            serde_json::to_value(&held).unwrap(),
+            serde_json::json!({"text": text, "name": "all"})
+        );
+        // Mixed, empty and half-named records fail closed, and are kept as written.
+        let faults = [
+            (serde_json::json!({}), "names no query"),
+            (serde_json::json!({"name": "all"}), "names no query"),
+            (
+                serde_json::json!({"stored": "a", "file": "/q.gq", "name": "all"}),
+                "more than one",
+            ),
+            (
+                serde_json::json!({"file": "/q.gq", "text": text, "name": "all"}),
+                "more than one",
+            ),
+            (
+                serde_json::json!({"stored": "a", "text": text}),
+                "more than one",
+            ),
+            (serde_json::json!({"file": "/q.gq"}), "does not name"),
+            (serde_json::json!({"text": text}), "does not name"),
+        ];
+        for (json, why) in faults {
+            let query = read(json.clone());
+            assert!(matches!(query.source, ViewSource::Unusable(_)), "{json}");
+            assert!(
+                query.fault().unwrap().contains(why),
+                "{json}: {:?}",
+                query.fault()
+            );
+            assert_eq!(
+                serde_json::to_value(&query).unwrap(),
+                json,
+                "kept as written"
+            );
+            assert!(query.stored_name().is_none() && query.file_path().is_none());
+        }
+        // A view with an unusable query does not cost the rest of the settings.
+        let settings = StudioSettings::read(
+            r#"{"theme": "x", "graphs": {"g": {"views": [
+                {"name": "Both", "query": {"stored": "a", "file": "/q.gq", "name": "n"}},
+                {"name": "Fine", "query": {"stored": "b"}}]}}}"#,
+        )
+        .unwrap();
+        let views = settings.settings.graph_views("g");
+        assert_eq!(views.len(), 2);
+        assert!(views[0].query.as_ref().unwrap().fault().is_some());
+        assert_eq!(views[1].query.as_ref().unwrap().stored_name(), Some("b"));
+        let again = serde_json::to_value(&settings.settings).unwrap();
+        assert_eq!(again["graphs"]["g"]["views"][0]["query"]["file"], "/q.gq");
+    }
+
+    /// A view of a scratch read keeps the arrangement of its answer and the mode it was shown in,
+    /// and a copy is its own view with the same source.
+    #[test]
+    fn a_view_can_hold_the_query_it_runs() {
+        let text = "query all() { match { $p: Person } return { $p.slug, $p.name } }\n";
+        let query = ViewQuery::inline(text, "all");
+        let mut settings = StudioSettings::default();
+        let arrangement = Arrangement {
+            hidden: vec!["p.slug".into()],
+            order: vec!["p.name".into(), "p.slug".into()],
+            sort: Some(SavedSort {
+                property: "p.name".into(),
+                descending: true,
+            }),
+            ..Arrangement::default()
+        };
+        let id = settings
+            .save_arranged_view("local/people", "Names", query.clone(), arrangement.clone())
+            .expect("a view");
+        settings.set_view_shape("local/people", &id, ViewShape::Tree);
+        let saved = settings.view("local/people", &id).unwrap();
+        assert_eq!(saved.query.as_ref(), Some(&query));
+        assert_eq!(saved.arrangement(), arrangement);
+        let json = serde_json::to_value(saved).unwrap();
+        assert_eq!(json["query"]["text"], serde_json::json!(text));
+        assert_eq!(json["shape"], "tree");
+        let text = serde_json::to_string(&settings).unwrap();
+        assert_eq!(read_clean(&text), settings);
+        let copy = settings
+            .duplicate_view("local/people", &id)
+            .expect("a copy");
+        let copied = settings.view("local/people", &copy).unwrap();
+        assert_eq!(copied.query, Some(query));
+        assert_eq!(copied.arrangement(), arrangement);
+        assert_eq!(copied.shape, ViewShape::Tree);
     }
 
     #[test]

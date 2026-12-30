@@ -1,0 +1,17 @@
+{"type": "Person", "data": {"slug": "ada", "name": "Ada Lovelace"}}
+{"type": "Person", "data": {"slug": "grace", "name": "Grace Hopper"}}
+{"type": "Person", "data": {"slug": "alan", "name": "Alan Turing"}}
+{"type": "Task", "data": {"slug": "t-101", "title": "Draft the release notes", "status": "open", "priority": 3}}
+{"type": "Task", "data": {"slug": "t-102", "title": "Review the onboarding copy", "status": "open", "priority": 2}}
+{"type": "Task", "data": {"slug": "t-103", "title": "Fix the export timeout", "status": "open", "priority": 5}}
+{"type": "Task", "data": {"slug": "t-104", "title": "Rename the settings tab", "status": "open", "priority": 1}}
+{"type": "Task", "data": {"slug": "t-105", "title": "Archive last quarter's reports", "status": "done", "priority": 1}}
+{"type": "Task", "data": {"slug": "t-106", "title": "Check the nightly backup", "status": "open", "priority": 4}}
+{"type": "Task", "data": {"slug": "t-107", "title": "Update the contributor guide", "status": "done", "priority": 2}}
+{"edge": "OwnedBy", "from": "t-101", "to": "ada"}
+{"edge": "OwnedBy", "from": "t-102", "to": "grace"}
+{"edge": "OwnedBy", "from": "t-103", "to": "alan"}
+{"edge": "OwnedBy", "from": "t-104", "to": "ada"}
+{"edge": "OwnedBy", "from": "t-105", "to": "grace"}
+{"edge": "OwnedBy", "from": "t-106", "to": "alan"}
+{"edge": "OwnedBy", "from": "t-107", "to": "ada"}

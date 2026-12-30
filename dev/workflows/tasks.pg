@@ -1,0 +1,15 @@
+// Studio's stored-query demonstration graph: synthetic tasks and the people who own them.
+
+node Person {
+  slug: String @key
+  name: String
+}
+
+node Task {
+  slug: String @key
+  title: String
+  status: String
+  priority: I32?
+}
+
+edge OwnedBy: Task -> Person

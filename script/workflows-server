@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+# Serve Studio's stored-query demonstration on http://127.0.0.1:8788: one `tasks` graph of
+# synthetic tasks and people, with stored reads and one stored write (spec 060). Nothing here is
+# real data.
+# Token `dev-token` resolves to actor `act-dev`, which the policy in dev/workflows allows to do
+# everything. Studio reaches it as its environment server (OMNIGRAPH_STUDIO_SERVER,
+# OMNIGRAPH_STUDIO_TOKEN, OMNIGRAPH_STUDIO_GRAPH=tasks).
+#
+#   script/workflows-server            # first run applies the cluster and loads the seed
+#   script/workflows-server --reset    # start again from the seed
+#
+# Needs Omnigraph's `omnigraph` and `omnigraph-server` of `v0.14.0` or later, on PATH or named by
+# OMNIGRAPH_BIN and OMNIGRAPH_SERVER_BIN. Data lives in dev/.workflows-data.
+set -euo pipefail
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+DATA=${STUDIO_WORKFLOWS_DATA:-$ROOT/dev/.workflows-data}
+BIND=${STUDIO_WORKFLOWS_BIND:-127.0.0.1:8788}
+CLI=${OMNIGRAPH_BIN:-omnigraph}
+SERVER=${OMNIGRAPH_SERVER_BIN:-omnigraph-server}
+ACTOR=act-dev
+TOKEN=dev-token
+
+if [[ "${1:-}" == "--reset" ]]; then
+  rm -rf "$DATA"
+fi
+
+if curl -s -o /dev/null --max-time 2 "http://$BIND/healthz"; then
+  echo "workflows-server: something already answers at http://$BIND; stop it, or set STUDIO_WORKFLOWS_BIND to another address" >&2
+  exit 1
+fi
+
+# The CLI runs in an operator home of its own, as dev-server does: one direct target, the data
+# directory, through which the cluster is applied and the seed loaded before the server starts.
+home=$(mktemp -d)
+trap 'rm -rf "$home"' EXIT
+uri=$(python3 -c 'import json, pathlib, sys; print(json.dumps(pathlib.Path(sys.argv[1]).resolve().as_uri()))' "$DATA")
+mkdir -p "$DATA"
+printf 'version: 1\ntargets:\n  tasks: {kind: direct, scope: root, uri: %s}\n' "$uri" > "$home/config.yaml"
+og() { OMNIGRAPH_HOME=$home "$CLI" "$@"; }
+
+quietly() {
+  local out
+  if ! out=$(og "$@" 2>&1); then
+    printf '%s\n' "$out" >&2
+    echo "workflows-server: omnigraph $* failed; its output is above" >&2
+    exit 1
+  fi
+}
+
+# A lock left by a process that is gone is released, as dev-server does.
+release_exited_lock() {
+  local lock pid
+  [[ -f "$DATA/__cluster/lock.json" ]] || return 0
+  read -r lock pid < <(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["lock_id"], d.get("pid", ""))' "$DATA/__cluster/lock.json")
+  if [[ -n "$pid" ]] && ! kill -0 "$pid" 2> /dev/null; then
+    quietly cluster force-unlock "$lock" --target tasks
+  fi
+}
+
+pending="$DATA/.seed-pending"
+if [[ ! -d "$DATA/__cluster" ]]; then
+  touch "$pending"
+  cp "$ROOT"/dev/workflows/*.yaml "$ROOT"/dev/workflows/*.pg "$DATA"/
+  cp -r "$ROOT"/dev/workflows/queries "$DATA"/
+  quietly cluster apply --config "$DATA" --target tasks --as "$ACTOR"
+  release_exited_lock
+fi
+release_exited_lock
+
+if [[ -f "$pending" ]]; then
+  quietly load --target tasks --graph tasks --data "$ROOT/dev/workflows/seed.jsonl" --mode overwrite --as "$ACTOR"
+  release_exited_lock
+  rm -f "$pending"
+  echo "Loaded dev/workflows/seed.jsonl into tasks."
+fi
+
+OMNIGRAPH_SERVER_BEARER_TOKENS_JSON="{\"$ACTOR\":\"$TOKEN\"}" \
+  "$SERVER" --cluster "$DATA" --bind "$BIND" &
+server=$!
+trap 'kill "$server" 2>/dev/null || true; wait "$server" 2>/dev/null || true; rm -rf "$home"' EXIT
+
+ready=0
+for _ in $(seq 1 60); do
+  if ! kill -0 "$server" 2>/dev/null; then break; fi
+  if curl -fsS "http://$BIND/readyz" > /dev/null 2>&1; then ready=1; break; fi
+  sleep 0.5
+done
+if ! kill -0 "$server" 2>/dev/null || [[ $ready == 0 ]]; then
+  echo "workflows-server: $SERVER did not serve http://$BIND (is the address in use?)" >&2
+  exit 1
+fi
+
+echo "Serving http://$BIND · graph tasks · token $TOKEN (actor $ACTOR)"
+wait $server

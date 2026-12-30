@@ -6,7 +6,7 @@ use gpui::{
     App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, Subscription,
     Window,
 };
-use studio_settings::{StudioSettings, ViewQuery};
+use studio_settings::{Arrangement, StudioSettings, ViewQuery};
 use studio_ui::ds::{ModalHeader, action_button, cancel_button, modal, modal_body, modal_footer};
 use studio_workspace::ModalView;
 use ui::prelude::*;
@@ -17,6 +17,8 @@ type Saved = Box<dyn Fn(String, &mut App)>;
 pub struct NameViewModal {
     graph: String,
     query: ViewQuery,
+    /// How the view arranges the answer (spec 063).
+    arrangement: Arrangement,
     saved: Saved,
     name: Entity<Editor>,
     _subscription: Subscription,
@@ -36,6 +38,7 @@ impl NameViewModal {
     pub fn new(
         graph: String,
         query: ViewQuery,
+        arrangement: Arrangement,
         saved: impl Fn(String, &mut App) + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -53,6 +56,7 @@ impl NameViewModal {
         Self {
             graph,
             query,
+            arrangement,
             saved: Box::new(saved),
             name,
             _subscription: subscription,
@@ -75,9 +79,10 @@ impl NameViewModal {
         }
         let graph = self.graph.clone();
         let query = self.query.clone();
+        let arrangement = self.arrangement.clone();
         let mut saved = None;
         studio_settings::update(cx, |settings| {
-            saved = settings.save_query_view(&graph, &name, query);
+            saved = settings.save_arranged_view(&graph, &name, query, arrangement);
         });
         // Settings that refuse every change (a test's, a file that cannot be written) leave
         // no view to become.
@@ -93,20 +98,22 @@ impl Render for NameViewModal {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let name = self.entered(cx);
         let taken = self.taken(&name, cx);
-        let values = match self.query.params.len() {
-            0 => "no parameters".to_owned(),
-            1 => "the value of its parameter".to_owned(),
-            _ => "the values of its parameters".to_owned(),
-        };
         modal(cx)
             .key_context("NameViewModal")
             .on_action(cx.listener(|this, _: &menu::Confirm, window, cx| this.submit(window, cx)))
             .on_action(cx.listener(|_, _: &menu::Cancel, _, cx| cx.emit(DismissEvent)))
             .child(
                 ModalHeader::new(format!("Save a view of {}", self.query.label()))
-                    .description(SharedString::from(format!(
-                        "The stored query and {values}, kept for this graph in your settings."
-                    )))
+                    .description(SharedString::from(if matches!(self.query.source, studio_settings::ViewSource::Inline(_)) {
+                        "Kept for this graph in your settings: this query's text, the values it \
+                         is asked with, and how its answer is arranged. It needs no file."
+                    } else if matches!(self.query.source, studio_settings::ViewSource::File(_)) {
+                        "Kept for this graph in your settings: the file's query, the values it \
+                         is asked with, and how its answer is arranged."
+                    } else {
+                        "Kept for this graph in your settings: the stored query, the values it \
+                         is asked with, and how its answer is arranged."
+                    }))
                     .on_close(cx.listener(|_, _, _, cx| cx.emit(DismissEvent))),
             )
             .child(

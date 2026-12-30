@@ -128,6 +128,11 @@ fn open_tree(
 /// one tab; a changed one is another, and never overwrites it.
 fn set_key(graph_id: &str, set: &ShowSetInTree) -> SharedString {
     use std::hash::{Hash as _, Hasher as _};
+    // A query's result is one tab in this mode, whatever rows it holds now: read again, it shows
+    // the new rows here rather than a second tab beside the first (spec 061).
+    if let Some(from) = &set.from {
+        return format!("tree-result:{graph_id}:{from}").into();
+    }
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     set.type_name.hash(&mut hasher);
     set.at_commit.hash(&mut hasher);
@@ -154,9 +159,16 @@ fn open_set(
     };
     let key = set_key(&session.read(cx).graph_id, &set);
     let at_commit = set.at_commit.clone();
-    workspace.open_item_with::<RelationshipTree>(key, preview, window, cx, move |_, cx| {
-        RelationshipTree::new(session, Subject::Set(set), at_commit, cx)
-    });
+    let shown = set.clone();
+    let tree =
+        workspace.open_item_with::<RelationshipTree>(key, preview, window, cx, move |_, cx| {
+            RelationshipTree::new(session, Subject::Set(set), at_commit, cx)
+        });
+    // A result's tab that was open takes the rows asked for now and the node selected where the
+    // person came from, and nothing else of it moves (spec 061).
+    if let Some(tree) = tree.filter(|_| shown.from.is_some()) {
+        tree.update(cx, |tree, cx| tree.show_result(shown, cx));
+    }
 }
 
 /// The roots a set's action names.
@@ -192,6 +204,8 @@ fn set_roots(set: &ShowSetInTree) -> SetRoots {
 
 /// What a tree holds: one node, which it walks from and shares with a canvas of that node, or a
 /// set, each a row that opens to its relationships.
+// A tab holds one subject, made once: the set's size is not a cost worth a box at every use.
+#[allow(clippy::large_enum_variant)]
 enum Subject {
     Node(NodeRef),
     Set(ShowSetInTree),
@@ -310,6 +324,9 @@ impl Item for RelationshipTree {
         let state = self.exploration.read(cx).state();
         let name = match &self.subject {
             Subject::Node(root) => rows::node_text(state, root),
+            // A result's mode is said in its tab, which the query tab and the other mode share
+            // the question's name with (spec 061).
+            Subject::Set(set) if set.from.is_some() => format!("{} · Tree", set.title),
             Subject::Set(set) => set.title.clone(),
         };
         match &self.at_commit {
@@ -334,6 +351,16 @@ impl Item for RelationshipTree {
         self.at_commit.clone()
     }
 
+    /// A result's tree is a mode of the query tab that read it (spec 061).
+    fn view_family(&self, cx: &App) -> Option<SharedString> {
+        match &self.subject {
+            Subject::Set(ShowSetInTree {
+                from: Some(from), ..
+            }) => Some(from.clone().into()),
+            _ => self.dedupe_key(cx),
+        }
+    }
+
     fn thing(&self, _cx: &App) -> Option<studio_actions::Thing> {
         match &self.subject {
             Subject::Node(root) => Some(studio_actions::Thing::Node {
@@ -354,6 +381,30 @@ impl Item for RelationshipTree {
                 ViewLink::to(ViewKind::Canvas),
                 ViewLink::to(ViewKind::History),
             ],
+            // A query's result: its table, tree and canvas, one result in three modes (spec 061).
+            Subject::Set(set) if set.from.is_some() => {
+                let canvas = match &set.nodes {
+                    Some(_) => {
+                        ViewLink::to(ViewKind::Canvas).saying("Draw these nodes on a canvas")
+                    }
+                    None => ViewLink::disabled_because(
+                        ViewKind::Canvas,
+                        "Pick rows in the table to draw them on a canvas",
+                    ),
+                };
+                let cards = set
+                    .type_name
+                    .is_some()
+                    .then(|| ViewLink::to(ViewKind::Cards).saying("Show these rows as cards"));
+                [
+                    ViewLink::to(ViewKind::Table).saying("Back to the table"),
+                    ViewLink::current(ViewKind::Tree),
+                    canvas,
+                ]
+                .into_iter()
+                .chain(cards)
+                .collect()
+            }
             Subject::Set(set) => {
                 let canvas = match self.walks_from() {
                     Some(node) => ViewLink::to(ViewKind::Canvas).saying(format!(
@@ -404,6 +455,23 @@ impl Item for RelationshipTree {
                     type_name: root.type_name.clone(),
                     id: root.id.clone(),
                     preview: true,
+                }))
+            }
+            (Subject::Set(set), ViewKind::Table) if set.from.is_some() => {
+                Some(Box::new(studio_actions::graph::ShowResultTable {
+                    key: set.from.clone()?,
+                    select: self.result_selection(cx),
+                }))
+            }
+            (Subject::Set(set), ViewKind::Canvas) if set.from.is_some() => {
+                Some(Box::new(studio_actions::graph::ShowResultsOnCanvas {
+                    title: set.title.clone(),
+                    nodes: set.nodes.clone()?,
+                    links: set.links.clone(),
+                    at_commit: set.at_commit.clone(),
+                    from: set.from.clone(),
+                    snapshot: set.snapshot.clone(),
+                    select: self.result_selection(cx),
                 }))
             }
             (Subject::Set(_), ViewKind::Canvas) => {
@@ -501,14 +569,27 @@ impl RelationshipTree {
             Subject::Node(root) => {
                 Exploration::for_walk(&session, root.clone(), at_commit.clone(), cx)
             }
-            Subject::Set(set) => {
-                Exploration::for_set(&session, set_roots(set), at_commit.clone(), cx)
-            }
+            Subject::Set(set) => match &set.from {
+                Some(from) => Exploration::for_result(
+                    &session,
+                    from,
+                    set_roots(set),
+                    at_commit.clone(),
+                    set.snapshot.clone(),
+                    cx,
+                ),
+                None => Exploration::for_set(&session, set_roots(set), at_commit.clone(), cx),
+            },
         };
         let select_on_load = match &subject {
             Subject::Set(ShowSetInTree {
                 type_name: Some(type_name),
                 select: Some(id),
+                ..
+            }) => Some(NodeRef::new(type_name.clone(), id.clone())),
+            Subject::Set(ShowSetInTree {
+                select: Some(id),
+                select_type: Some(type_name),
                 ..
             }) => Some(NodeRef::new(type_name.clone(), id.clone())),
             _ => None,
@@ -938,6 +1019,43 @@ impl RelationshipTree {
         })
     }
 
+    /// The node selected here when it is one of the result's own rows, or one opened under
+    /// them: what the table and the canvas of the same result select when the person goes
+    /// there (spec 061).
+    fn result_selection(&self, _cx: &App) -> Option<studio_actions::NodeId> {
+        let node = self.selected_node()?;
+        Some(studio_actions::NodeId {
+            type_name: node.type_name,
+            id: node.id,
+        })
+    }
+
+    /// Takes the result the person asked for now: its rows (what is open under a row that is
+    /// still there stays open) and the node selected where they came from. The tab keeps its
+    /// own filter, scroll and open rows (spec 061).
+    fn show_result(&mut self, set: ShowSetInTree, cx: &mut Context<Self>) {
+        let select = set
+            .select
+            .clone()
+            .zip(set.select_type.clone())
+            .map(|(id, type_name)| NodeRef::new(type_name, id));
+        self.exploration.update(cx, |exploration, cx| {
+            exploration.show_result(
+                set_roots(&set),
+                set.at_commit.clone(),
+                set.snapshot.clone(),
+                cx,
+            );
+            if let Some(node) = &select {
+                let path = graph_store::ExplorePath::root().child_node(node);
+                exploration.select(Some(path), cx);
+            }
+        });
+        self.at_commit = set.at_commit.clone();
+        self.subject = Subject::Set(set);
+        self.owe_rebuild(cx);
+    }
+
     fn show_on_canvas(&mut self, _: &ShowOnCanvas, window: &mut Window, cx: &mut Context<Self>) {
         let Some(node) = self.selected_node() else {
             return;
@@ -1112,7 +1230,12 @@ impl RelationshipTree {
 
         let content: AnyElement = match &entry.kind {
             EntryKind::Node { node, via, .. } => {
-                let root = entry.path.is_root();
+                // A walk's root, or a row of a set that lists its nodes: the matches of a result
+                // are the tree's top rows, in the weight a root has; a neighbour opened under
+                // one is lighter, and says so when it is a match as well (spec 061).
+                let matched = state.is_match(node);
+                let root = entry.path.is_root() || (matched && entry.depth == 0);
+                let also_match = matched && !root;
                 let label = state.label(node).map(str::to_owned);
                 // The key shows on the root and the selected row; elsewhere the tooltip has it.
                 let key = (label.is_some() && (root || selected)).then(|| node.id.clone());
@@ -1145,6 +1268,10 @@ impl RelationshipTree {
                             .child(studio_ui::ds::text::meta(key).truncate_start())
                     }))
                     .child(div().flex_1())
+                    .children(
+                        also_match
+                            .then(|| studio_ui::ds::text::meta("in the result").single_line()),
+                    )
                     .children(hint.map(|hint| studio_ui::ds::text::meta(hint).single_line()))
                     .into_any_element()
             }
@@ -2085,6 +2212,7 @@ mod tests {
             at_commit: None,
             select: select.map(str::to_owned),
             preview: true,
+            ..ShowSetInTree::default()
         }
     }
 
@@ -2298,6 +2426,137 @@ mod tests {
                 Item::views(tree, cx)[2].disabled,
                 Some("Select a node to walk from it")
             );
+        });
+    }
+
+    /// A query's result is one tab in this mode, whatever rows it holds now (spec 061): its key
+    /// is the query tab's, its strip is Table, Tree and Canvas with Tree current, going back to
+    /// the table names the node selected here, and the result read again is shown in the tab
+    /// already open, keeping what is open under a row that stays and selecting the node the
+    /// person left the table on. A match is a row at the top; a neighbour opened under one that
+    /// is also a match is said to be.
+    #[gpui::test]
+    async fn a_results_tree_is_a_mode_of_its_query_tab(cx: &mut gpui::TestAppContext) {
+        cx.update(studio_theme::init_test);
+        let (session, _served) = followed_session(
+            "node Person {\n  slug: String @key\n  name: String\n}\n",
+            |_| serde_json::json!([]),
+            cx,
+        );
+        cx.run_until_parked();
+        let node = |id: &str| studio_actions::graph::ResultNode {
+            type_name: "Person".into(),
+            id: id.into(),
+            label: Some(id.to_uppercase()),
+        };
+        let result = |ids: &[&str], select: Option<&str>| ShowSetInTree {
+            title: "People".into(),
+            nodes: Some(ids.iter().map(|id| node(id)).collect()),
+            snapshot: Some("c1".into()),
+            select: select.map(str::to_owned),
+            select_type: select.map(|_| "Person".to_owned()),
+            from: Some("stored-query:people".into()),
+            ..ShowSetInTree::default()
+        };
+        // One tab per query tab, and another result's is another.
+        let first = result(&["p1", "p2"], None);
+        assert_eq!(
+            set_key("g", &first),
+            set_key("g", &result(&["p1", "p3"], None)),
+            "read again, it is the same tab"
+        );
+        assert_ne!(
+            set_key("g", &first),
+            set_key(
+                "g",
+                &ShowSetInTree {
+                    from: Some("stored-query:other".into()),
+                    ..first.clone()
+                }
+            )
+        );
+        let tree = cx.new(|cx| {
+            RelationshipTree::new(session.clone(), Subject::Set(first.clone()), None, cx)
+        });
+        cx.run_until_parked();
+        tree.update(cx, |tree, cx| tree.rebuild(cx));
+        tree.read_with(cx, |tree, cx| {
+            // Named as the question, with the mode, so its tabs are told apart.
+            assert_eq!(Item::tab_title(tree, cx).as_ref(), "People · Tree");
+            let key = Item::dedupe_key(tree, cx).expect("a key").to_string();
+            assert!(
+                key.starts_with("tree-result:") && key.ends_with(":stored-query:people"),
+                "{key}"
+            );
+            assert_eq!(
+                Item::view_family(tree, cx)
+                    .map(|key| key.to_string())
+                    .as_deref(),
+                Some("stored-query:people"),
+                "its modes are kept under the query tab's key"
+            );
+            let views = Item::views(tree, cx);
+            let kinds: Vec<_> = views.iter().map(|link| (link.kind, link.current)).collect();
+            assert_eq!(
+                kinds,
+                [
+                    (ViewKind::Table, false),
+                    (ViewKind::Tree, true),
+                    (ViewKind::Canvas, false)
+                ]
+            );
+            assert!(views.iter().all(|link| link.disabled.is_none()));
+        });
+        // Select p2 here: going back to the table names it.
+        let p2 = graph_store::ExplorePath::root().child_node(&NodeRef::new("Person", "p2"));
+        tree.update(cx, |tree, cx| {
+            tree.exploration.update(cx, |exploration, cx| {
+                exploration.select(Some(p2.clone()), cx)
+            });
+            tree.follow_selection(cx);
+        });
+        tree.read_with(cx, |tree, cx| {
+            let back = Item::view_action(tree, ViewKind::Table, cx).expect("the table");
+            assert!(back.partial_eq(&studio_actions::graph::ShowResultTable {
+                key: "stored-query:people".into(),
+                select: Some(studio_actions::NodeId {
+                    type_name: "Person".into(),
+                    id: "p2".into(),
+                }),
+            }));
+            let canvas = Item::view_action(tree, ViewKind::Canvas, cx).expect("the canvas");
+            let canvas = canvas
+                .as_any()
+                .downcast_ref::<studio_actions::graph::ShowResultsOnCanvas>()
+                .expect("its action");
+            assert_eq!(canvas.from.as_deref(), Some("stored-query:people"));
+            assert_eq!(canvas.snapshot.as_deref(), Some("c1"));
+            assert_eq!(canvas.nodes.len(), 2);
+        });
+        // The result read again, with p1 gone and p3 new, and the table on p3.
+        let rows_of = |tree: &RelationshipTree, cx: &App| -> Vec<String> {
+            tree.exploration
+                .read(cx)
+                .entries()
+                .iter()
+                .filter_map(|entry| match &entry.kind {
+                    EntryKind::Node { node, .. } => Some(node.id.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        tree.update(cx, |tree, cx| {
+            tree.show_result(result(&["p2", "p3"], Some("p3")), cx);
+            tree.rebuild(cx);
+            tree.follow_selection(cx);
+        });
+        tree.read_with(cx, |tree, cx| {
+            assert_eq!(rows_of(tree, cx), ["p2", "p3"]);
+            let selected = tree.selected_node().map(|node| node.id);
+            assert_eq!(selected.as_deref(), Some("p3"), "where the table was");
+            let state = tree.exploration.read(cx).state();
+            assert!(state.is_match(&NodeRef::new("Person", "p3")));
+            assert!(!state.is_match(&NodeRef::new("Person", "p1")));
         });
     }
 

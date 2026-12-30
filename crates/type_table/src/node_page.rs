@@ -7,15 +7,18 @@ use gpui::{
 };
 use graph_store::GraphSession;
 use serde_json::json;
-use studio_actions::graph::{OpenNodePage, PageList};
-use studio_actions::node::{NextInList, PreviousInList};
+use studio_actions::graph::{OpenNodePage, OpenStoredQuery, PageList, StoredNode};
+use studio_actions::node::{NextInList, PreviousInList, ShowStoredQueries};
 use studio_actions::{ViewKind, ViewLink};
+use studio_ui::ds::menu::{ContextMenu, ContextMenuEntry};
 use studio_workspace::{Inspected, InspectedNode, Item, ItemEvent, SavedItem};
 use ui::prelude::*;
+use ui::{PopoverMenu, PopoverMenuHandle};
 
 use crate::peek::NodePeek;
 
 pub struct NodePage {
+    session: Entity<GraphSession>,
     view: Entity<NodePeek>,
     type_name: String,
     id: String,
@@ -34,6 +37,8 @@ pub struct NodePage {
     /// The list the page was opened from, which previous and next step through. Not saved: a
     /// restored page, a link or a search hit is opened from no list.
     list: Option<(PageList, usize)>,
+    /// The toolbar's menu of the stored queries linked to this node's type (spec 060).
+    stored_menu: PopoverMenuHandle<ContextMenu>,
     _subscription: Subscription,
 }
 
@@ -46,8 +51,16 @@ impl NodePage {
         saved_label: Option<String>,
         cx: &mut Context<Self>,
     ) -> Self {
+        // The catalog says which stored queries there are, and the menu lists those linked to
+        // this node's type; it is read once for the graph.
+        session.update(cx, |session, cx| session.want_stored_queries(cx));
         let view = {
-            let (type_name, id, at_commit) = (type_name.clone(), id.clone(), at_commit.clone());
+            let (session, type_name, id, at_commit) = (
+                session.clone(),
+                type_name.clone(),
+                id.clone(),
+                at_commit.clone(),
+            );
             cx.new(|cx| NodePeek::page(session, type_name, id, at_commit, cx))
         };
         // The tab's title is the node's label once it is read, and its dot says newer data:
@@ -78,6 +91,7 @@ impl NodePage {
             }
         });
         let mut page = Self {
+            session,
             view,
             type_name,
             id,
@@ -87,6 +101,7 @@ impl NodePage {
             toolbar: (true, false),
             selected: None,
             list: None,
+            stored_menu: PopoverMenuHandle::default(),
             _subscription: subscription,
         };
         page.tab = (page.title(cx), page.view.read(cx).is_newer());
@@ -297,6 +312,7 @@ impl NodePage {
             .children(studio_workspace::view_strip(Item::views(self, cx), cx))
             .child(div().flex_1())
             .children(self.render_steps(cx))
+            .children(self.render_stored_menu(cx))
             .child(
                 studio_ui::ds::toolbar_actions()
                     // The eye shows only when it changes something, as on a tree.
@@ -316,6 +332,177 @@ impl NodePage {
                     ),
             )
     }
+}
+
+impl NodePage {
+    /// Whether a stored query can be given this node: its type is keyed by one `String`
+    /// property, whose value is the node's id and a parameter can hold (spec 060).
+    fn takes_key(&self, cx: &App) -> bool {
+        self.session
+            .read(cx)
+            .schema_model()
+            .and_then(|schema| schema.node(&self.type_name)?.id_key().map(|_| ()))
+            .is_some()
+    }
+
+    /// "Questions & actions": the stored queries the person linked to this node's type, each
+    /// opened with this node's key filled in and nothing else (spec 060). A question shows its
+    /// answer as it opens; an action opens and asks which branch first. A page held at a commit
+    /// asks its questions of that commit and offers no action, which writes to a branch.
+    fn render_stored_menu(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        use studio_ui::ds::Tipped as _;
+        if !self.takes_key(cx) {
+            return None;
+        }
+        let page = cx.entity().downgrade();
+        let focus = self.view.read(cx).focus_handle(cx);
+        Some(
+            PopoverMenu::new("node-stored-queries")
+                .anchor(gpui::Anchor::TopRight)
+                .with_handle(self.stored_menu.clone())
+                .trigger(
+                    studio_ui::ds::button("node-stored-queries-button", "Questions & actions")
+                        .style(ButtonStyle::Subtle)
+                        .start_icon(Icon::new(IconName::ArrowUpRight))
+                        .end_icon(Icon::new(IconName::ChevronDown))
+                        .tip_fn(move |_window, cx| {
+                            studio_ui::ds::tooltip_for_action_in_view(
+                                "Stored queries linked to this kind of node, with this node's key filled in",
+                                &ShowStoredQueries,
+                                &focus,
+                                cx,
+                            )
+                        }),
+                )
+                .menu(move |window, cx| {
+                    let page = page.clone();
+                    Some(ContextMenu::build_persistent(window, cx, move |menu, _, cx| {
+                        match page.upgrade() {
+                            Some(page) => page.read(cx).stored_entries(menu, cx),
+                            None => menu,
+                        }
+                    }))
+                })
+                .into_any_element(),
+        )
+    }
+
+    /// The menu's lines, as data (spec 060): what it says and what each choice dispatches.
+    fn stored_choices(&self, cx: &App) -> Vec<StoredChoice> {
+        let session = self.session.read(cx);
+        if session.stored_queries.loaded().is_none() {
+            return vec![StoredChoice::Note("Reading the stored queries…".into())];
+        }
+        let queries = session.node_queries(&self.type_name, cx);
+        if queries.is_empty() {
+            return vec![
+                StoredChoice::Note(format!("No stored query is linked to {}", self.type_name)),
+                StoredChoice::Note("Link one from its tab: Link nodes".into()),
+            ];
+        }
+        // Two parameters of one query linked to this type are two choices, each said by the
+        // parameter it fills.
+        let title = |query: &graph_store::stored_links::NodeQuery| {
+            let several = queries
+                .iter()
+                .filter(|other| other.entry.name == query.entry.name)
+                .count()
+                > 1;
+            match several {
+                true => format!(
+                    "{} · {}",
+                    query.entry.title(),
+                    graph_client::api::humanize(&query.param)
+                ),
+                false => query.entry.title(),
+            }
+        };
+        let open = |query: &graph_store::stored_links::NodeQuery, at_commit: Option<String>| {
+            OpenStoredQuery {
+                name: query.entry.name.clone(),
+                view: None,
+                preview: false,
+                // A question shows its answer; an action only asks which branch.
+                run: true,
+                node: Some(StoredNode {
+                    param: query.param.clone(),
+                    key: self.id.clone(),
+                }),
+                at_commit,
+            }
+        };
+        let mut choices = Vec::new();
+        let reads = queries.iter().filter(|query| !query.entry.mutation);
+        let writes = queries.iter().filter(|query| query.entry.mutation);
+        let mut any_reads = false;
+        for query in reads {
+            if !any_reads {
+                choices.push(StoredChoice::Header("Questions".into()));
+                any_reads = true;
+            }
+            // Held at a commit, a question is asked of that commit.
+            choices.push(StoredChoice::Open {
+                title: title(query),
+                action: open(query, self.at_commit.clone()),
+            });
+        }
+        let mut any_writes = false;
+        for query in writes {
+            if !any_writes {
+                choices.push(StoredChoice::Header(if self.at_commit.is_some() {
+                    "Actions · unavailable on a page held at a commit".into()
+                } else {
+                    "Actions · change data, asking which branch first".into()
+                }));
+                any_writes = true;
+            }
+            let title = title(query);
+            choices.push(if self.at_commit.is_some() {
+                StoredChoice::Unavailable { title }
+            } else {
+                StoredChoice::Open {
+                    title,
+                    action: open(query, None),
+                }
+            });
+        }
+        choices
+    }
+
+    fn stored_entries(&self, mut menu: ContextMenu, cx: &App) -> ContextMenu {
+        let choices = self.stored_choices(cx);
+        for (at, choice) in choices.into_iter().enumerate() {
+            menu = match choice {
+                StoredChoice::Header(title) => {
+                    // Actions are set apart from the questions above them.
+                    let menu = if at > 0 { menu.separator() } else { menu };
+                    menu.header(title)
+                }
+                StoredChoice::Note(text) => menu.item(ContextMenuEntry::new(text).disabled(true)),
+                StoredChoice::Unavailable { title } => {
+                    menu.item(ContextMenuEntry::new(title).disabled(true))
+                }
+                StoredChoice::Open { title, action } => menu.action(title, Box::new(action)),
+            };
+        }
+        menu
+    }
+}
+
+/// One line of the page's menu of stored queries.
+#[derive(Debug, Clone, PartialEq)]
+enum StoredChoice {
+    Header(String),
+    /// Says why there is nothing to choose.
+    Note(String),
+    /// A query this page cannot open now, and so is shown and cannot be chosen.
+    Unavailable {
+        title: String,
+    },
+    Open {
+        title: String,
+        action: OpenStoredQuery,
+    },
 }
 
 impl NodePage {
@@ -397,6 +584,13 @@ impl Render for NodePage {
                 cx.listener(|this, _: &PreviousInList, window, cx| this.step(-1, window, cx)),
             )
             .on_action(cx.listener(|this, _: &NextInList, window, cx| this.step(1, window, cx)))
+            .on_action(cx.listener(|this, _: &ShowStoredQueries, window, cx| {
+                if this.takes_key(cx) {
+                    // The menu reads the page as it opens: after this handler, not inside it.
+                    let menu = this.stored_menu.clone();
+                    window.defer(cx, move |window, cx| menu.show(window, cx));
+                }
+            }))
             .size_full()
             .bg(studio_ui::ds::surface::document(cx))
             .child(self.render_toolbar(cx))
@@ -474,6 +668,132 @@ mod tests {
         assert_eq!((opened[0].id.as_str(), opened[1].id.as_str()), ("p3", "p1"));
         assert!(opened.iter().all(|a| a.preview));
         assert!(opened.iter().all(|a| a.list.is_some()));
+    }
+
+    /// The stored queries linked to a node's type are its menu: questions first, each opened with
+    /// this node's key and nothing else, a question shown as it opens and an action only asked
+    /// for; held at a commit, questions are asked of that commit and actions are not offered.
+    #[gpui::test]
+    async fn a_pages_menu_lists_the_queries_linked_to_its_type(cx: &mut TestAppContext) {
+        use graph_client::api::{ParamDescriptor, ParamKind, QueryCatalogEntry};
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            editor::init(cx);
+            studio_settings::init_test(cx);
+            studio_settings::keep_changes_in_memory(cx);
+        });
+        let schema = "node Person {\n  slug: String @key\n  name: String\n}\n\
+                      node Note {\n  title: String\n}\n";
+        let rows = json!([{"n": {"@id": "p1", "slug": "p1", "name": "One"}}]);
+        let session = crate::test_support::session_reading(schema, rows, cx);
+        let param = |name: &str| ParamDescriptor {
+            name: name.into(),
+            kind: ParamKind::String,
+            item_kind: None,
+            vector_dim: None,
+            nullable: false,
+        };
+        let entry = |name: &str, mutation: bool, params: &[&str]| QueryCatalogEntry {
+            name: name.into(),
+            tool_name: None,
+            description: None,
+            instruction: None,
+            mutation,
+            params: params.iter().map(|p| param(p)).collect(),
+        };
+        let graph = session.read_with(cx, |session, _| session.overrides_key());
+        let (page, cx) = cx.add_window_view({
+            let session = session.clone();
+            move |_, cx| NodePage::new(session, "Person".into(), "p1".into(), None, None, cx)
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            session.update(cx, |session, _| {
+                session.stored_queries = graph_store::Loadable::Loaded(std::sync::Arc::new(vec![
+                    entry("close_account", true, &["slug"]),
+                    entry("friends_of", false, &["person", "note"]),
+                    entry("unlinked", false, &["slug"]),
+                    entry("between", false, &["from", "to"]),
+                ]));
+            });
+        });
+        let choices = |cx: &mut gpui::VisualTestContext| {
+            page.read_with(cx, |page, cx| page.stored_choices(cx))
+        };
+        // Nothing is linked: nothing is guessed from a parameter called `slug`.
+        let nothing = choices(cx);
+        assert_eq!(nothing.len(), 2, "{nothing:?}");
+        assert!(matches!(&nothing[0], StoredChoice::Note(note) if note.contains("Person")));
+
+        cx.update(|_, cx| {
+            studio_settings::update(cx, |settings| {
+                settings.set_node_param(&graph, "friends_of", "person", Some("Person".into()));
+                settings.set_node_param(&graph, "close_account", "slug", Some("Person".into()));
+                // Two parameters of one query linked to the type are two choices.
+                settings.set_node_param(&graph, "between", "from", Some("Person".into()));
+                settings.set_node_param(&graph, "between", "to", Some("Person".into()));
+                // A type with no key cannot hold one: its link is ignored.
+                settings.set_node_param(&graph, "unlinked", "slug", Some("Note".into()));
+            });
+        });
+        let shown = choices(cx);
+        let titles: Vec<String> = shown
+            .iter()
+            .map(|choice| match choice {
+                StoredChoice::Header(title) => format!("# {title}"),
+                StoredChoice::Open { title, .. } => title.clone(),
+                other => format!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            titles,
+            [
+                "# Questions",
+                "Friends of",
+                "Between · From",
+                "Between · To",
+                "# Actions · change data, asking which branch first",
+                "Close account"
+            ]
+        );
+        let StoredChoice::Open { action, .. } = &shown[1] else {
+            panic!("a question");
+        };
+        assert_eq!(
+            action.node,
+            Some(StoredNode {
+                param: "person".into(),
+                key: "p1".into()
+            }),
+            "this node's key fills the linked parameter only"
+        );
+        assert!(action.run && action.at_commit.is_none());
+
+        // Held at a commit: the question reads that commit, the action is not offered.
+        let (held, cx) = cx.add_window_view({
+            let session = session.clone();
+            move |_, cx| {
+                NodePage::new(
+                    session,
+                    "Person".into(),
+                    "p1".into(),
+                    Some("c9".into()),
+                    None,
+                    cx,
+                )
+            }
+        });
+        let shown = held.read_with(cx, |page, cx| page.stored_choices(cx));
+        let StoredChoice::Open { action, .. } = &shown[1] else {
+            panic!("a question");
+        };
+        assert_eq!(action.at_commit.as_deref(), Some("c9"));
+        assert_eq!(
+            shown[5],
+            StoredChoice::Unavailable {
+                title: "Close account".into()
+            }
+        );
     }
 
     fn page_list(ids: &[&str], more: bool) -> PageList {

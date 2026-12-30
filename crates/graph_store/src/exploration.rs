@@ -489,6 +489,9 @@ pub struct ExploreState {
     pub selection: Option<ExplorePath>,
     /// The rows of a tree holding a set; none for a walk from one node.
     pub set: Option<SetRoots>,
+    /// The nodes a listed set holds, to tell a match from a neighbour that opening a row
+    /// brought in (spec 061): made with the set, never read from the rows on a draw.
+    listed: HashSet<NodeRef>,
 }
 
 impl Default for ExploreState {
@@ -507,6 +510,7 @@ impl Default for ExploreState {
             values: HashMap::new(),
             selection: None,
             set: None,
+            listed: HashSet::new(),
         }
     }
 }
@@ -544,11 +548,20 @@ impl ExploreState {
         state
     }
 
+    /// Whether `node` is one of the rows of the listed set, which a result's tree and canvas
+    /// show: a match of the question, as against a neighbour opening a row brought in
+    /// (spec 061). Always false for a walk from one node and for a set read by filters.
+    pub fn is_match(&self, node: &NodeRef) -> bool {
+        self.listed.contains(node)
+    }
+
     /// The labels listed nodes came with, which no read brings back.
     fn seed_listed_labels(&mut self) {
+        self.listed.clear();
         if let Some(SetRoots::Listed(rows)) = &self.set {
             for row in rows {
                 self.labels.insert(row.node.clone(), row.label.clone());
+                self.listed.insert(row.node.clone());
             }
         }
     }
@@ -1605,8 +1618,15 @@ pub enum ExplorationEvent {
 /// at, or none for one that reads the branch head.
 type WalkKey = (EntityId, NodeRef, Option<String>);
 
+/// What makes the walk of a query's result the walk it is (spec 061): its session and the key
+/// of the tab that read it. Its Tree and its Canvas share it.
+type ResultKey = (EntityId, String);
+
 #[derive(Default)]
-struct ExplorationRegistry(HashMap<WalkKey, WeakEntity<Exploration>>);
+struct ExplorationRegistry {
+    walks: HashMap<WalkKey, WeakEntity<Exploration>>,
+    results: HashMap<ResultKey, WeakEntity<Exploration>>,
+}
 
 impl Global for ExplorationRegistry {}
 
@@ -1731,6 +1751,9 @@ pub struct Exploration {
     deeper_owed: Option<Task<()>>,
     /// How many neighbours of each relationship an expansion asked to be drawn.
     expansion_limits: HashMap<GroupKey, usize>,
+    /// Where a query's result was read, `(held at, read at)`, when this is a result's walk
+    /// ([`Self::for_result`]): the walk it asks again for is stale once these move.
+    result_context: Option<(Option<String>, Option<String>)>,
     _subscription: Subscription,
 }
 
@@ -1789,7 +1812,7 @@ impl Exploration {
         let key = (session.entity_id(), root.clone(), at_commit.clone());
         let existing = cx
             .default_global::<ExplorationRegistry>()
-            .0
+            .walks
             .get(&key)
             .and_then(WeakEntity::upgrade);
         if let Some(existing) = existing {
@@ -1809,8 +1832,8 @@ impl Exploration {
             exploration
         });
         let registry = cx.default_global::<ExplorationRegistry>();
-        registry.0.retain(|_, weak| weak.upgrade().is_some());
-        registry.0.insert(key, exploration.downgrade());
+        registry.walks.retain(|_, weak| weak.upgrade().is_some());
+        registry.walks.insert(key, exploration.downgrade());
         exploration
     }
 
@@ -1835,6 +1858,107 @@ impl Exploration {
             exploration.request_missing(cx);
             exploration
         })
+    }
+
+    /// The walk of the result the query tab `from` read, over its nodes (spec 061): one for the
+    /// tab's tree and canvas, so what is open and selected in one is open and selected in the
+    /// other. `snapshot` is the commit the rows were read at, which what opens a row reads at
+    /// too while the walk follows its branch; `at_commit` holds it there. A walk that exists is
+    /// given `set` ([`Self::show_set`]): the person asked for this answer.
+    pub fn for_result(
+        session: &Entity<GraphSession>,
+        from: &str,
+        set: SetRoots,
+        at_commit: Option<String>,
+        snapshot: Option<String>,
+        cx: &mut App,
+    ) -> Entity<Exploration> {
+        let key = (session.entity_id(), from.to_owned());
+        let existing = cx
+            .default_global::<ExplorationRegistry>()
+            .results
+            .get(&key)
+            .and_then(WeakEntity::upgrade);
+        if let Some(existing) = existing {
+            existing.update(cx, |exploration, cx| {
+                exploration.show_result(set, at_commit, snapshot, cx)
+            });
+            return existing;
+        }
+        let exploration = Self::for_set(session, set, at_commit.clone(), cx);
+        exploration.update(cx, |exploration, _| {
+            if exploration.held.is_none() {
+                exploration.pin = snapshot.clone();
+            }
+            exploration.result_context = Some((at_commit, snapshot));
+        });
+        let registry = cx.default_global::<ExplorationRegistry>();
+        registry.results.retain(|_, weak| weak.upgrade().is_some());
+        registry.results.insert(key, exploration.downgrade());
+        exploration
+    }
+
+    /// Takes `set` as the rows, when they are not the ones held: what is open under a row
+    /// that is still there stays open and the selection stays on its row, and what was under
+    /// a row that is gone is let go. A result read again shows its new rows this way, in the
+    /// tab the person already has.
+    pub fn show_set(&mut self, set: SetRoots, cx: &mut Context<Self>) {
+        self.take_set(set, false, cx);
+    }
+
+    /// A result read again (spec 061): its rows, as [`Self::show_set`], and where they were
+    /// read. Read at another commit (the branch moved, other inputs on another head, a held
+    /// tab), what was read below the rows before is the old commit's, so it is let go and read
+    /// again at the new one, with what is open and selected kept for the rows that stay: a
+    /// neighbour is never one the earlier commit had. The same commit keeps what was read, since
+    /// the graph at one commit does not change.
+    pub fn show_result(
+        &mut self,
+        set: SetRoots,
+        at_commit: Option<String>,
+        snapshot: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let context = (at_commit.clone(), snapshot.clone());
+        let moved = self
+            .result_context
+            .as_ref()
+            .is_some_and(|before| *before != context);
+        self.result_context = Some(context);
+        if moved {
+            self.held = at_commit;
+            self.reset_reads(cx);
+            if self.held.is_none() {
+                self.pin = snapshot;
+            }
+            self.state.set = Some(set.clone());
+            self.state.clear_loaded();
+        }
+        self.take_set(set, moved, cx);
+    }
+
+    fn take_set(&mut self, set: SetRoots, force: bool, cx: &mut Context<Self>) {
+        if !force && self.state.set.as_ref() == Some(&set) {
+            return;
+        }
+        self.state.set = Some(set);
+        self.state.seed_listed_labels();
+        let state = &mut *self.state;
+        let held = |path: &ExplorePath| matches!(path.steps().first(), Some(Step::Node(node)) if state.listed.contains(node));
+        let expanded: HashSet<ExplorePath> = state
+            .expanded
+            .iter()
+            .filter(|path| held(path))
+            .cloned()
+            .collect();
+        state.expanded = expanded;
+        if state.selection.as_ref().is_some_and(|path| !held(path)) {
+            state.selection = None;
+        }
+        state.retain_reachable();
+        self.changed(cx);
+        cx.emit(ExplorationEvent::SelectionChanged);
+        self.request_missing(cx);
     }
 
     /// A rootless walk of its own, for a test to root and read.
@@ -1935,6 +2059,7 @@ impl Exploration {
             deeper: None,
             deeper_owed: None,
             expansion_limits: HashMap::new(),
+            result_context: None,
             _subscription: subscription,
         }
     }
@@ -5256,6 +5381,169 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(total(&at_head, cx), None);
         assert_eq!(total(&held, cx), Some(100), "held at its commit");
+    }
+
+    fn listed(ids: &[&str]) -> SetRoots {
+        SetRoots::Listed(
+            ids.iter()
+                .map(|id| Neighbour {
+                    node: person(id),
+                    label: Some(id.to_uppercase()),
+                    edge: Vec::new(),
+                })
+                .collect(),
+        )
+    }
+
+    /// A query's result is one walk, whoever shows it (spec 061): its tree and its canvas get
+    /// the same entity, so what is open and selected in one is in the other. A result read
+    /// again gives the same walk its new rows: what is open under a row that is still there
+    /// stays open, the selection stays if its row does, and what was under a row that left is
+    /// let go. Another query's result is another walk.
+    #[gpui::test]
+    async fn a_result_is_one_walk_for_its_tree_and_its_canvas(cx: &mut gpui::TestAppContext) {
+        use crate::test_server::followed_session;
+        let (session, _served) = followed_session(SCHEMA, |_| json!([]), cx);
+        cx.run_until_parked();
+        let ask = |from: &str, set: SetRoots, cx: &mut gpui::TestAppContext| {
+            cx.update(|cx| {
+                Exploration::for_result(&session, from, set, None, Some("c1".into()), cx)
+            })
+        };
+        let tree = ask("stored-query:people", listed(&["ada", "bob"]), cx);
+        let canvas = ask("stored-query:people", listed(&["ada", "bob"]), cx);
+        let other = ask("stored-query:other", listed(&["ada"]), cx);
+        assert_eq!(tree.entity_id(), canvas.entity_id(), "one result, one walk");
+        assert_ne!(tree.entity_id(), other.entity_id());
+        tree.read_with(cx, |walk, _| {
+            assert_eq!(
+                walk.pin(),
+                Some("c1"),
+                "what opens a row reads the answer's snapshot"
+            );
+            let state = walk.state();
+            assert!(state.is_match(&person("ada")) && state.is_match(&person("bob")));
+            assert!(
+                !state.is_match(&person("cy")),
+                "a node of another answer is no match"
+            );
+        });
+        let (ada, bob) = (
+            ExplorePath::root().child_node(&person("ada")),
+            ExplorePath::root().child_node(&person("bob")),
+        );
+        tree.update(cx, |walk, cx| {
+            walk.expand(&ada, cx);
+            walk.expand(&bob, cx);
+            walk.select(Some(bob.clone()), cx);
+        });
+        canvas.read_with(cx, |walk, _| {
+            assert_eq!(
+                walk.selection(),
+                Some(&bob),
+                "the canvas has what the tree selected"
+            );
+        });
+        // Asked again with the rows of a later run: ada stays, bob leaves, cy comes.
+        let again = ask("stored-query:people", listed(&["ada", "cy"]), cx);
+        assert_eq!(again.entity_id(), tree.entity_id());
+        tree.read_with(cx, |walk, _| {
+            let state = walk.state();
+            assert!(
+                state.is_expanded(&ada),
+                "what was open under a row that stays"
+            );
+            assert!(
+                !state.is_expanded(&bob),
+                "nothing stays under a row that left"
+            );
+            assert_eq!(walk.selection(), None, "the selection left with its row");
+            assert!(state.is_match(&person("cy")) && !state.is_match(&person("bob")));
+        });
+        // The same rows again change nothing.
+        tree.update(cx, |walk, cx| {
+            walk.select(Some(ada.clone()), cx);
+        });
+        ask("stored-query:people", listed(&["ada", "cy"]), cx);
+        tree.read_with(cx, |walk, _| assert_eq!(walk.selection(), Some(&ada)));
+    }
+
+    /// A result read again at another commit shows no neighbour of the earlier one (spec 061):
+    /// what was read below its rows is let go and read again where the new rows were read, with
+    /// what is open and selected kept for the rows that stay; read again at the same commit it
+    /// keeps what it read, which cannot have changed. Held at a commit instead of the head
+    /// moves it too.
+    #[gpui::test]
+    async fn a_result_read_again_at_another_commit_forgets_its_neighbours(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::test_server::followed_session;
+        let (session, _served) = followed_session(SCHEMA, |_| json!([]), cx);
+        cx.run_until_parked();
+        let ask = |commit: Option<&str>, held: Option<&str>, cx: &mut gpui::TestAppContext| {
+            cx.update(|cx| {
+                Exploration::for_result(
+                    &session,
+                    "stored-query:people",
+                    listed(&["ada", "bob"]),
+                    held.map(str::to_owned),
+                    commit.map(str::to_owned),
+                    cx,
+                )
+            })
+        };
+        let walk = ask(Some("c1"), None, cx);
+        let ada = ExplorePath::root().child_node(&person("ada"));
+        let held_state = |walk: &Entity<Exploration>, cx: &mut gpui::TestAppContext| {
+            walk.read_with(cx, |walk, _| {
+                (
+                    walk.state().counts.len() + walk.state().neighbours.len(),
+                    walk.state().is_expanded(&ada),
+                    walk.pin().map(str::to_owned),
+                )
+            })
+        };
+        walk.update(cx, |walk, cx| {
+            walk.expand(&ada, cx);
+            // What was read below ada at c1.
+            let key = GroupKey::new(
+                person("ada"),
+                RelationshipGroup {
+                    edge: "Knows".into(),
+                    direction: gq_language::Direction::Outgoing,
+                    other_type: "Person".into(),
+                },
+            );
+            walk.state.counts.insert(key, Loadable::Loaded(3));
+        });
+        assert!(held_state(&walk, cx).0 >= 1);
+        // The same commit, other rows: what was read stays.
+        ask(Some("c1"), None, cx);
+        let (read, open, pin) = held_state(&walk, cx);
+        assert!(read >= 1 && open && pin.as_deref() == Some("c1"));
+        // Another commit: the count of c1 is gone, ada stays open, and reads go to c2.
+        ask(Some("c2"), None, cx);
+        cx.run_until_parked();
+        let (_, open, pin) = held_state(&walk, cx);
+        assert!(open, "what is open stays open");
+        assert_eq!(
+            pin.as_deref(),
+            Some("c2"),
+            "read where the new rows were read"
+        );
+        walk.read_with(cx, |walk, _| {
+            assert!(
+                !walk
+                    .state()
+                    .counts
+                    .values()
+                    .any(|count| *count == Loadable::Loaded(3)),
+                "no neighbour of the earlier commit"
+            );
+        });
+        // Held at a commit is another context too.
+        ask(None, Some("c9"), cx);
+        walk.read_with(cx, |walk, _| assert_eq!(walk.held_at(), Some("c9")));
     }
 
     /// A set's rows sit at the top of the tree, each its own path, with "Show more" while pages

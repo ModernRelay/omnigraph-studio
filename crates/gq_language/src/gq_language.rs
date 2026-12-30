@@ -19,7 +19,7 @@ pub use check::{Diagnostic, QueryCheck, QueryInfo, ResultColumn, check, duplicat
 pub use complete::{Completion, completions, hover};
 pub use lex::{
     Declaration, Outline, Statement, Token, TokenKind, looks_like_mutation, outline, outline_of,
-    problem_range, tokenize,
+    problem_range, single_read, tokenize,
 };
 pub use params::param_value;
 pub use parts::{PartKind, QueryPart, operator_parts, query_parts};

@@ -214,51 +214,34 @@ pub fn open_paths(entries: &[Entry], state: &ExploreState, ids: &[SceneId]) -> V
         .collect()
 }
 
-/// A query result as the canvas draws it: each node once, a line between the nodes of a row.
-/// No hubs: a double click explores from a node.
-pub fn results_scene(
-    nodes: &[(NodeRef, Option<String>)],
-    links: &[(usize, usize)],
-    cap: usize,
-) -> Scene {
-    let capped = nodes.len().saturating_sub(cap);
-    let scene_nodes: Vec<SceneNode> = nodes
+/// Joins the nodes of a result that share a row (spec 061): a line between two of the scene's
+/// nodes that the query returned together, whatever else is drawn. `links` are pairs of indices
+/// into `nodes`; a pair with a node not drawn (past the cap, or hidden) joins nothing.
+pub fn join_rows(scene: &mut Scene, nodes: &[(NodeRef, Option<String>)], links: &[(usize, usize)]) {
+    let drawn: HashMap<&NodeRef, usize> = scene
+        .nodes
         .iter()
-        .take(cap)
-        .map(|(node, label)| SceneNode {
-            id: SceneId::Node(node.clone()),
-            kind: SceneKind::Node {
-                node: node.clone(),
-                root: false,
-                expanded: false,
-            },
-            label: label.clone().unwrap_or_else(|| node.id.clone()),
-            color_key: node.type_name.clone(),
-            parent: None,
-            path: None,
+        .enumerate()
+        .filter_map(|(at, node)| match &node.kind {
+            SceneKind::Node { node, .. } => Some((node, at)),
+            _ => None,
         })
         .collect();
-    let shown = scene_nodes.len();
-    let edges = links
+    let mut lines: HashSet<(usize, usize)> = scene
+        .edges
         .iter()
-        .filter(|(from, to)| *from < shown && *to < shown && from != to)
-        .map(|(from, to)| SceneEdge {
-            from: *from,
-            to: *to,
+        .map(|edge| (edge.from, edge.to))
+        .collect();
+    let joined: Vec<(usize, usize)> = links
+        .iter()
+        .filter_map(|(from, to)| {
+            let from = *drawn.get(&nodes.get(*from)?.0)?;
+            let to = *drawn.get(&nodes.get(*to)?.0)?;
+            (from != to).then_some((from, to))
         })
         .collect();
-    let capped = (capped > 0).then(|| {
-        let mut counts: HashMap<&str, usize> = HashMap::new();
-        for (node, _) in nodes.iter().skip(cap) {
-            *counts.entry(node.type_name.as_str()).or_default() += 1;
-        }
-        (capped, most_left_out(counts).unwrap_or_default())
-    });
-    Scene {
-        nodes: scene_nodes,
-        edges,
-        capped,
-        cap,
+    for (from, to) in joined {
+        push_edge(scene, &mut lines, from, to);
     }
 }
 

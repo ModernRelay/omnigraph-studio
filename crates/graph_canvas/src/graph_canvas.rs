@@ -5,7 +5,7 @@
 //!
 //! One `canvas()` element paints everything: dashed lines and chips as quads, a chip's name
 //! above a zoom threshold and its letter mark (a hub, a dot) below it. Layout runs on a
-//! background thread (`layout::explore_positions`); the main thread only paints. Nodes already
+//! background thread (`layout::walk_positions`); the main thread only paints. Nodes already
 //! drawn never move.
 //!
 //! Layer 5 (`docs/architecture.md`). Plan: `specs/006-graph-canvas/plan.md`.
@@ -14,7 +14,7 @@ mod by_id;
 mod domains;
 mod layout;
 #[cfg(feature = "bench-support")]
-pub use layout::{explore_positions, result_like};
+pub use layout::{Spacing, result_like, walk_positions};
 mod model;
 #[cfg(test)]
 mod motion_tests;
@@ -35,7 +35,7 @@ use gpui::{
 };
 use graph_store::{
     EntryKind, Exploration, ExplorationEvent, ExplorePath, GraphSession, GroupKey, Loadable,
-    NodeRef, PageStatus, SessionEvent,
+    Neighbour, NodeRef, PageStatus, SessionEvent, SetRoots,
 };
 use studio_actions::canvas::{
     ClearSelection, CollapseNode, ExpandNode, FitToWindow, FocusSelected, FollowRelationship,
@@ -43,7 +43,8 @@ use studio_actions::canvas::{
     WalkForward, ZoomIn, ZoomOut,
 };
 use studio_actions::graph::{
-    OpenMap, OpenNodePage, OpenType, ShowNodeInTree, ShowNodeOnCanvas, ShowResultsOnCanvas,
+    OpenMap, OpenNodePage, OpenType, ResultNode, ShowNodeInTree, ShowNodeOnCanvas, ShowResultTable,
+    ShowResultsOnCanvas, ShowSetInTree,
 };
 use studio_actions::workspace::Refresh;
 use studio_actions::{ViewKind, ViewLink};
@@ -119,13 +120,23 @@ pub fn init(cx: &mut App) {
                 return;
             };
             let action = action.clone();
-            let seq = NEXT_RESULTS.load(std::sync::atomic::Ordering::Relaxed);
-            workspace.open_item::<GraphCanvas>(
-                format!("canvas-results:{seq}"),
-                window,
-                cx,
-                move |_, cx| GraphCanvas::with_results(session, &action, cx),
-            );
+            // A result of a query tab is one canvas, whatever rows it holds now; any other is a
+            // canvas of its own each time.
+            let key = match &action.from {
+                Some(from) => result_key(&session.read(cx).graph_id, from),
+                None => format!(
+                    "canvas-results:{}",
+                    NEXT_RESULTS.load(std::sync::atomic::Ordering::Relaxed)
+                )
+                .into(),
+            };
+            let shown = action.clone();
+            let canvas = workspace.open_item::<GraphCanvas>(key, window, cx, move |_, cx| {
+                GraphCanvas::with_results(session, &action, cx)
+            });
+            if let Some(canvas) = canvas.filter(|_| shown.from.is_some()) {
+                canvas.update(cx, |canvas, cx| canvas.show_result(&shown, cx));
+            }
         });
         workspace.register_action(|workspace, action: &OpenMap, window, cx| {
             open_ontology(workspace, action.preview, window, cx);
@@ -270,6 +281,12 @@ fn adopt_positions(
     });
 }
 
+/// The tab of a query result's canvas (spec 061): one per query tab, whatever rows it holds
+/// now.
+fn result_key(graph_id: &str, from: &str) -> SharedString {
+    format!("canvas-result:{graph_id}:{from}").into()
+}
+
 fn canvas_key(graph_id: &str, root: &NodeRef, at_commit: Option<&str>) -> SharedString {
     let key = format!("canvas:{graph_id}:{}:{}", root.type_name, root.id);
     match at_commit {
@@ -280,9 +297,9 @@ fn canvas_key(graph_id: &str, root: &NodeRef, at_commit: Option<&str>) -> Shared
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
+    /// A walk from one node, or from the nodes a query's result holds (spec 061): both are one
+    /// exploration, and the result's nodes are its roots.
     Explore,
-    /// A query's result nodes (specs 006, 007).
-    Results,
     /// The schema's types, walked from one ([`schema_walk`]).
     Schema,
 }
@@ -292,13 +309,47 @@ pub(crate) enum TypeEvent {
     Details(String),
 }
 
-/// What a results canvas draws: a query's nodes, and which ones share a row.
+/// The query result a canvas draws the nodes of (spec 061): its nodes are the walk's roots, and
+/// the pairs of them that share a row are drawn joined.
 struct ResultsData {
     title: String,
     nodes: Vec<(NodeRef, Option<String>)>,
     links: Vec<(usize, usize)>,
     /// The commit the result was read at, when its query was held at one.
     at_commit: Option<String>,
+    /// The commit the rows were read at while the canvas follows its branch.
+    snapshot: Option<String>,
+    /// The query tab that read it, by key: this canvas, the result's tree and its table are
+    /// that tab's modes. None for a result nothing can go back to.
+    from: Option<String>,
+}
+
+impl ResultsData {
+    /// The nodes as the walk's roots.
+    fn roots(&self) -> SetRoots {
+        SetRoots::Listed(
+            self.nodes
+                .iter()
+                .map(|(node, label)| Neighbour {
+                    node: node.clone(),
+                    label: label.clone(),
+                    edge: Vec::new(),
+                })
+                .collect(),
+        )
+    }
+
+    /// The nodes as an action names them.
+    fn result_nodes(&self) -> Vec<ResultNode> {
+        self.nodes
+            .iter()
+            .map(|(node, label)| ResultNode {
+                type_name: node.type_name.clone(),
+                id: node.id.clone(),
+                label: label.clone(),
+            })
+            .collect()
+    }
 }
 
 /// Results canvases are tabs of their own, one per showing.
@@ -626,7 +677,7 @@ impl Item for GraphCanvas {
     fn view_kind(&self, _cx: &App) -> Option<ViewKind> {
         match self.mode() {
             Mode::Schema => None,
-            Mode::Explore | Mode::Results => Some(ViewKind::Canvas),
+            Mode::Explore => Some(ViewKind::Canvas),
         }
     }
 
@@ -644,11 +695,14 @@ impl Item for GraphCanvas {
 
     fn tab_title(&self, cx: &App) -> SharedString {
         if let Some((_, results)) = &self.results {
+            // A result's mode is said in its tab (spec 061).
+            let name = match results.from {
+                Some(_) => format!("{} · Canvas", results.title),
+                None => results.title.clone(),
+            };
             return match &results.at_commit {
-                Some(commit) => {
-                    format!("{} @ {}", results.title, studio_ui::short_commit_id(commit)).into()
-                }
-                None => results.title.clone().into(),
+                Some(commit) => format!("{name} @ {}", studio_ui::short_commit_id(commit)).into(),
+                None => name.into(),
             };
         }
         let Some((root, at_commit)) = &self.walk else {
@@ -662,8 +716,19 @@ impl Item for GraphCanvas {
         }
     }
 
-    /// A walk's views. A query's result picture has none: it is that result's, not a thing's.
+    /// A walk's views; a query result's modes (spec 061). Another canvas has none.
     fn views(&self, _cx: &App) -> Vec<ViewLink> {
+        if self
+            .results
+            .as_ref()
+            .is_some_and(|(_, data)| data.from.is_some())
+        {
+            return vec![
+                ViewLink::to(ViewKind::Table).saying("Back to the result's table"),
+                ViewLink::to(ViewKind::Tree).saying("Show the result's nodes as a tree"),
+                ViewLink::current(ViewKind::Canvas),
+            ];
+        }
         if self.walk.is_none() {
             return Vec::new();
         }
@@ -676,6 +741,37 @@ impl Item for GraphCanvas {
     }
 
     fn view_action(&self, kind: ViewKind, _cx: &App) -> Option<Box<dyn gpui::Action>> {
+        if let Some((_, data)) = self
+            .results
+            .as_ref()
+            .filter(|(_, data)| data.from.is_some())
+        {
+            let selected = match &self.selected {
+                Some(SceneId::Node(node)) => Some(studio_actions::NodeId {
+                    type_name: node.type_name.clone(),
+                    id: node.id.clone(),
+                }),
+                _ => None,
+            };
+            return match kind {
+                ViewKind::Table => Some(Box::new(ShowResultTable {
+                    key: data.from.clone()?,
+                    select: selected,
+                })),
+                ViewKind::Tree => Some(Box::new(ShowSetInTree {
+                    title: data.title.clone(),
+                    nodes: Some(data.result_nodes()),
+                    at_commit: data.at_commit.clone(),
+                    snapshot: data.snapshot.clone(),
+                    select: selected.as_ref().map(|node| node.id.clone()),
+                    select_type: selected.map(|node| node.type_name),
+                    from: data.from.clone(),
+                    links: data.links.clone(),
+                    ..Default::default()
+                })),
+                _ => None,
+            };
+        }
         let (root, at_commit) = self.walk.as_ref()?;
         match kind {
             ViewKind::Page => {
@@ -710,6 +806,18 @@ impl Item for GraphCanvas {
         GraphCanvas::held_at(self)
     }
 
+    /// A result's canvas is a mode of the query tab that read it (spec 061).
+    fn view_family(&self, cx: &App) -> Option<SharedString> {
+        match self
+            .results
+            .as_ref()
+            .and_then(|(_, data)| data.from.clone())
+        {
+            Some(from) => Some(from.into()),
+            None => self.dedupe_key(cx),
+        }
+    }
+
     fn thing(&self, _cx: &App) -> Option<studio_actions::Thing> {
         self.walk
             .as_ref()
@@ -723,13 +831,18 @@ impl Item for GraphCanvas {
     /// nodes are a map.
     fn tab_icon(&self, _cx: &App) -> Option<IconName> {
         Some(match self.mode() {
+            Mode::Explore if self.results.is_some() => IconName::GitGraph,
             Mode::Explore => IconName::Crosshair,
-            Mode::Results | Mode::Schema => IconName::GitGraph,
+            Mode::Schema => IconName::GitGraph,
         })
     }
 
     fn dedupe_key(&self, cx: &App) -> Option<SharedString> {
         match (&self.results, &self.walk) {
+            (Some((_, data)), _) if data.from.is_some() => Some(result_key(
+                &self.session.read(cx).graph_id,
+                data.from.as_deref()?,
+            )),
             (Some((seq, _)), _) => Some(format!("canvas-results:{seq}").into()),
             (None, Some((root, at_commit))) => Some(canvas_key(
                 &self.session.read(cx).graph_id,
@@ -761,15 +874,13 @@ impl Item for GraphCanvas {
 impl GraphCanvas {
     /// Whether the canvas draws the exploration: not a results or a schema canvas.
     fn draws_exploration(&self) -> bool {
-        self.results.is_none() && self.schema_walk.is_none()
+        self.schema_walk.is_none()
     }
 
     /// What the canvas draws: a query's result nodes when it was opened with them (whether or
     /// not they are laid out yet), else the walk from a node.
     fn mode(&self) -> Mode {
-        if self.results.is_some() {
-            Mode::Results
-        } else if self.schema_walk.is_some() {
+        if self.schema_walk.is_some() {
             Mode::Schema
         } else {
             Mode::Explore
@@ -929,38 +1040,99 @@ impl GraphCanvas {
         canvas
     }
 
-    /// A canvas of a query's result nodes.
+    /// The data of the result an action names: its nodes, which of them share a row, and where
+    /// it was read.
+    fn results_data(action: &ShowResultsOnCanvas) -> ResultsData {
+        ResultsData {
+            title: action.title.clone(),
+            nodes: action
+                .nodes
+                .iter()
+                .map(|n| {
+                    (
+                        NodeRef::new(n.type_name.clone(), n.id.clone()),
+                        n.label.clone(),
+                    )
+                })
+                .collect(),
+            links: action.links.clone(),
+            at_commit: action.at_commit.clone(),
+            snapshot: action.snapshot.clone(),
+            from: action.from.clone(),
+        }
+    }
+
+    /// A canvas of a query's result nodes: the nodes are the roots of a walk, which a click
+    /// opens to what they relate to (spec 061). Shared with the result's tree when the query
+    /// tab it came from is named, so what is open and selected in one is in the other.
     fn with_results(
         session: Entity<GraphSession>,
         action: &ShowResultsOnCanvas,
         cx: &mut Context<Self>,
     ) -> Self {
-        let nodes = action
-            .nodes
-            .iter()
-            .map(|n| {
-                (
-                    NodeRef::new(n.type_name.clone(), n.id.clone()),
-                    n.label.clone(),
-                )
-            })
-            .collect();
+        let data = Self::results_data(action);
         let seq = NEXT_RESULTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let results = Arc::new(ResultsData {
-            title: action.title.clone(),
-            nodes,
-            links: action.links.clone(),
-            at_commit: action.at_commit.clone(),
-        });
-        let exploration = Exploration::unrooted(&session, cx);
-        Self::build(
+        let exploration = match &data.from {
+            Some(from) => Exploration::for_result(
+                &session,
+                from,
+                data.roots(),
+                data.at_commit.clone(),
+                data.snapshot.clone(),
+                cx,
+            ),
+            None => Exploration::for_set(&session, data.roots(), data.at_commit.clone(), cx),
+        };
+        let select = action.select.clone();
+        let mut canvas = Self::build(
             session,
             exploration,
             None,
-            Some((seq, results)),
+            Some((seq, Arc::new(data))),
             HashMap::new(),
             cx,
-        )
+        );
+        canvas.select_result_node(select.as_ref(), cx);
+        canvas
+    }
+
+    /// Takes the result the person asked for now, in the canvas they already have (spec 061):
+    /// its nodes, and the node selected where they came from. What is open under a node that is
+    /// still there stays open; the camera and the nodes dragged into place stay.
+    fn show_result(&mut self, action: &ShowResultsOnCanvas, cx: &mut Context<Self>) {
+        let data = Self::results_data(action);
+        let (roots, at_commit, snapshot) =
+            (data.roots(), data.at_commit.clone(), data.snapshot.clone());
+        let seq = self.results.as_ref().map_or(0, |(seq, _)| *seq);
+        self.results = Some((seq, Arc::new(data)));
+        self.exploration.update(cx, |exploration, cx| {
+            exploration.show_result(roots, at_commit, snapshot, cx)
+        });
+        self.select_result_node(action.select.as_ref(), cx);
+        self.owe_layout(cx);
+    }
+
+    /// Selects a node of the result, in the walk the tree shares, and here.
+    fn select_result_node(
+        &mut self,
+        node: Option<&studio_actions::NodeId>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(node) = node else {
+            return;
+        };
+        let node = NodeRef::new(node.type_name.clone(), node.id.clone());
+        let listed = self
+            .results
+            .as_ref()
+            .is_some_and(|(_, data)| data.nodes.iter().any(|(n, _)| *n == node));
+        if listed {
+            let path = ExplorePath::root().child_node(&node);
+            self.exploration
+                .update(cx, |exploration, cx| exploration.select(Some(path), cx));
+        }
+        self.selected = Some(SceneId::Node(node));
+        cx.notify();
     }
 
     /// A canvas of the schema's types, walked from `root` expanded, or with every type expanded
@@ -1037,10 +1209,13 @@ impl GraphCanvas {
             let drawn = limits.entry(key.clone()).or_insert(*limit);
             *drawn = (*drawn).max(*limit);
         }
-        Some(model::without(
-            model::explore_scene(&entries, exploration.state(), &limits, self.node_cap(cx)),
-            &self.hidden,
-        ))
+        let mut scene =
+            model::explore_scene(&entries, exploration.state(), &limits, self.node_cap(cx));
+        // A result's nodes that share a row are drawn joined: what the query itself related.
+        if let Some((_, data)) = &self.results {
+            model::join_rows(&mut scene, &data.nodes, &data.links);
+        }
+        Some(model::without(scene, &self.hidden))
     }
 
     /// Lays the walk out when the canvas is next drawn ([`Self::layout_owed`]).
@@ -1094,10 +1269,6 @@ impl GraphCanvas {
             self.hovered = None;
             self.chips.borrow_mut().clear();
             cx.notify();
-            return;
-        }
-        if let Some((_, results)) = self.results.clone() {
-            self.rebuild_results(&results, cx);
             return;
         }
         if self.schema_walk.is_some() {
@@ -1173,11 +1344,29 @@ impl GraphCanvas {
             _ => HashMap::new(),
         };
         let (texts, widths) = chip_texts(&scene, &measurer(cx, &self.char_widths));
+        // A result's nodes are many roots: each first stands where the ring or the grid of the
+        // result puts it, as a result's nodes always did; one drawn before keeps its place.
+        let ring: Vec<Option<Vec2>> = if self.results.is_some() {
+            let is_root = |node: &SceneNode| {
+                node.parent.is_none() && matches!(node.kind, SceneKind::Node { .. })
+            };
+            let mut places =
+                layout::result_root_positions(scene.nodes.iter().filter(|n| is_root(n)).count())
+                    .into_iter();
+            scene
+                .nodes
+                .iter()
+                .map(|node| is_root(node).then(|| places.next()).flatten())
+                .collect()
+        } else {
+            vec![None; scene.nodes.len()]
+        };
         let nodes: Vec<LayoutNode> = scene
             .nodes
             .iter()
             .zip(widths.iter().zip(&texts))
-            .map(|(node, (width, text))| LayoutNode {
+            .zip(&ring)
+            .map(|((node, (width, text)), ring)| LayoutNode {
                 parent: node.parent,
                 kind: match node.kind {
                     SceneKind::Hub { .. } => LayoutKind::Hub,
@@ -1208,7 +1397,7 @@ impl GraphCanvas {
                         .and_then(|key| self.pinned.get(&key))
                         .copied()
                 }),
-                previous: self.known.get(&node.id).copied(),
+                previous: self.known.get(&node.id).copied().or(*ring),
                 half_height: paint::chip_half_height(text),
             })
             .collect();
@@ -1279,57 +1468,6 @@ impl GraphCanvas {
             })
             .ok();
         }));
-    }
-
-    /// Lays out a query's nodes: a node first reached through a row hangs off the node before
-    /// it in that row; the rest sit on a ring.
-    fn rebuild_results(&mut self, results: &ResultsData, cx: &mut Context<Self>) {
-        let mut scene = model::results_scene(&results.nodes, &results.links, self.node_cap(cx));
-        let count = scene.nodes.len();
-        let mut parent = vec![None; count];
-        for (from, to) in &results.links {
-            if *from < count && *to < count && from < to && parent[*to].is_none() {
-                parent[*to] = Some(*from);
-            }
-        }
-        let roots: Vec<usize> = (0..count).filter(|i| parent[*i].is_none()).collect();
-        let ring = layout::result_root_positions(roots.len());
-        let mut fixed = vec![None; count];
-        for (root, position) in roots.iter().zip(ring) {
-            fixed[*root] = Some(position);
-        }
-        for (node, parent) in scene.nodes.iter_mut().zip(&parent) {
-            node.parent = *parent;
-        }
-        let (texts, widths) = chip_texts(&scene, &measurer(cx, &self.char_widths));
-        let nodes: Vec<LayoutNode> = scene
-            .nodes
-            .iter()
-            .enumerate()
-            .map(|(i, node)| LayoutNode {
-                parent: node.parent,
-                kind: LayoutKind::Node,
-                space: widths[i],
-                previous: pin_key(&node.id)
-                    .and_then(|key| self.pinned.get(&key).copied())
-                    .or(fixed[i]),
-                pinned: None,
-                half_height: paint::chip_half_height(&texts[i]),
-                side: None,
-            })
-            .collect();
-        if self.layout_key.is_none() {
-            self.fit_pending = true;
-        }
-        self.layout_key = Some((Mode::Results, None));
-        self.layout_generation += 1;
-        self.lay_out(
-            scene,
-            texts,
-            widths,
-            move || layout::explore_positions(&nodes),
-            cx,
-        );
     }
 
     fn apply_layout(
@@ -3398,14 +3536,20 @@ impl GraphCanvas {
         let state = exploration.state();
         let newer = exploration.newer_available();
         let summary = match self.mode() {
-            Mode::Results => {
-                let count = self.scene.nodes.len();
-                let title = self
-                    .results
-                    .as_ref()
-                    .map(|(_, r)| r.title.clone())
-                    .unwrap_or_default();
-                format!("{title} · {}", studio_ui::plural(count, "node", "nodes"))
+            // A result's nodes are the walk's roots (spec 061): what opened from them is said
+            // apart from them, as the chips are drawn.
+            Mode::Explore if let Some((_, data)) = &self.results => {
+                let matches = studio_ui::plural(data.nodes.len(), "match", "matches");
+                let opened = self.node_count.saturating_sub(data.nodes.len());
+                let opened = if opened > 0 {
+                    format!(
+                        " · {} opened",
+                        studio_ui::plural(opened, "neighbour", "neighbours")
+                    )
+                } else {
+                    String::new()
+                };
+                format!("{} · {matches}{opened}", data.title)
             }
             Mode::Explore => {
                 let root = exploration
@@ -3474,7 +3618,7 @@ impl GraphCanvas {
                                 .child(studio_ui::ds::text::muted(summary).single_line()),
                         ),
                     )
-                    .when(newer && mode != Mode::Results, |d| {
+                    .when(newer && self.results.is_none(), |d| {
                         d.child(
                             panel("canvas-newer").child(
                                 studio_ui::ds::bar_button("canvas-refresh", "Newer data · Refresh")
@@ -3677,8 +3821,6 @@ fn chip_texts(
 fn caption(mode: Mode) -> &'static str {
     match mode {
         Mode::Schema => "click to expand · double-click for details · ⇧-drag to select",
-        // A result's node has no walk to expand: a click selects it, a double click opens it.
-        Mode::Results => "click to select · double-click to open · ⇧-drag to select",
         Mode::Explore => "click to expand · double-click to open · ⇧-drag to select",
     }
 }
@@ -3765,18 +3907,16 @@ impl Render for GraphCanvas {
             }
             Loadable::Loaded(_) if self.scene.nodes.is_empty() => Some(
                 match self.mode() {
-                    Mode::Explore | Mode::Schema => studio_ui::ds::loading_state("Laying out…"),
-                    Mode::Results
+                    // A result with no nodes says so, rather than laying nothing out.
+                    Mode::Explore
                         if self
                             .results
                             .as_ref()
-                            .is_some_and(|(_, results)| !results.nodes.is_empty()) =>
+                            .is_some_and(|(_, results)| results.nodes.is_empty()) =>
                     {
-                        studio_ui::ds::loading_state("Laying out…")
-                    }
-                    Mode::Results => {
                         studio_ui::ds::empty_state(IconName::Hash, "No nodes in the result")
                     }
+                    Mode::Explore | Mode::Schema => studio_ui::ds::loading_state("Laying out…"),
                 }
                 .into_any_element(),
             ),
@@ -4206,6 +4346,7 @@ mod tests {
             nodes: vec![person("p1"), person("p2"), person("p3")],
             links: Vec::new(),
             at_commit: None,
+            ..Default::default()
         };
         let canvas = cx.new(|cx| GraphCanvas::with_results(session, &action, cx));
         cx.run_until_parked();
@@ -4224,6 +4365,156 @@ mod tests {
             );
             assert_eq!(canvas.scene.cap, 3);
             assert!(canvas.scene.capped.is_none());
+        });
+    }
+
+    /// A query's result on a canvas is a walk from its nodes (spec 061): they are its roots,
+    /// drawn as matches, the ones that share a row joined; the canvas is one tab per query tab
+    /// whatever rows it holds, its strip is Table, Tree and Canvas, and the result read again
+    /// shows its new rows in the canvas already open, with the node the person left the table
+    /// on selected.
+    #[gpui::test]
+    async fn a_result_is_a_walk_from_its_nodes_in_a_mode_of_its_query_tab(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(studio_theme::init_test);
+        let (session, _served) = graph_store::test_server::followed_session(
+            "node Person {\n  slug: String @key\n  name: String\n}\n",
+            |_| serde_json::json!([]),
+            cx,
+        );
+        cx.run_until_parked();
+        let person = |id: &str| studio_actions::graph::ResultNode {
+            type_name: "Person".into(),
+            id: id.into(),
+            label: Some(id.to_uppercase()),
+        };
+        let result =
+            |ids: &[&str], links: Vec<(usize, usize)>, select: Option<&str>| ShowResultsOnCanvas {
+                title: "people".into(),
+                nodes: ids.iter().map(|id| person(id)).collect(),
+                links,
+                snapshot: Some("c1".into()),
+                from: Some("stored-query:people".into()),
+                select: select.map(|id| studio_actions::NodeId {
+                    type_name: "Person".into(),
+                    id: id.into(),
+                }),
+                ..Default::default()
+            };
+        let first = result(&["p1", "p2", "p3"], vec![(0, 1)], Some("p2"));
+        let canvas = cx.new(|cx| GraphCanvas::with_results(session.clone(), &first, cx));
+        cx.run_until_parked();
+        canvas.read_with(cx, |canvas, cx| {
+            let key = Item::dedupe_key(canvas, cx).expect("a key").to_string();
+            assert!(
+                key.starts_with("canvas-result:") && key.ends_with(":stored-query:people"),
+                "{key}"
+            );
+            assert_eq!(
+                Item::view_family(canvas, cx).as_deref(),
+                Some("stored-query:people")
+            );
+            // Roots are the matches: drawn as a walk's root is, with the pair of one row joined.
+            let roots: Vec<&str> = canvas
+                .scene
+                .nodes
+                .iter()
+                .filter_map(|node| match &node.kind {
+                    SceneKind::Node {
+                        root: true, node, ..
+                    } => Some(node.id.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(roots, ["p1", "p2", "p3"]);
+            assert_eq!(Item::tab_title(canvas, cx).as_ref(), "people · Canvas");
+            assert_eq!(canvas.scene.edges.len(), 1, "p1 and p2 share a row");
+            assert_eq!(canvas.positions.len(), 3, "each laid out");
+            assert_eq!(
+                canvas.selected,
+                Some(SceneId::Node(NodeRef::new("Person", "p2")))
+            );
+            let modes: Vec<_> = Item::views(canvas, cx)
+                .iter()
+                .map(|link| (link.kind, link.current))
+                .collect();
+            assert_eq!(
+                modes,
+                [
+                    (ViewKind::Table, false),
+                    (ViewKind::Tree, false),
+                    (ViewKind::Canvas, true)
+                ]
+            );
+            let back = Item::view_action(canvas, ViewKind::Table, cx).expect("its table");
+            assert!(back.partial_eq(&ShowResultTable {
+                key: "stored-query:people".into(),
+                select: Some(studio_actions::NodeId {
+                    type_name: "Person".into(),
+                    id: "p2".into(),
+                }),
+            }));
+            let tree = Item::view_action(canvas, ViewKind::Tree, cx).expect("its tree");
+            let tree = tree
+                .as_any()
+                .downcast_ref::<ShowSetInTree>()
+                .expect("an action");
+            assert_eq!(tree.nodes.as_ref().map(Vec::len), Some(3));
+            assert_eq!(tree.links, [(0, 1)]);
+            assert_eq!(tree.snapshot.as_deref(), Some("c1"));
+        });
+        // Opening a node keeps the row's joining line: what the query related stays drawn
+        // beside what opened, and nothing else is joined.
+        canvas.update(cx, |canvas, cx| {
+            let p3 = ExplorePath::root().child_node(&NodeRef::new("Person", "p3"));
+            canvas
+                .exploration
+                .update(cx, |walk, cx| walk.expand(&p3, cx));
+            canvas.lay_out_owed(cx);
+        });
+        cx.run_until_parked();
+        canvas.read_with(cx, |canvas, _| {
+            let at = |id: &str| canvas.index_of(&SceneId::Node(NodeRef::new("Person", id)));
+            let (p1, p2, p3) = (at("p1").unwrap(), at("p2").unwrap(), at("p3").unwrap());
+            let joined =
+                |a: usize, b: usize| {
+                    canvas.scene.edges.iter().any(|edge| {
+                        (edge.from, edge.to) == (a, b) || (edge.from, edge.to) == (b, a)
+                    })
+                };
+            assert!(joined(p1, p2), "the row's pair is still joined");
+            assert!(
+                !joined(p1, p3) && !joined(p2, p3),
+                "nothing else is invented"
+            );
+        });
+        // Read again: p1 leaves, p4 comes, the table was left on p4.
+        canvas.update(cx, |canvas, cx| {
+            canvas.show_result(&result(&["p2", "p3", "p4"], Vec::new(), Some("p4")), cx);
+            // What a draw does when the walk owes a layout.
+            canvas.lay_out_owed(cx);
+        });
+        cx.run_until_parked();
+        canvas.read_with(cx, |canvas, _| {
+            let drawn: Vec<&str> = canvas
+                .scene
+                .nodes
+                .iter()
+                .filter_map(|node| match &node.kind {
+                    SceneKind::Node { node, .. } => Some(node.id.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(drawn, ["p2", "p3", "p4"]);
+            assert!(
+                canvas.scene.edges.is_empty(),
+                "the pair is gone with its row"
+            );
+            assert_eq!(
+                canvas.selected,
+                Some(SceneId::Node(NodeRef::new("Person", "p4")))
+            );
         });
     }
 
@@ -4472,6 +4763,7 @@ mod tests {
             nodes: vec![person("p1"), person("p2")],
             links: vec![(0, 1)],
             at_commit: None,
+            ..Default::default()
         };
         let (canvas, cx) =
             cx.add_window_view(|_, cx| GraphCanvas::with_results(session, &action, cx));
@@ -4598,6 +4890,7 @@ mod tests {
                 nodes: vec![person("p1"), person("p2")],
                 links: vec![(0, 1)],
                 at_commit: held.map(str::to_owned),
+                ..Default::default()
             };
             let session = session.clone();
             let (canvas, cx) =
@@ -5314,7 +5607,6 @@ mod tests {
     #[test]
     fn the_caption_says_what_a_click_does() {
         assert!(caption(Mode::Explore).starts_with("click to expand · double-click to open"));
-        assert!(caption(Mode::Results).starts_with("click to select · double-click to open"));
         assert!(caption(Mode::Schema).starts_with("click to expand"));
     }
 }
