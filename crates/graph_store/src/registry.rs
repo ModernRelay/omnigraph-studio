@@ -1150,8 +1150,11 @@ impl ConnectionRegistry {
         true
     }
 
-    /// Removes the graph at `address` from the list and writes it: what goes with it on this
-    /// computer is the caller's to delete, once the person said so.
+    /// Removes the graph at `address` from the list and writes it. Only the registry's tests
+    /// use it: Studio takes no graph out of the list (hiding is the picker's, and clearing a
+    /// local workspace leaves the list alone, spec 067), so what a source stopped offering is
+    /// marked and kept.
+    #[cfg(test)]
     pub fn remove_entry(&mut self, address: &Address, cx: &mut Context<Self>) -> Option<Entry> {
         let removed = self.list.remove(address)?;
         self.save();

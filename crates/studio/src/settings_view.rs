@@ -10,6 +10,7 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
+use crate::graph_pages::{GraphPages, Page};
 use editor::{Editor, EditorEvent};
 use gpui::{
     App, Context, Entity, EventEmitter, FocusHandle, Focusable, Global, HighlightStyle, Render,
@@ -55,6 +56,10 @@ pub struct SettingsView {
     values: SettingsValues,
     /// Omnigraph Cloud's sign-in, under its address (spec 021).
     cloud: Entity<crate::cloud_settings::CloudPage>,
+    /// The Connections page (hidden graphs, the way to the picker's connections) and the Storage
+    /// page (clearing a graph's local workspace), spec 067.
+    connections: Entity<GraphPages>,
+    storage: Entity<GraphPages>,
     /// The window's graph changing, which the tab follows.
     _workspace_subscription: Option<Subscription>,
     /// How a file the tab could not write is said ([`Tell`]).
@@ -82,6 +87,12 @@ const KEY_SENDS: &str = "Lets Studio send a task's input to OpenRouter: a filter
 
 /// A dropdown's choices: each label and the value it sets.
 type Options = Rc<[(SharedString, Value)]>;
+
+/// The section of the graph picker's hidden graphs and the way to its connections (spec 067).
+pub(crate) const CONNECTIONS: &str = "Connections";
+
+/// The section of what Studio keeps on this computer for a graph (spec 067).
+pub(crate) const STORAGE: &str = "Storage";
 
 /// The section naming each type's nodes (spec 002, "Node names"), offered with a graph open.
 const NODE_NAMES: &str = "Node names";
@@ -218,6 +229,8 @@ impl SettingsView {
             key_test: None,
             values: SettingsValues::of(StudioSettings::get(cx)),
             cloud: cx.new(crate::cloud_settings::CloudPage::new),
+            connections: cx.new(|cx| GraphPages::new(Page::Connections, cx)),
+            storage: cx.new(|cx| GraphPages::new(Page::Storage, cx)),
             _workspace_subscription: None,
             tell,
             _session_subscription: None,
@@ -953,6 +966,9 @@ impl Render for SettingsView {
                     .any(|f| f.section == *section)
             })
             .collect();
+        // Two pages that are no settings' fields: shown whatever the scope, which they ignore.
+        sections.push(CONNECTIONS);
+        sections.push(STORAGE);
         let named = self.named_graph(cx);
         if named.is_some() {
             sections.push(NODE_NAMES);
@@ -1050,7 +1066,13 @@ impl Render for SettingsView {
         let scoped = scope_applies(chosen, searching, &scope);
         // Omnigraph Cloud's sign-in shows under its address.
         let cloud_shown = !searching && chosen == CLOUD;
-        let empty = groups.is_empty() && node_names.is_none() && !cloud_shown;
+        let connections_shown = !searching && chosen == CONNECTIONS;
+        let storage_shown = !searching && chosen == STORAGE;
+        let empty = groups.is_empty()
+            && node_names.is_none()
+            && !cloud_shown
+            && !connections_shown
+            && !storage_shown;
         let body = v_flex()
             .w_full()
             .max_w(px(ds::size::READING_WIDTH))
@@ -1128,6 +1150,10 @@ impl Render for SettingsView {
                     .child(ds::card(cx).px(px(space::XL)).children(rows))
             }))
             .when(cloud_shown, |body| body.child(self.cloud.clone()))
+            .when(connections_shown, |body| {
+                body.child(self.connections.clone())
+            })
+            .when(storage_shown, |body| body.child(self.storage.clone()))
             .when(empty, |body| {
                 body.child(
                     div()

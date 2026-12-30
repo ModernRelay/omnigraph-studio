@@ -26,8 +26,8 @@ use graph_store::{
     ClusterIdentity, Connection, ConnectionRegistry, ConnectionWatch, ControlPlane, Found, Listing,
     Organizations, ServerSource,
 };
-use studio_actions::palette::TogglePinnedGraph;
-use studio_actions::workspace::{OpenListedGraph, RemoveListedGraph, UpdateListedGraph};
+use studio_actions::palette::{OpenGraphMenu, TogglePinnedGraph};
+use studio_actions::workspace::{OpenListedGraph, UpdateListedGraph};
 use studio_ui::ds::{self, Tipped as _, space};
 use studio_workspace::graph_windows::GraphWindow;
 use studio_workspace::open_failure::{self, Offer, OpenFailure, Place};
@@ -272,6 +272,29 @@ impl GraphRow {
         }
     }
 
+    /// The graph the row is, with the name and place it shows: what its menu acts on. The
+    /// environment's server's graphs have one too; they are never pinned or named, since they
+    /// are in no list, but they can be copied and hidden like the rest.
+    pub(crate) fn subject(&self) -> Option<(Address, String, Place)> {
+        match self {
+            GraphRow::Listed {
+                address,
+                name,
+                place,
+                ..
+            } => Some((address.clone(), name.clone(), place.clone())),
+            GraphRow::Offered { entry, place, .. } => Some((
+                entry.address.clone(),
+                entry.address.graph.clone(),
+                place.clone(),
+            )),
+            GraphRow::Served { address, place, .. } => {
+                Some((address.clone(), address.graph.clone(), place.clone()))
+            }
+            _ => None,
+        }
+    }
+
     /// What titles the row's group, in place of its kind's heading: in the Graphs tab's list its
     /// section (Pinned, Recent, else the place it lives), and in Connections what the row is
     /// for. In the All scope the graphs are one group among the types and commands, under the
@@ -502,13 +525,11 @@ pub(crate) struct GraphsState {
     /// The token the chosen graph's server asks for.
     token: Entity<Editor>,
     /// The name typed for the chosen graph.
-    label: Entity<Editor>,
-    /// The graph whose removal the panel asks about, and its saved queries here.
-    removing: Option<(Address, usize)>,
+    pub(crate) label: Entity<Editor>,
     /// The graph the panel names.
-    naming: Option<Address>,
+    pub(crate) naming: Option<Address>,
     /// What the last action in the panel said, and whether it went wrong.
-    said: Option<(SharedString, bool)>,
+    pub(crate) said: Option<(SharedString, bool)>,
     /// What answers at an address typed, while Studio looks.
     probing: Option<Task<()>>,
     /// The server a lookup found, highlighted once the rows are listed for the cleared text.
@@ -547,7 +568,6 @@ impl GraphsState {
             places_taken: 0,
             token,
             label,
-            removing: None,
             naming: None,
             said: None,
             probing: None,
@@ -1004,9 +1024,17 @@ fn graph_rows(
     type Order = (Section, usize, (String, String));
     let mut graphs: Vec<(Order, GraphRow, Candidate)> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
+    // A hidden graph is left out whichever source offers it, and still counts as seen, so no
+    // other source lists it in its place. Nothing else about it changes.
+    let hidden: HashSet<String> = crate::graph_prefs::hidden(cx)
+        .into_iter()
+        .map(|hidden| hidden.key)
+        .collect();
     for entry in registry.entries() {
         let address = &entry.address;
-        seen.insert(address.key());
+        if !seen.insert(address.key()) || hidden.contains(&address.key()) {
+            continue;
+        }
         let connection = connection_at(registry, &address.at, cx);
         let place = place_at(
             &address.at,
@@ -1069,7 +1097,7 @@ fn graph_rows(
     }
     // The environment's server's graphs, opened where they are named, never added (rule 6).
     for (address, connection) in registry.environment_graphs(cx) {
-        if !seen.insert(address.key()) {
+        if !seen.insert(address.key()) || hidden.contains(&address.key()) {
             continue;
         }
         let place = place_at(&address.at, None, Some(connection.read(cx)), registry, cx);
@@ -1097,7 +1125,7 @@ fn graph_rows(
     }
     for (entry, source) in offered_graphs(registry, cx) {
         let key = entry.address.key();
-        if !seen.insert(key.clone()) {
+        if !seen.insert(key.clone()) || hidden.contains(&key) {
             continue;
         }
         let connection = connection_at(registry, &entry.address.at, cx);
@@ -1960,8 +1988,10 @@ impl CommandPalette {
         cx.notify();
     }
 
-    /// Names the graph the panel names with what was typed, or by its id again when empty.
-    fn save_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Names the graph the panel names with what was typed, or by its id again when empty. A
+    /// name is Studio's own and local: it changes nothing on the server. A graph a source offers
+    /// that the list does not hold is kept in the list by it, as opening it keeps it (spec 053).
+    pub(crate) fn save_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(state) = self.graphs.as_mut() else {
             return;
         };
@@ -1970,10 +2000,18 @@ impl CommandPalette {
         };
         let label = state.label.read(cx).text(cx).trim().to_owned();
         ConnectionRegistry::global(cx).update(cx, |registry, cx| {
+            if !registry.lists(&address)
+                && !label.is_empty()
+                && let Some((entry, _)) = offered_graphs(registry, cx)
+                    .into_iter()
+                    .find(|(entry, _)| entry.address == address)
+            {
+                registry.add_entry(entry, cx);
+            }
             registry.set_label(&address, Some(label), cx)
         });
         window.focus(&self.query.focus_handle(cx), cx);
-        cx.notify();
+        self.refresh_graphs(cx);
     }
 
     /// Shows the field that names the chosen graph, holding its name now.
@@ -1990,9 +2028,156 @@ impl CommandPalette {
             .label
             .update(cx, |editor, cx| editor.set_text(label, window, cx));
         state.naming = Some(address);
-        state.removing = None;
+        state.said = None;
         window.focus(&state.label.focus_handle(cx), cx);
         cx.notify();
+    }
+
+    /// Opens the highlighted graph's menu at `position`. One menu, from a right click, the
+    /// row's ellipsis or the keyboard (`OpenGraphMenu`): Pin or Unpin, Rename…, Copy address and
+    /// Hide. Each changes only what Studio keeps on this computer: nothing here deletes
+    /// anything, so nothing asks first.
+    pub(crate) fn open_graph_menu(
+        &mut self,
+        position: gpui::Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((address, name, place)) = self.selected_graph_row().and_then(GraphRow::subject)
+        else {
+            return;
+        };
+        // The environment's server's graphs are in no list: nothing to pin or name there.
+        let keeps = self
+            .selected_graph_row()
+            .is_some_and(|row| row.pinnable().is_some());
+        let pinned = crate::graph_prefs::pinned(cx).contains(&address.key());
+        let palette = cx.entity().downgrade();
+        let focus = self.query.focus_handle(cx);
+        let menu = studio_ui::ds::menu::ContextMenu::build(window, cx, move |menu, _, _| {
+            let on = |f: fn(
+                &mut CommandPalette,
+                &Address,
+                &mut Window,
+                &mut Context<CommandPalette>,
+            )| {
+                let (palette, address) = (palette.clone(), address.clone());
+                move |window: &mut Window, cx: &mut App| {
+                    palette
+                        .update(cx, |this, cx| f(this, &address, window, cx))
+                        .ok();
+                }
+            };
+            let hide = {
+                let (palette, address, name, place) = (
+                    palette.clone(),
+                    address.clone(),
+                    name.clone(),
+                    place.clone(),
+                );
+                move |_: &mut Window, cx: &mut App| {
+                    palette
+                        .update(cx, |this, cx| this.hide_graph(&address, &name, &place, cx))
+                        .ok();
+                }
+            };
+            let mut menu = menu.context(focus);
+            if keeps {
+                menu = menu
+                    .entry(
+                        if pinned { "Unpin" } else { "Pin" },
+                        Some(Box::new(TogglePinnedGraph)),
+                        on(|this, address, _, cx| this.toggle_pin(address, cx)),
+                    )
+                    .entry(
+                        "Rename…",
+                        None,
+                        on(|this, address, window, cx| this.ask_name(address.clone(), window, cx)),
+                    );
+            }
+            menu.entry(
+                "Copy address",
+                None,
+                on(|this, address, _, cx| this.copy_address(address, cx)),
+            )
+            .separator()
+            .entry("Hide", None, hide)
+        });
+        let subscription = cx.subscribe_in(
+            &menu,
+            window,
+            |this, _, _: &gpui::DismissEvent, window, cx| {
+                this.graph_menu = None;
+                window.focus(&this.query.focus_handle(cx), cx);
+                cx.notify();
+            },
+        );
+        // A right click takes the focus to its row after this handler: ask for it once that is
+        // done, so the menu has the keys.
+        let focus = menu.focus_handle(cx);
+        window.focus(&focus, cx);
+        window.defer(cx, move |window, cx| window.focus(&focus, cx));
+        self.graph_menu = Some((menu, position, subscription));
+        cx.notify();
+    }
+
+    /// The action: opens the highlighted graph's menu beside its row.
+    pub(crate) fn open_graph_menu_action(
+        &mut self,
+        _: &OpenGraphMenu,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let at = self.row_bounds.get().map_or_else(
+            || window.mouse_position(),
+            |bounds| bounds.bottom_right() - gpui::point(px(space::XXL), px(space::XXL)),
+        );
+        self.open_graph_menu(at, window, cx);
+    }
+
+    /// Copies the address of `address`'s graph: its server's URL and its id, which hold no
+    /// credential and no query (the address is canonical, `address::`), so it is safe to paste
+    /// anywhere.
+    fn copy_address(&mut self, address: &Address, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(address.copy_text()));
+        if let Some(state) = self.graphs.as_mut() {
+            state.said = Some((
+                format!("Copied the address of {}.", address.graph).into(),
+                false,
+            ));
+        }
+        cx.notify();
+    }
+
+    /// Hides the graph from this picker, and says how to show it again. Local presentation
+    /// only: the graph, its connection, its windows, its pin and everything Studio saved of it
+    /// stay, and a source that offers it again does not bring it back.
+    pub(crate) fn hide_graph(
+        &mut self,
+        address: &Address,
+        name: &str,
+        place: &Place,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::graph_prefs::{Hidden, Hiding};
+        let said = match crate::graph_prefs::hide(
+            Hidden {
+                key: address.key(),
+                name: name.to_owned(),
+                place: place_words(place),
+            },
+            cx,
+        ) {
+            Hiding::Hidden => format!("Hid {name}. Show it again in Settings › Connections."),
+            Hiding::Full => format!(
+                "Not hidden: {} graphs are. Show some in Settings › Connections first.",
+                crate::graph_prefs::HIDE_CAP
+            ),
+        };
+        if let Some(state) = self.graphs.as_mut() {
+            state.said = Some((said.into(), false));
+        }
+        self.refresh_graphs(cx);
     }
 
     /// Pins the graph at `address`, or unpins it. A place in the picker and nothing more: the
@@ -2028,17 +2213,6 @@ impl CommandPalette {
             return;
         };
         self.toggle_pin(&address, cx);
-    }
-
-    /// Asks before the chosen graph leaves the list, counting its saved queries here.
-    fn ask_removal(&mut self, address: Address, cx: &mut Context<Self>) {
-        let queries = studio_settings::saved_queries(&address.key()).len();
-        if let Some(state) = self.graphs.as_mut() {
-            state.removing = Some((address, queries));
-            state.naming = None;
-            state.said = None;
-        }
-        cx.notify();
     }
 
     /// Runs an offer of the chosen graph's page, in the panel.
@@ -2213,20 +2387,6 @@ impl CommandPalette {
         let button = |id: &str, label: &str, style: ButtonStyle| {
             ds::button(SharedString::from(id.to_owned()), label.to_owned()).style(style)
         };
-        // Pin or Unpin, for a graph the person may keep a place for: by its key, so the same
-        // name on another server is another graph. It says what it does and what it leaves.
-        let pin_button = |address: &Address, cx: &mut Context<Self>| {
-            let pinned = crate::graph_prefs::pinned(cx).contains(&address.key());
-            let address = address.clone();
-            let (label, tip) = if pinned {
-                ("Unpin", "Unpin: the graph stays where it is")
-            } else {
-                ("Pin", "Pin to the top of Open a graph")
-            };
-            button("graph-pin", label, ButtonStyle::Subtle)
-                .tip(ds::tooltip_for_action(tip, &TogglePinnedGraph))
-                .on_click(cx.listener(move |this, _, _, cx| this.toggle_pin(&address, cx)))
-        };
         // The panel, in this order (spec 053, "The selected row's panel"): the row's state in a
         // few words, when it has one to say; what to know; the field rows that fix it; the
         // buttons. Nothing repeats the row above it.
@@ -2256,47 +2416,10 @@ impl CommandPalette {
                         GraphWindow::Free => None,
                     };
                 }
-                // Why a button that changes its address or list is off, on the button.
+                // Why a button that changes its address is off, on the button.
                 let held =
                     format!("Close {name} in its window first: its tabs are saved by address");
-                if let Some((removing, queries)) = &state.removing
-                    && removing == address
-                {
-                    let queries = match queries {
-                        0 => String::new(),
-                        1 => " and its saved query".into(),
-                        n => format!(" and its {n} saved queries"),
-                    };
-                    lines.push(text(format!(
-                        "Remove {name} from your graphs? Its tabs and drafts{queries} on this \
-                         computer are deleted with it. The graph itself is not touched."
-                    )));
-                    let key = address.key();
-                    buttons.push(
-                        button("graph-remove-yes", "Remove", ButtonStyle::Filled).on_click(
-                            cx.listener(move |this, _, window, cx| {
-                                if let Some(state) = this.graphs.as_mut() {
-                                    state.removing = None;
-                                }
-                                window.dispatch_action(
-                                    Box::new(RemoveListedGraph { key: key.clone() }),
-                                    cx,
-                                );
-                                this.refresh_graphs(cx);
-                            }),
-                        ),
-                    );
-                    buttons.push(
-                        button("graph-remove-no", "Cancel", ButtonStyle::Outlined).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                if let Some(state) = this.graphs.as_mut() {
-                                    state.removing = None;
-                                }
-                                cx.notify();
-                            }),
-                        ),
-                    );
-                } else if state.naming.as_ref() == Some(address) {
+                if state.naming.as_ref() == Some(address) {
                     lines.push(text(format!("A name for {} here.", address.graph)));
                     rows.push(
                         ds::field_row(
@@ -2324,7 +2447,6 @@ impl CommandPalette {
                                 &mut rows,
                                 &mut buttons,
                             );
-                            buttons.push(pin_button(address, cx));
                         }
                         Some(Need::Changed(drift)) => {
                             status = Some(need.as_ref().map_or("", Need::mark).into());
@@ -2349,7 +2471,6 @@ impl CommandPalette {
                                     )),
                                 );
                             }
-                            buttons.push(pin_button(address, cx));
                             let kept = address.clone();
                             buttons.push(
                                 button("graph-keep", "Keep", ButtonStyle::Outlined).on_click(
@@ -2360,37 +2481,8 @@ impl CommandPalette {
                                     }),
                                 ),
                             );
-                            let removed = address.clone();
-                            buttons.push(
-                                button("graph-remove", "Remove…", ButtonStyle::Outlined)
-                                    .disabled(open)
-                                    .when(open, |button| button.tip(ds::tooltip(held.clone())))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.ask_removal(removed.clone(), cx)
-                                    })),
-                            );
                         }
-                        None => {
-                            lines.push(text(origin.to_string()));
-                            buttons.push(pin_button(address, cx));
-                            let named = address.clone();
-                            buttons.push(
-                                button("graph-name", "Rename…", ButtonStyle::Subtle).on_click(
-                                    cx.listener(move |this, _, window, cx| {
-                                        this.ask_name(named.clone(), window, cx)
-                                    }),
-                                ),
-                            );
-                            let removed = address.clone();
-                            buttons.push(
-                                button("graph-remove", "Remove…", ButtonStyle::Subtle)
-                                    .disabled(open)
-                                    .when(open, |button| button.tip(ds::tooltip(held.clone())))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.ask_removal(removed.clone(), cx)
-                                    })),
-                            );
-                        }
+                        None => lines.push(text(origin.to_string())),
                     }
                 }
             }
@@ -2408,10 +2500,9 @@ impl CommandPalette {
                     &mut buttons,
                 );
             }
-            GraphRow::Offered { entry, source, .. } => {
+            GraphRow::Offered { source, .. } => {
                 status = Some(source.clone().into());
                 lines.push(text("↵ opens it; ⌘↵ in a window of its own.".into()));
-                buttons.push(pin_button(&entry.address, cx));
             }
             GraphRow::OpenById { place, graph, .. } => lines.push(text(match graph {
                 Some(graph) => format!(

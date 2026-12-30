@@ -872,7 +872,7 @@ stays the person's: `SaveText`, `SaveField`, `SaveDrafts` and `SaveNodeDrafts` a
 Found while building step 1 (2026-12-11):
 
 - **Effect has a fourth value, `Outside`.** `Window`, `Views` and `Graph` could not hold 22
-  actions truthfully. Some write settings or the graph list (the font size, `RemoveListedGraph`).
+  actions truthfully. Some write settings or the graph list (the font size, and once `RemoveListedGraph`, retired by spec 067).
   Some use the clipboard (`CopyLink`, `CopyCell`), another app (`RevealLog`, `ViewReleaseNotes`)
   or a model (`FilterInWords`, `Summarize`). `Quit` and the updates act on Studio itself.
   `AgentEffect` is unchanged, so none of these can reach agents.

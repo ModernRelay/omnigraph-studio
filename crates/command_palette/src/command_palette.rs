@@ -24,15 +24,16 @@ pub mod organizations;
 mod recent;
 pub mod waitlist;
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Duration;
 
 use editor::{Editor, EditorEvent};
 use gpui::{
-    Action, App, Context, DismissEvent, Entity, EntityId, EventEmitter, FocusHandle, Focusable,
-    Render, ScrollStrategy, SharedString, Subscription, Task, UniformListScrollHandle, WeakEntity,
-    Window, uniform_list,
+    Action, App, ClickEvent, Context, DismissEvent, Entity, EntityId, EventEmitter, FocusHandle,
+    Focusable, MouseButton, MouseDownEvent, Render, ScrollStrategy, SharedString, Subscription,
+    Task, UniformListScrollHandle, WeakEntity, Window, uniform_list,
 };
 use gq_language::SchemaModel;
 use graph_store::ledger::ReadView;
@@ -43,10 +44,10 @@ use serde_json::Value;
 use studio_actions::graph::{OpenQueryFile, OpenSavedView, OpenStoredQuery, OpenType};
 #[cfg(test)]
 use studio_actions::palette::TogglePinnedGraph;
-use studio_actions::palette::{NextScope, PreviousScope, ShowScope};
+use studio_actions::palette::{NextScope, OpenGraphMenu, PreviousScope, ShowScope};
 use studio_actions::registry::{self, Palette};
 use studio_actions::workspace::{
-    GoTo, OpenGraph, ShowKeyBindings, SwitchBranch, ToggleCommandPalette,
+    GoTo, OpenConnections, OpenGraph, ShowKeyBindings, SwitchBranch, ToggleCommandPalette,
 };
 use studio_ui::ds::Tipped;
 use studio_ui::ds::{InsetEdge, KeyCaps, MenuRow, elevation, radii, size, space, surface};
@@ -69,6 +70,9 @@ pub fn init(cx: &mut App) {
         });
         workspace.register_action(|workspace, _: &OpenGraph, window, cx| {
             open(workspace, Mode::Picker(Scope::Graphs), window, cx);
+        });
+        workspace.register_action(|workspace, _: &OpenConnections, window, cx| {
+            open_graphs(workspace, GraphsAt::Connections, window, cx);
         });
         workspace.register_action(|workspace, _: &GoTo, window, cx| {
             open(workspace, Mode::Picker(Scope::Nodes), window, cx);
@@ -586,6 +590,15 @@ pub(crate) struct CommandPalette {
     actions_read: bool,
     /// The Graphs scope's panel fields and what it watches.
     graphs: Option<graphs::GraphsState>,
+    /// The open graph menu (Pin, Rename, Copy address, Hide), where it is drawn, and what
+    /// closes it.
+    graph_menu: Option<(
+        Entity<studio_ui::ds::menu::ContextMenu>,
+        gpui::Point<Pixels>,
+        Subscription,
+    )>,
+    /// Where the highlighted row was last drawn: the keyboard opens its menu beside it.
+    row_bounds: Rc<Cell<Option<gpui::Bounds<Pixels>>>>,
     /// The graph's stored-query catalog, which the graph reads when a view first wants it:
     /// heard while it is being read, so its queries are listed when it lands.
     _catalog: Option<Subscription>,
@@ -754,6 +767,8 @@ impl CommandPalette {
             _subscription: subscription,
             actions_read,
             graphs: None,
+            graph_menu: None,
+            row_bounds: Rc::default(),
             _catalog: catalog,
         };
         if matches!(mode, Mode::Picker(_)) {
@@ -1624,8 +1639,67 @@ impl CommandPalette {
             Row::Action { .. } => icon_tile(command_icon(&candidate.key)),
             Row::Graph(row) => icon_tile(row.icon()),
         };
+        // A graph's row has a menu (Pin, Rename, Copy address, Hide): from a right click, from
+        // this button, shown on the highlighted row and while the pointer is over a row, or
+        // from the keyboard (`OpenGraphMenu`).
+        let has_menu = matches!(row, Row::Graph(graph) if graph.subject().is_some());
+        let group = SharedString::from(format!("graph-row-{ix}"));
+        let selected = ix == self.selected;
+        let menu_key = key.clone();
+        let open_menu =
+            move |this: &mut Self, position, window: &mut Window, cx: &mut Context<Self>| {
+                let at = this
+                    .matches
+                    .iter()
+                    .position(|ranked| this.candidates[ranked.index].key == menu_key);
+                if let Some(at) = at {
+                    this.selected = at;
+                    this.open_graph_menu(position, window, cx);
+                }
+            };
+        let (on_button, on_right) = (open_menu.clone(), open_menu);
+        let end = h_flex()
+            .gap(px(space::XS))
+            .items_center()
+            .child(end)
+            .when(has_menu, |end| {
+                let button = studio_ui::ds::cell_action(("graph-menu", ix), IconName::Ellipsis)
+                    .tip(studio_ui::ds::tooltip_for_action_in(
+                        "Graph menu",
+                        &OpenGraphMenu,
+                        &self.query.focus_handle(cx),
+                    ))
+                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                        cx.stop_propagation();
+                        on_button(this, event.position(), window, cx)
+                    }));
+                let slot = div().debug_selector(move || format!("graph-menu-{ix}"));
+                end.child(if selected {
+                    slot.child(button)
+                } else {
+                    slot.visible_on_hover(group.clone()).child(button)
+                })
+            });
+        let bounds = self.row_bounds.clone();
         Some(
             studio_ui::ds::inset_slice(edge, ROW_HEIGHT, cx)
+                .group(group)
+                .debug_selector(move || format!("graph-row-{ix}"))
+                .when(has_menu, |row| {
+                    row.on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            on_right(this, event.position, window, cx)
+                        }),
+                    )
+                })
+                .when(has_menu && selected, |row| {
+                    row.child(
+                        gpui::canvas(move |at, _, _| bounds.set(Some(at)), |_, _, _, _| {})
+                            .absolute()
+                            .size_full(),
+                    )
+                })
                 .child(
                     MenuRow::new(ix)
                         .height(ROW_HEIGHT)
@@ -2104,6 +2178,7 @@ impl Render for CommandPalette {
             .on_action(cx.listener(Self::next_scope))
             .on_action(cx.listener(Self::previous_scope))
             .on_action(cx.listener(Self::toggle_pinned_graph))
+            .on_action(cx.listener(Self::open_graph_menu_action))
             .on_action(cx.listener(Self::go_to))
             .on_action(cx.listener(Self::switch_branch))
             // The reference palette, on Tower's corners: a grey tray holding white inset
@@ -2146,6 +2221,11 @@ impl Render for CommandPalette {
                     .py(px(space::SM))
                     .justify_end()
                     .child(hints),
+            )
+            .children(
+                self.graph_menu
+                    .as_ref()
+                    .map(|(menu, position, _)| studio_ui::ds::menu_at(menu.clone(), *position)),
             )
     }
 }
@@ -3600,6 +3680,284 @@ mod tests {
             "the cluster's panel is drawn"
         );
     }
+    /// The graph rows' keys in the order listed.
+    fn graph_keys(palette: &Entity<CommandPalette>, cx: &mut VisualTestContext) -> Vec<String> {
+        sections(palette, cx)
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect()
+    }
+
+    /// Opens the menu of the graph row at `at` from the keyboard's action, and picks the entry
+    /// `steps` below the first (0 is the first), as the keys do.
+    fn menu_pick(
+        palette: &Entity<CommandPalette>,
+        at: usize,
+        steps: usize,
+        cx: &mut VisualTestContext,
+    ) {
+        palette.update_in(cx, |palette, _, cx| palette.select(at, cx));
+        palette.update_in(cx, |palette, window, cx| {
+            palette.open_graph_menu_action(&OpenGraphMenu, window, cx)
+        });
+        cx.run_until_parked();
+        assert!(
+            palette.read_with(cx, |palette, _| palette.graph_menu.is_some()),
+            "the menu opened"
+        );
+        cx.dispatch_action(menu::SelectFirst);
+        for _ in 0..steps {
+            cx.dispatch_action(menu::SelectNext);
+        }
+        cx.dispatch_action(menu::Confirm);
+        cx.run_until_parked();
+    }
+
+    /// Hide, from the menu, leaves a graph out of the list, whichever source offers it, and
+    /// changes nothing else: the list, the pins and the recents hold what they held. It is shown
+    /// again by its key.
+    #[gpui::test]
+    async fn hide_leaves_a_graph_out_and_changes_nothing_else(cx: &mut TestAppContext) {
+        listed_server(false, cx);
+        let session = session(cx);
+        let (palette, cx) = palette(Scope::Graphs, session, cx);
+        let notes =
+            graph_store::graph_list::Address::server("https://server.test", "notes").unwrap();
+        let knowledge =
+            graph_store::graph_list::Address::server("https://server.test", "knowledge").unwrap();
+        cx.update(|_, cx| {
+            graph_prefs::toggle_pin(&notes.key(), cx);
+            graph_prefs::record_open(&notes.key(), cx);
+        });
+        palette.update_in(cx, |palette, _, cx| palette.refresh_graphs(cx));
+        assert_eq!(graph_keys(&palette, cx).len(), 2);
+        let registry = cx.update(|_, cx| ConnectionRegistry::global(cx));
+        let entries = registry.read_with(cx, |registry, _| registry.entries().to_vec());
+
+        // The pinned, offered `notes` is first; Hide is the menu's last entry.
+        menu_pick(&palette, 0, 3, cx);
+        assert_eq!(
+            graph_keys(&palette, cx),
+            ["graph:server:https://server.test/knowledge"]
+        );
+        let hidden = cx.update(|_, cx| graph_prefs::hidden(cx));
+        assert_eq!(hidden.len(), 1);
+        assert_eq!(hidden[0].key, notes.key());
+        assert_eq!(hidden[0].name, "notes");
+        // Only the picker's sight changed: the list, the pin and the place in Recent stay.
+        cx.update(|_, cx| {
+            assert_eq!(graph_prefs::pinned(cx), [notes.key()]);
+            assert_eq!(graph_prefs::recent(cx), [notes.key()]);
+        });
+        assert_eq!(
+            registry.read_with(cx, |registry, _| registry.entries().to_vec()),
+            entries
+        );
+        // A refresh and discovery do not bring it back, nor do a search or a changed server.
+        palette.update_in(cx, |palette, _, cx| palette.refresh_graphs(cx));
+        type_text(&palette, "notes", cx);
+        assert!(
+            !graph_keys(&palette, cx)
+                .iter()
+                .any(|key| key.ends_with("/notes")),
+            "a search does not find it"
+        );
+        type_text(&palette, "", cx);
+        // Shown again, it is where it was: pinned.
+        cx.update(|_, cx| graph_prefs::show(&notes.key(), cx));
+        palette.update_in(cx, |palette, _, cx| palette.refresh_graphs(cx));
+        assert_eq!(
+            sections(&palette, cx)[0],
+            (
+                "offer:server:https://server.test/notes".to_owned(),
+                "Pinned".to_owned()
+            )
+        );
+        assert!(graph_keys(&palette, cx).contains(&format!("graph:{}", knowledge.key())));
+    }
+
+    /// A graph the list holds is hidden the same way, and still opens by its key: hiding is the
+    /// picker's, not the list's.
+    #[gpui::test]
+    async fn a_listed_graph_is_hidden_the_same_way(cx: &mut TestAppContext) {
+        listed_server(false, cx);
+        let session = session(cx);
+        let (palette, cx) = palette(Scope::Graphs, session, cx);
+        let registry = cx.update(|_, cx| ConnectionRegistry::global(cx));
+        let knowledge =
+            graph_store::graph_list::Address::server("https://server.test", "knowledge").unwrap();
+        let at = graph_keys(&palette, cx)
+            .iter()
+            .position(|key| key.starts_with("graph:"))
+            .unwrap();
+        menu_pick(&palette, at, 3, cx);
+        assert_eq!(
+            graph_keys(&palette, cx),
+            ["offer:server:https://server.test/notes"]
+        );
+        assert!(registry.read_with(cx, |registry, _| registry.lists(&knowledge)));
+        // Hiding the other leaves no graph, and says where to find them again.
+        menu_pick(&palette, 0, 3, cx);
+        assert!(graph_keys(&palette, cx).is_empty());
+        let said = palette.read_with(cx, |palette, _| {
+            palette.graphs.as_ref().and_then(|state| state.said.clone())
+        });
+        assert!(
+            said.is_some_and(|(words, error)| !error && words.contains("Settings › Connections")),
+            "it says where to show it again"
+        );
+    }
+
+    /// Pin from the menu pins, and Copy address copies the address and nothing that signs in.
+    #[gpui::test]
+    async fn the_menu_pins_and_copies_the_address(cx: &mut TestAppContext) {
+        listed_server(false, cx);
+        let session = session(cx);
+        let (palette, cx) = palette(Scope::Graphs, session, cx);
+        let notes =
+            graph_store::graph_list::Address::server("https://server.test", "notes").unwrap();
+        let at = graph_keys(&palette, cx)
+            .iter()
+            .position(|key| key.starts_with("offer:"))
+            .unwrap();
+        menu_pick(&palette, at, 0, cx);
+        assert_eq!(cx.update(|_, cx| graph_prefs::pinned(cx)), [notes.key()]);
+        let at = graph_keys(&palette, cx)
+            .iter()
+            .position(|key| key.starts_with("offer:"))
+            .unwrap();
+        menu_pick(&palette, at, 2, cx);
+        let copied = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .unwrap_or_default();
+        assert_eq!(copied, notes.copy_text());
+        assert!(copied.contains("server.test") && copied.contains("notes"));
+        assert!(!copied.contains("token") && !copied.contains('@'));
+    }
+
+    /// Rename, from the menu, names a graph a source only offers as well as one the list holds:
+    /// the name is Studio's own, kept with the graph in the list, and the server never hears it.
+    #[gpui::test]
+    async fn rename_names_an_offered_graph_too(cx: &mut TestAppContext) {
+        listed_server(false, cx);
+        let session = session(cx);
+        let (palette, cx) = palette(Scope::Graphs, session, cx);
+        let notes =
+            graph_store::graph_list::Address::server("https://server.test", "notes").unwrap();
+        let registry = cx.update(|_, cx| ConnectionRegistry::global(cx));
+        assert!(!registry.read_with(cx, |registry, _| registry.lists(&notes)));
+        let at = graph_keys(&palette, cx)
+            .iter()
+            .position(|key| key.starts_with("offer:"))
+            .unwrap();
+        menu_pick(&palette, at, 1, cx);
+        assert_eq!(
+            palette.read_with(cx, |palette, _| palette
+                .graphs
+                .as_ref()
+                .and_then(|state| state.naming.clone())),
+            Some(notes.clone()),
+            "the panel asks for the name"
+        );
+        palette.update_in(cx, |palette, window, cx| {
+            let state = palette.graphs.as_ref().unwrap();
+            state
+                .label
+                .update(cx, |editor, cx| editor.set_text("Field notes", window, cx));
+            palette.save_name(window, cx);
+        });
+        cx.run_until_parked();
+        let label = registry.read_with(cx, |registry, _| {
+            registry.entry(&notes).and_then(|entry| entry.label.clone())
+        });
+        assert_eq!(label.as_deref(), Some("Field notes"));
+        assert!(
+            graph_keys(&palette, cx)
+                .iter()
+                .any(|key| key == "graph:server:https://server.test/notes"),
+            "it is now a graph of the list, by its name"
+        );
+    }
+
+    /// A graph's row has the menu three ways, all one menu: a right click, its ellipsis, and the
+    /// keyboard's action. None of the rows of Connections has it.
+    #[gpui::test]
+    async fn the_menu_opens_from_a_right_click_and_the_ellipsis(cx: &mut TestAppContext) {
+        listed_server(false, cx);
+        let session = session(cx);
+        let (palette, cx) = palette(Scope::Graphs, session, cx);
+        let row = cx
+            .debug_bounds("graph-row-1")
+            .expect("the second graph's row is drawn");
+        cx.simulate_mouse_down(
+            row.center(),
+            gpui::MouseButton::Right,
+            gpui::Modifiers::none(),
+        );
+        cx.run_until_parked();
+        assert!(palette.read_with(cx, |palette, _| palette.graph_menu.is_some()));
+        assert_eq!(
+            palette.read_with(cx, |palette, _| palette.selected),
+            1,
+            "the right-clicked row is the one chosen"
+        );
+        let focused = cx.update(|window, cx| {
+            palette
+                .read(cx)
+                .graph_menu
+                .as_ref()
+                .map(|(menu, _, _)| menu.focus_handle(cx).is_focused(window))
+        });
+        assert_eq!(focused, Some(true), "the menu has the keyboard");
+        cx.dispatch_action(menu::Cancel);
+        cx.run_until_parked();
+        assert!(palette.read_with(cx, |palette, _| palette.graph_menu.is_none()));
+        // The ellipsis of the highlighted row opens it too, and opening it does not run the row.
+        let ellipsis = cx
+            .debug_bounds("graph-menu-1")
+            .expect("the highlighted row shows its ellipsis");
+        cx.simulate_click(ellipsis.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(palette.read_with(cx, |palette, _| palette.graph_menu.is_some()));
+        assert!(
+            palette.read_with(cx, |palette, _| palette.graphs.is_some()),
+            "the picker is still open: the click did not open the graph"
+        );
+        // The keyboard action opens the highlighted row's.
+        cx.dispatch_action(menu::Cancel);
+        cx.run_until_parked();
+        assert!(
+            palette.read_with(cx, |palette, _| palette.graph_menu.is_none()),
+            "closed"
+        );
+        palette.update_in(cx, |palette, window, cx| {
+            palette.open_graph_menu_action(&OpenGraphMenu, window, cx)
+        });
+        assert!(palette.read_with(cx, |palette, _| palette.graph_menu.is_some()));
+        cx.dispatch_action(menu::Cancel);
+        cx.run_until_parked();
+        // Connections' rows are no graphs: no menu.
+        palette.update_in(cx, |palette, window, cx| {
+            palette.show_view(graphs::View::Connections, window, cx);
+            palette.open_graph_menu_action(&OpenGraphMenu, window, cx)
+        });
+        assert!(palette.read_with(cx, |palette, _| palette.graph_menu.is_none()));
+    }
+
+    /// The picker offers no way to remove a graph, a stale one included: a graph whose source
+    /// no longer has it offers Keep and the menu's Hide, and no Remove.
+    #[gpui::test]
+    async fn no_graph_is_removed_from_the_picker(cx: &mut TestAppContext) {
+        assert!(
+            registry::entries().all(|(name, _)| !name.contains("Remove")),
+            "no action removes a graph"
+        );
+        assert!(registry::entry("studio::OpenConnections").is_some());
+        assert!(registry::entry("studio_palette::OpenGraphMenu").is_some());
+        let _ = cx;
+    }
+
     /// The keys of the graph rows in the order listed, with the title each takes.
     fn sections(
         palette: &Entity<CommandPalette>,
@@ -3721,11 +4079,6 @@ mod tests {
                 recent[0],
                 format!("server:https://h.test/g{}", graph_prefs::RECENT_CAP + 3)
             );
-            // A graph removed from the list takes its pin and its place with it.
-            graph_prefs::toggle_pin(&recent[0], cx);
-            graph_prefs::forget(&recent[0], cx);
-            assert!(!graph_prefs::pinned(cx).contains(&recent[0]));
-            assert!(!graph_prefs::recent(cx).contains(&recent[0]));
         });
     }
 

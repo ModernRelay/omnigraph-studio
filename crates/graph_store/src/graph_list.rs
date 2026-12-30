@@ -149,6 +149,19 @@ impl Address {
         Some(Self::new(At::server(url)?, graph))
     }
 
+    /// Where the graph lives, in words to copy: its server's URL or its cluster's place, and its
+    /// id. An address is canonical, so it holds no credential, query or fragment
+    /// ([`canonical`]): safe to paste anywhere.
+    pub fn copy_text(&self) -> String {
+        match &self.at {
+            At::Server(url) => format!("{url} (graph {})", self.graph),
+            At::Cluster(cluster) => format!(
+                "{} · {}/{} (graph {})",
+                cluster.route, cluster.organization, cluster.cluster_id, self.graph
+            ),
+        }
+    }
+
     /// The key everything Studio saves of the graph is filed under: its `graphs` settings, tabs,
     /// drafts, saved queries' folder and agent conversations.
     /// `cluster:<route host>/<organization>/<cluster_id>@<incarnation>/<graph>` or
@@ -361,6 +374,30 @@ pub fn path() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    /// The address a person copies holds the server and the graph and nothing that signs in.
+    #[test]
+    fn a_copied_address_holds_no_credential() {
+        use super::{Address, At, ClusterIdentity};
+        let server = Address::server("https://user:secret@h.test:8443/?token=abc#frag", "notes");
+        let text = server.map(|a| a.copy_text()).unwrap_or_default();
+        for secret in ["secret", "user", "abc", "frag"] {
+            assert!(!text.contains(secret), "{text}");
+        }
+        assert!(text.contains("h.test") && text.contains("notes"), "{text}");
+        let cluster = At::cluster(&ClusterIdentity {
+            route: "https://user:secret@platform.test/v1/?k=abc".into(),
+            organization: "acme".into(),
+            cluster_id: "c1".into(),
+            incarnation: "i1".into(),
+        })
+        .map(|at| Address::new(at, "notes").copy_text())
+        .unwrap_or_default();
+        for secret in ["secret", "abc"] {
+            assert!(!cluster.contains(secret), "{cluster}");
+        }
+        assert!(cluster.contains("acme/c1"), "{cluster}");
+    }
+
     /// An address is typed with or without its scheme; this computer's are reached over HTTP,
     /// every other over HTTPS, and a word is never one.
     #[test]

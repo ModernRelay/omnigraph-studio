@@ -4,6 +4,11 @@
 //! one graph. Neither list holds a graph: the picker derives its rows from the registry and
 //! only looks a key up, so a key whose graph is gone from every source shows nothing.
 //!
+//! A third list is the graphs the person hid: a presentation choice, never a deletion. A hidden
+//! graph is left out of the picker whichever source offers it, and stays out across refreshes,
+//! discovery, pins and recents, until the person shows it again (Settings › Connections). Each
+//! is kept with the words that name it, so that list can show it with no source offering it.
+//!
 //! Kept in Studio's data directory (`graph-picker.json`), read once at startup and written after
 //! each change, both off the main thread (`write_atomic_in_turn`). Pins and recents of the
 //! environment's server are never kept: its graphs are in no list, and the next start may serve
@@ -19,11 +24,29 @@ use crate::matching::remember;
 /// How many graphs the recent list holds: a place to start again, not a history.
 pub const RECENT_CAP: usize = 8;
 
+/// The most graphs hidden. A person hides graphs a source keeps offering; past this, a hidden
+/// graph is no longer a choice but a list to manage.
+pub const HIDE_CAP: usize = 512;
+
 /// The most graphs pinned: a pinned section longer than this is no shortcut.
 pub const PIN_CAP: usize = 64;
 
+/// A graph the person hid, with the words that name it where no source offers it any more.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hidden {
+    /// The graph's address key (`Address::key`).
+    pub key: String,
+    /// The name the picker showed it by.
+    pub name: String,
+    /// Where it lives: a server's host or a cluster's place, as the picker's rows say it.
+    pub place: String,
+}
+
 #[derive(Default, Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct Saved {
+    /// In the order hidden.
+    #[serde(default)]
+    hidden: Vec<Hidden>,
     /// In the order the person pinned them.
     #[serde(default)]
     pinned: Vec<String>,
@@ -73,6 +96,11 @@ pub fn load(cx: &mut App) {
 
 /// Adds what was saved after what was changed before it arrived, each key once, to the caps.
 fn merge(held: &mut Saved, saved: Saved) {
+    for hidden in saved.hidden {
+        if !held.hidden.iter().any(|h| h.key == hidden.key) && held.hidden.len() < HIDE_CAP {
+            held.hidden.push(hidden);
+        }
+    }
     for key in saved.pinned {
         if !held.pinned.contains(&key) && held.pinned.len() < PIN_CAP {
             held.pinned.push(key);
@@ -114,6 +142,52 @@ pub fn recent(cx: &App) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// The graphs the person hid, in the order they hid them.
+pub fn hidden(cx: &App) -> Vec<Hidden> {
+    cx.try_global::<Prefs>()
+        .map(|prefs| prefs.saved.hidden.clone())
+        .unwrap_or_default()
+}
+
+/// Whether the graph at `key` is hidden.
+pub fn is_hidden(key: &str, cx: &App) -> bool {
+    cx.try_global::<Prefs>()
+        .is_some_and(|prefs| prefs.saved.hidden.iter().any(|hidden| hidden.key == key))
+}
+
+/// What [`hide`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hiding {
+    Hidden,
+    /// Not hidden: [`HIDE_CAP`] graphs are.
+    Full,
+}
+
+/// Hides the graph at `hidden.key` from the picker. Only the picker's list changes: the graph,
+/// its connection, its windows, its pin and its saved work stay as they are.
+pub fn hide(hidden: Hidden, cx: &mut App) -> Hiding {
+    let prefs = cx.default_global::<Prefs>();
+    if prefs.saved.hidden.iter().any(|held| held.key == hidden.key) {
+        return Hiding::Hidden;
+    }
+    if prefs.saved.hidden.len() >= HIDE_CAP {
+        return Hiding::Full;
+    }
+    prefs.saved.hidden.push(hidden);
+    save(cx);
+    Hiding::Hidden
+}
+
+/// Shows the graph at `key` in the picker again, where a source still offers it.
+pub fn show(key: &str, cx: &mut App) {
+    let prefs = cx.default_global::<Prefs>();
+    let before = prefs.saved.hidden.len();
+    prefs.saved.hidden.retain(|held| held.key != key);
+    if before != prefs.saved.hidden.len() {
+        save(cx);
+    }
+}
+
 /// What [`toggle_pin`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pinning {
@@ -151,8 +225,16 @@ pub fn rekey(from: &str, to: &str, cx: &mut App) {
         return;
     }
     let prefs = cx.default_global::<Prefs>();
-    let moved =
+    let mut moved =
         rekeyed(&mut prefs.saved.pinned, from, to) | rekeyed(&mut prefs.saved.recent, from, to);
+    if let Some(at) = prefs.saved.hidden.iter().position(|held| held.key == from) {
+        if prefs.saved.hidden.iter().any(|held| held.key == to) {
+            prefs.saved.hidden.remove(at);
+        } else {
+            prefs.saved.hidden[at].key = to.to_owned();
+        }
+        moved = true;
+    }
     if moved {
         save(cx);
     }
@@ -178,18 +260,6 @@ pub fn record_open(key: &str, cx: &mut App) {
     save(cx);
 }
 
-/// Forgets `key` from both lists: the graph left the person's list, and a pin or a recent
-/// place for a graph they removed would only bring it back unasked.
-pub fn forget(key: &str, cx: &mut App) {
-    let prefs = cx.default_global::<Prefs>();
-    let before = (prefs.saved.pinned.len(), prefs.saved.recent.len());
-    prefs.saved.pinned.retain(|held| held != key);
-    prefs.saved.recent.retain(|held| held != key);
-    if before != (prefs.saved.pinned.len(), prefs.saved.recent.len()) {
-        save(cx);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -202,12 +272,14 @@ mod tests {
     #[test]
     fn the_saved_lists_follow_what_changed_before_they_arrived() {
         let mut held = Saved {
+            hidden: Vec::new(),
             pinned: keys(&["a"]),
             recent: keys(&["x"]),
         };
         merge(
             &mut held,
             Saved {
+                hidden: Vec::new(),
                 pinned: keys(&["b", "a"]),
                 recent: keys(&["y", "x"]),
             },
@@ -224,6 +296,7 @@ mod tests {
         merge(
             &mut held,
             Saved {
+                hidden: Vec::new(),
                 pinned: many(PIN_CAP + 10),
                 recent: many(RECENT_CAP + 10),
             },
@@ -250,5 +323,97 @@ mod tests {
         let saved: Saved =
             serde_json::from_str(r#"{"pinned": ["a"], "recent": [], "later": 1}"#).unwrap();
         assert_eq!(saved.pinned, keys(&["a"]));
+    }
+
+    fn hidden_graph(key: &str) -> Hidden {
+        Hidden {
+            key: key.to_owned(),
+            name: "notes".into(),
+            place: "server.test".into(),
+        }
+    }
+
+    /// A file written before graphs could be hidden reads, with none hidden.
+    #[test]
+    fn a_file_from_before_hiding_reads() {
+        let saved: Saved = serde_json::from_str(r#"{"pinned": ["a"], "recent": ["b"]}"#).unwrap();
+        assert!(saved.hidden.is_empty());
+    }
+
+    /// Hiding is kept in the file, and reads back as it was written.
+    #[test]
+    fn hidden_graphs_survive_a_restart() {
+        let saved = Saved {
+            hidden: vec![hidden_graph("server:https://h.test/g")],
+            ..Saved::default()
+        };
+        let text = serde_json::to_string_pretty(&saved).unwrap();
+        let back: Saved = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, saved);
+    }
+
+    /// What was hidden before the file arrived stays hidden with what it holds, each key once,
+    /// to the cap.
+    #[test]
+    fn hidden_graphs_merge_once_and_are_bounded() {
+        let mut held = Saved {
+            hidden: vec![hidden_graph("a")],
+            ..Saved::default()
+        };
+        merge(
+            &mut held,
+            Saved {
+                hidden: vec![hidden_graph("a"), hidden_graph("b")],
+                ..Saved::default()
+            },
+        );
+        assert_eq!(held.hidden.len(), 2);
+        let mut held = Saved::default();
+        merge(
+            &mut held,
+            Saved {
+                hidden: (0..HIDE_CAP + 5)
+                    .map(|n| hidden_graph(&format!("k{n}")))
+                    .collect(),
+                ..Saved::default()
+            },
+        );
+        assert_eq!(held.hidden.len(), HIDE_CAP);
+    }
+
+    /// Hide and show change nothing but the hidden list: a pin and a recent place stay, so the
+    /// graph is where it was when it is shown again.
+    #[gpui::test]
+    fn hiding_leaves_pins_and_recents_and_showing_restores_the_graph(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_global(Prefs {
+                saved: Saved::default(),
+                read: false,
+            });
+            toggle_pin("g", cx);
+            record_open("g", cx);
+            assert_eq!(hide(hidden_graph("g"), cx), Hiding::Hidden);
+            assert_eq!(hide(hidden_graph("g"), cx), Hiding::Hidden, "once");
+            assert_eq!(hidden(cx).len(), 1);
+            assert!(is_hidden("g", cx));
+            assert_eq!(pinned(cx), ["g"]);
+            assert_eq!(recent(cx), ["g"]);
+            show("g", cx);
+            assert!(!is_hidden("g", cx));
+            assert_eq!((pinned(cx), recent(cx)), (keys(&["g"]), keys(&["g"])));
+        });
+    }
+
+    /// A graph that moved to the address its target names keeps its hiding.
+    #[gpui::test]
+    fn a_moved_graph_stays_hidden(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(Prefs::default());
+            hide(hidden_graph("old"), cx);
+            rekey("old", "new", cx);
+            assert!(is_hidden("new", cx) && !is_hidden("old", cx));
+        });
     }
 }

@@ -10,6 +10,7 @@ mod design_gallery;
 // Unused until startup, Remove and Update call it (spec 053).
 #[allow(dead_code)]
 mod graph_move;
+mod graph_pages;
 mod graph_windows;
 #[cfg(test)]
 mod joint_tests;
@@ -1767,37 +1768,65 @@ mod start_tests {
         })
     }
 
-    /// The list's Remove, asked in the turn its graph's window is asked for, before GPUI has
-    /// built that window: the window is opening with the graph, and its session will save its
-    /// tabs under the graph's address, so Remove is refused as for an open window and neither the
-    /// entry nor what Studio saved of it goes (spec 053, Correction 16).
+    /// Places to keep a graph's saved state in, in a folder of their own.
+    fn places_in_a_folder() -> graph_move::Places {
+        let data_dir = tempfile::tempdir().unwrap().keep();
+        graph_move::Places {
+            settings_file: data_dir.join("settings.json"),
+            operator_file: None,
+            data_dir,
+        }
+    }
+
+    /// Tabs saved for the graph at `address`, in `places`.
+    fn save_tabs(places: &graph_move::Places, address: &Address) {
+        let file = studio_workspace::workspace_file(&places.data_dir, &address.key());
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, "{}").unwrap();
+    }
+
+    /// Clearing a local workspace, asked in the turn its graph's window is asked for, before GPUI
+    /// has built that window: the window is opening with the graph, and its session will save its
+    /// tabs under the graph's address, so clearing is refused as for an open window and what
+    /// Studio saved stays (spec 053, Correction 16; spec 067).
     #[gpui::test]
-    fn remove_waits_for_a_window_opening_with_the_graph(cx: &mut TestAppContext) {
+    fn clearing_waits_for_a_window_opening_with_the_graph(cx: &mut TestAppContext) {
         let (registry, _) = two_graphs(cx);
         let knowledge = Address::server("http://127.0.0.1:8787", "knowledge").unwrap();
-        let (workspace, cx) = window_to_ask_in(cx);
+        let places = places_in_a_folder();
+        save_tabs(&places, &knowledge);
+        let (_workspace, cx) = window_to_ask_in(cx);
+        // Asked in the turn after the open, as a click is, before GPUI has built the window.
+        let refusal = std::rc::Rc::new(std::cell::RefCell::new(None));
         cx.update(|window, cx| {
             window.dispatch_action(open_listed(&knowledge, true), cx);
-            window.dispatch_action(
-                Box::new(studio_actions::workspace::RemoveListedGraph {
-                    key: knowledge.key(),
-                }),
-                cx,
-            );
+            let (key, places, refusal) = (knowledge.key(), places.clone(), refusal.clone());
+            // The dispatch is itself queued, and the open defers once more: asked after both.
+            window.defer(cx, move |window, cx| {
+                window.defer(cx, move |_, cx| {
+                    *refusal.borrow_mut() = Some((
+                        listed_graphs::clear_refusal(&key, cx),
+                        listed_graphs::clear_local_workspace(&key, &places, cx),
+                    ));
+                })
+            });
         });
         cx.run_until_parked();
-        assert!(
-            registry.read_with(cx, |registry, _| registry.lists(&knowledge)),
-            "still listed"
-        );
         assert_eq!(
-            last_toast(&workspace, cx),
-            "Close knowledge in its window first."
+            refusal.take(),
+            Some((
+                Some("Close knowledge in its window first.".to_owned()),
+                Err("Close knowledge in its window first.".to_owned())
+            ))
         );
+        assert!(graph_move::has_workspace(&places, &knowledge.key()));
+        cx.run_until_parked();
+        assert!(registry.read_with(cx, |registry, _| registry.lists(&knowledge)));
+        assert!(graph_move::has_workspace(&places, &knowledge.key()));
         assert_eq!(windows_graphs(cx), [vec!["knowledge".to_owned()]]);
     }
 
-    /// The list's Update, asked in the turn its graph's window is asked for: refused, as Remove
+    /// The list's Update, asked in the turn its graph's window is asked for: refused, as clearing
     /// is, so the window opening at the old address does not save under an address the list no
     /// longer holds.
     #[gpui::test]
@@ -2555,7 +2584,7 @@ mod start_tests {
 
     /// The list's actions run from a window, as the palette dispatches them: each reads every
     /// window's workspace, the one dispatching included, so none may run inside its update.
-    /// Opening a graph no window holds, removing one, and refusing to remove the one shown.
+    /// Opening a graph no window holds, and refusing to clear the one shown.
     #[gpui::test]
     fn the_lists_actions_run_from_a_window(cx: &mut TestAppContext) {
         let (registry, servers, _asked) = studio_with_servers(cx);
@@ -2578,22 +2607,197 @@ mod start_tests {
             assert_eq!(workspace.session().unwrap().read(cx).graph_id, "notes");
         });
 
-        cx.dispatch_action(studio_actions::workspace::RemoveListedGraph { key: other.key() });
-        cx.run_until_parked();
-        cx.dispatch_action(studio_actions::workspace::RemoveListedGraph { key: shown.key() });
-        cx.run_until_parked();
-        let left: Vec<Address> = registry.read_with(cx, |registry, _| {
-            registry
-                .entries()
-                .iter()
-                .map(|entry| entry.address.clone())
-                .collect()
+        // Clearing the local workspace of the graph shown is refused, of the other it is not.
+        let places = places_in_a_folder();
+        save_tabs(&places, &shown);
+        save_tabs(&places, &other);
+        let (refused, cleared) = cx.update(|_, cx| {
+            (
+                listed_graphs::clear_local_workspace(&shown.key(), &places, cx),
+                listed_graphs::clear_local_workspace(&other.key(), &places, cx),
+            )
         });
+        assert_eq!(refused, Err("Close notes in its window first.".to_owned()));
+        assert_eq!(cleared, Ok(true));
+        assert!(graph_move::has_workspace(&places, &shown.key()));
+        assert!(!graph_move::has_workspace(&places, &other.key()));
         assert_eq!(
-            left,
-            [shown],
-            "the graph shown stays until its window closes it"
+            registry.read_with(cx, |registry, _| registry.entries().len()),
+            2,
+            "nothing leaves the list"
         );
+    }
+
+    /// The Storage page over `places`, in a window.
+    fn storage_page(
+        places: graph_move::Places,
+        cx: &mut TestAppContext,
+    ) -> (
+        Entity<graph_pages::GraphPages>,
+        &mut gpui::VisualTestContext,
+    ) {
+        let (pages, cx) = cx.add_window_view(|_, cx| {
+            graph_pages::GraphPages::with_places(graph_pages::Page::Storage, places, cx)
+        });
+        cx.run_until_parked();
+        (pages, cx)
+    }
+
+    fn click(selector: &'static str, cx: &mut gpui::VisualTestContext) {
+        let bounds = cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} was not drawn"));
+        cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+    }
+
+    /// Clear local workspace… asks first, naming what goes and what stays; confirmed, it deletes
+    /// the graph's tabs and drafts and nothing else: its saved query, its settings, its place in
+    /// the list. Cancelled, nothing is deleted.
+    #[gpui::test]
+    fn clearing_a_local_workspace_asks_and_deletes_only_tabs(cx: &mut TestAppContext) {
+        let (registry, servers, _asked) = studio_with_servers(cx);
+        let notes = listed(&servers[0], "notes", cx);
+        let places = places_in_a_folder();
+        save_tabs(&places, &notes);
+        let queries = places.data_dir.join("queries");
+        std::fs::create_dir_all(&queries).unwrap();
+        let (pages, cx) = storage_page(places, cx);
+        let data = pages.read_with(cx, |pages, _| pages.places.data_dir.clone());
+        let saved_query = studio_settings::queries_dir_in(&data, &notes.key()).join("keep.gq");
+        std::fs::create_dir_all(saved_query.parent().unwrap()).unwrap();
+        std::fs::write(
+            &saved_query,
+            "query q() { match { $p: Person } return { $p.slug } }",
+        )
+        .unwrap();
+
+        // Asking deletes nothing; cancelling leaves it all.
+        click("clear-workspace-0", cx);
+        assert_eq!(
+            pages.read_with(cx, |p, _| p.clearing.clone()),
+            Some(notes.key())
+        );
+        assert!(pages.read_with(cx, |p, _| graph_move::has_workspace(
+            &p.places,
+            &notes.key()
+        )));
+        click("clear-workspace-no-0", cx);
+        assert_eq!(pages.read_with(cx, |p, _| p.clearing.clone()), None);
+        assert!(studio_workspace::workspace_file(&data, &notes.key()).exists());
+
+        // Confirmed: the tabs go, the queries and the list stay.
+        click("clear-workspace-0", cx);
+        click("clear-workspace-yes-0", cx);
+        assert!(!studio_workspace::workspace_file(&data, &notes.key()).exists());
+        assert!(saved_query.exists(), "a saved query is the person's");
+        assert!(registry.read_with(cx, |registry, _| registry.lists(&notes)));
+        let said = pages.read_with(cx, |p, _| p.said.clone()).unwrap();
+        assert_eq!(
+            said,
+            ("Cleared the local workspace of notes.".into(), false)
+        );
+        // With nothing left saved the button is off.
+        assert!(pages.read_with(cx, |p, _| p.clearing.is_none()));
+    }
+
+    /// A graph open in a window cannot have its workspace cleared, and the page says why; one
+    /// opened after the person was asked is refused when they confirm, and nothing is deleted.
+    #[gpui::test]
+    fn clearing_is_refused_for_an_open_graph_and_checked_again_at_the_end(cx: &mut TestAppContext) {
+        let (_registry, servers, _asked) = studio_with_servers(cx);
+        cx.update(listed_graphs::init);
+        let notes = listed(&servers[0], "notes", cx);
+        let places = places_in_a_folder();
+        save_tabs(&places, &notes);
+        let (pages, cx) = storage_page(places, cx);
+        // Asked while nothing has it open.
+        click("clear-workspace-0", cx);
+        assert_eq!(
+            pages.read_with(cx, |p, _| p.clearing.clone()),
+            Some(notes.key())
+        );
+        // A window opens the graph before the person confirms.
+        let (workspace, window) = cx.add_window_view(Workspace::new);
+        window.update(|window, cx| {
+            let focus = workspace.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+        });
+        window.dispatch_action(studio_actions::workspace::OpenListedGraph {
+            key: notes.key(),
+            new_window: false,
+        });
+        window.run_until_parked();
+        click("clear-workspace-yes-0", cx);
+        let said = pages.read_with(cx, |p, _| p.said.clone()).unwrap();
+        assert_eq!(
+            said,
+            ("Not cleared: Close notes in its window first.".into(), true)
+        );
+        assert!(pages.read_with(cx, |p, _| graph_move::has_workspace(
+            &p.places,
+            &notes.key()
+        )));
+        // Offered again, the button is off and says why; a click asks nothing.
+        click("clear-workspace-0", cx);
+        assert_eq!(pages.read_with(cx, |p, _| p.clearing.clone()), None);
+    }
+
+    /// A workspace that cannot be removed is said, not hidden, and the page stays usable.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_clearing_that_fails_says_so(cx: &mut TestAppContext) {
+        let (_registry, servers, _asked) = studio_with_servers(cx);
+        let notes = listed(&servers[0], "notes", cx);
+        let places = places_in_a_folder();
+        // A directory where the file should be.
+        std::fs::create_dir_all(studio_workspace::workspace_file(
+            &places.data_dir,
+            &notes.key(),
+        ))
+        .unwrap();
+        let (pages, cx) = storage_page(places, cx);
+        click("clear-workspace-0", cx);
+        click("clear-workspace-yes-0", cx);
+        let (words, error) = pages.read_with(cx, |p, _| p.said.clone()).unwrap();
+        assert!(
+            error && words.starts_with("Not cleared:") && words.contains("could not be removed"),
+            "{words}"
+        );
+    }
+
+    /// Hidden graphs are listed on the Connections page with no source offering them, and Show
+    /// puts one back in the picker without touching anything else.
+    #[gpui::test]
+    fn hidden_graphs_are_shown_again_from_connections(cx: &mut TestAppContext) {
+        let (_registry, _servers, _asked) = studio_with_servers(cx);
+        cx.update(|cx| {
+            command_palette::graph_prefs::hide(
+                command_palette::graph_prefs::Hidden {
+                    key: "server:https://gone.test/ghost".into(),
+                    name: "ghost".into(),
+                    place: "gone.test".into(),
+                },
+                cx,
+            )
+        });
+        let (pages, cx) = cx.add_window_view(|_, cx| {
+            graph_pages::GraphPages::with_places(
+                graph_pages::Page::Connections,
+                places_in_a_folder(),
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("manage-connections").is_some());
+        click("show-hidden-0", cx);
+        assert!(
+            cx.update(|_, cx| command_palette::graph_prefs::hidden(cx))
+                .is_empty()
+        );
+        assert!(cx.debug_bounds("show-hidden-0").is_none());
+        let said = pages.read_with(cx, |p, _| p.said.clone()).unwrap();
+        assert!(!said.1 && said.0.contains("ghost"));
     }
 
     /// A graph Studio's environment server serves that no list holds (one other than the graph

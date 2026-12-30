@@ -472,6 +472,9 @@ pub mod workspace {
             ToggleFocusMode: person(Window),
             /// Connect to a server or open a graph.
             OpenGraph: person(Window),
+            /// Manage where graphs come from: connect a server or control plane by its address,
+            /// sign in, try a connection again, and open a graph by its ID.
+            OpenConnections: person(Window).unbound(),
             /// Read the open graph's schema, branches and counts again, and the view in
             /// focus; connect again to a server that did not answer.
             Refresh: person(Window),
@@ -521,16 +524,6 @@ pub mod workspace {
         pub new_window: bool,
     }
     entry!(OpenListedGraph: person(Window).unbound());
-
-    /// Take a graph out of your list, by its address's key, and delete what Studio keeps of it
-    /// on this computer: its tabs, drafts and saved queries. The graph itself is not touched.
-    /// Asked first, where it is offered.
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, schemars::JsonSchema, gpui::Action)]
-    #[action(namespace = studio)]
-    pub struct RemoveListedGraph {
-        pub key: String,
-    }
-    entry!(RemoveListedGraph: person(Outside).unbound());
 
     /// Give a graph of your list the address its source names now (spec 053, a changed
     /// source), by its address's key; what Studio keeps of it moves with it.
@@ -614,6 +607,10 @@ pub mod palette {
             /// Pin the highlighted graph at the top of Open a graph, or unpin it. A pin is a
             /// place in the picker: it adds no graph and removes none.
             TogglePinnedGraph: person(Window),
+            /// Open the highlighted graph's menu: Pin, Rename, Copy address and Hide. Every
+            /// choice is local to this computer: none changes the graph, its server or its
+            /// saved work.
+            OpenGraphMenu: person(Window),
         ]
     );
 

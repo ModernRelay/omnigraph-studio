@@ -1,6 +1,6 @@
 # 059: One list of graphs, and Connections apart
 
-Status: built 2026-12-26 (renumbered from 058, which spec 058 of #257 takes) (branch `feat/unified-graphs-b7`). Builds on [053](../053-graph-list/plan.md)
+Status: built 2026-12-26; its Remove… is replaced by [067](../067-graph-visibility/plan.md) (renumbered from 058, which spec 058 of #257 takes) (branch `feat/unified-graphs-b7`). Builds on [053](../053-graph-list/plan.md)
 (its "Open a graph" is replaced by this plan's); leaves its list, sources, credentials, links and
 moves as they are.
 
@@ -63,7 +63,7 @@ graph and the old entry keeps its drift mark):
 
 | Source | Row | ↵ |
 |---|---|---|
-| The person's list (`graphs.json`) | `Listed`, with the same marks, panel, Rename… and Remove… as before | Opens it |
+| The person's list (`graphs.json`) | `Listed`, with the same marks and panel as before; Rename… and Hide in its menu (067) | Opens it |
 | The environment's server | `Served`, never added, never pinned, never remembered (rule 6) | Opens it |
 | A target of the operator file that names a `default_graph` | `Offered` | Opens it |
 | A server Studio holds (the file's, typed in, a cluster's), once it lists its graphs | `Offered` | Opens it |
@@ -73,8 +73,7 @@ The first row that holds an address wins: the list, then the environment's, then
 Nothing is copied: a row is derived each time from the registry (`offered_graphs`), so a graph a
 server stops serving leaves the list, and one the person opened stays, as in 053. The list says
 nothing of membership: a graph is opened, not added, and a row never says whether it is "in" a
-list. (A graph opened is remembered in `graphs.json` as 053 has it; forgetting it is Remove…, which
-still says what goes with it and asks.)
+list. (A graph opened is remembered in `graphs.json` as 053 has it; hiding it is its menu's Hide, and deleting what Studio kept of it is Settings › Storage, spec 067.)
 
 **Where a graph lives is on every row**, after its name: "knowledge · Acme · prod" for a cluster,
 "knowledge · 127.0.0.1:8787" for a server. Two graphs of one name are two rows that say where. The
@@ -192,8 +191,7 @@ remembered. Removing a graph from the list forgets its pin and its place in Rece
 
 ### What stays
 
-Rename and Remove, with their consequence text and the drift choices (Use the new address, Keep,
-Remove…), the credential rules, links (a link still opens only an address in the list, or one a
+Rename (now in the graph's menu, spec 067; Remove… is gone), with the drift choices (Use the new address, Keep), the credential rules, links (a link still opens only an address in the list, or one a
 source on this computer offers: discovery adds no source, so it adds no link permission), drafts and
 saved state under an address's key, 053's moves, and settings. A list saved by an earlier
 Studio and a `command-palette.json` read as they were; the new file is separate.
