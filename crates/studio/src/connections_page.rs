@@ -32,6 +32,21 @@ use studio_ui::ds::{self, Dotted as _, Tipped as _, space};
 use studio_workspace::open_failure::{self, Offer, OpenFailure};
 use ui::prelude::*;
 
+/// `note` without the standing it opens with: the row's dot already says "Not signed in", so its
+/// note goes on from there.
+pub(crate) fn without_standing(note: &str, standing: &str) -> String {
+    match note
+        .strip_prefix(standing)
+        .and_then(|rest| rest.strip_prefix(". "))
+    {
+        Some(rest) if !standing.is_empty() => rest.to_owned(),
+        _ => note.to_owned(),
+    }
+}
+
+/// A row's text and controls start where its title does: past the icon's slot and the gap after it.
+const INDENT: f32 = ds::size::ROW_ICON + space::MD;
+
 /// Sources beyond which a filter is offered: a short list needs none.
 const FILTER_FROM: usize = 8;
 
@@ -188,11 +203,7 @@ impl ConnectionsPage {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let address = cx.new(|cx| {
             let mut editor = Editor::single_line(window, cx);
-            editor.set_placeholder_text(
-                "Paste a server's or a control plane's address…",
-                window,
-                cx,
-            );
+            editor.set_placeholder_text("Server or control plane address…", window, cx);
             editor
         });
         let filter = cx.new(|cx| {
@@ -564,8 +575,8 @@ impl Block {
         }
     }
 
-    /// Drawn as a row of a card (`nested` is a cluster inside its control plane's row).
-    fn draw(self, nested: bool, cx: &App) -> AnyElement {
+    /// Drawn as a row of a card, or inside its control plane's row.
+    fn draw(self, cx: &App) -> AnyElement {
         let selector = format!("source-{}", self.id);
         let standing = self.standing.map(|standing| {
             h_flex()
@@ -583,7 +594,8 @@ impl Block {
             .gap(px(space::SM))
             .py(px(space::LG))
             .when(self.asked, |row| {
-                row.rounded(px(space::XS)).bg(ds::surface::tag(cx))
+                row.rounded(px(ds::radii(cx).sm))
+                    .bg(ds::surface::highlight(cx))
             })
             .child(
                 h_flex()
@@ -594,22 +606,22 @@ impl Block {
                     .gap_x(px(space::MD))
                     .gap_y(px(space::XS))
                     .child(
-                        h_flex()
+                        v_flex()
                             .flex_1()
                             .min_w(px(ds::size::SETTING_LABEL))
-                            .gap(px(space::MD))
-                            .items_start()
-                            .child(div().pt(px(space::XXS)).child(ds::icon::lead(self.icon)))
+                            .gap(px(space::XXS))
                             .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap(px(space::XXS))
-                                    .child(ds::text::body(self.title))
-                                    .when(!self.origin.is_empty(), |col| {
-                                        col.child(ds::text::muted(self.origin))
-                                    }),
-                            ),
+                                h_flex()
+                                    .gap(px(space::MD))
+                                    .items_center()
+                                    .child(ds::icon_slot(ds::icon::lead(self.icon)))
+                                    .child(
+                                        div().flex_1().min_w_0().child(ds::text::body(self.title)),
+                                    ),
+                            )
+                            .when(!self.origin.is_empty(), |col| {
+                                col.child(div().pl(px(INDENT)).child(ds::text::muted(self.origin)))
+                            }),
                     )
                     .children(standing),
             )
@@ -618,7 +630,7 @@ impl Block {
                     .w_full()
                     .min_w_0()
                     .gap(px(space::SM))
-                    .pl(px(if nested { space::MD } else { space::XXL }))
+                    .pl(px(INDENT))
                     .children(self.notes)
                     .children(self.graphs)
                     .children(self.fields)
@@ -634,7 +646,7 @@ impl Block {
             .when(!self.inside.is_empty(), |row| {
                 let last = self.inside.len();
                 row.child(
-                    v_flex().w_full().min_w_0().pl(px(space::XXL)).children(
+                    v_flex().w_full().min_w_0().pl(px(INDENT)).children(
                         self.inside
                             .into_iter()
                             .enumerate()
@@ -793,37 +805,30 @@ impl ConnectionsPage {
     /// The filter for a long list of sources: its own field, apart from the address to look up,
     /// with how many sources it leaves in view, and Clear (Esc in the field does the same).
     fn filter_row(&self, total: usize, filtering: bool, cx: &mut Context<Self>) -> AnyElement {
-        h_flex()
-            .w_full()
-            .min_w_0()
-            .flex_wrap()
-            .gap(px(space::SM))
-            .items_center()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(ds::size::FIELD * 0.7))
-                    .debug_selector(|| "source-filter".into())
-                    .child(
-                        ds::search_field(self.filter.clone(), cx)
-                            .key_context("SettingsField")
-                            .on_action(cx.listener(|this, _: &menu::Cancel, window, cx| {
-                                this.clear_filter(window, cx)
-                            })),
-                    ),
-            )
-            .when(filtering, |row| {
-                row.child(
-                    div().debug_selector(|| "source-filter-clear".into()).child(
-                        ds::button("clear-source-filter", "Clear")
-                            .style(ButtonStyle::Subtle)
-                            .tip(ds::tooltip("Show every source again · Esc"))
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.clear_filter(window, cx)),
-                            ),
-                    ),
-                )
-            })
+        let field = ds::search_field(self.filter.clone(), cx)
+            .min_w(px(ds::size::SEARCH_MIN))
+            .key_context("SettingsField")
+            .on_action(
+                cx.listener(|this, _: &menu::Cancel, window, cx| this.clear_filter(window, cx)),
+            );
+        // The field and its button are one row, as every field with a button beside it is.
+        let clear = filtering.then(|| {
+            ds::button("clear-source-filter", "Clear")
+                .style(ButtonStyle::Outlined)
+                .tip(ds::tooltip("Show every source again · Esc"))
+                .on_click(cx.listener(|this, _, window, cx| this.clear_filter(window, cx)))
+        });
+        v_flex()
+            .gap(px(space::XS))
+            .child(div().debug_selector(|| "source-filter".into()).child(
+                ds::field_row(field, clear).debug_selector(move || {
+                    if filtering {
+                        "source-filter-active".into()
+                    } else {
+                        "source-filter-idle".into()
+                    }
+                }),
+            ))
             .child(ds::text::meta(format!("{total} sources")))
             .into_any_element()
     }
@@ -856,7 +861,14 @@ impl ConnectionsPage {
         block.standing = Some(standing);
         block.asked = self.asking.as_deref() == Some(key.as_str());
         let (account, control) = crate::cloud_settings::account(plane, cx);
-        block.notes.push(ds::text::meta(account).into_any_element());
+        let standing_label = block
+            .standing
+            .as_ref()
+            .map(|standing| standing.label.clone())
+            .unwrap_or_default();
+        block
+            .notes
+            .push(ds::text::meta(without_standing(&account, &standing_label)).into_any_element());
         block.actions.push(control);
         block.haystack = format!("{} {}", block.title, block.origin);
         if signed {
@@ -875,7 +887,7 @@ impl ConnectionsPage {
                 return (None, total);
             }
         }
-        (Some(block.draw(false, cx)), total)
+        (Some(block.draw(cx)), total)
     }
 
     /// A signed-in control plane's organizations and their clusters, inside its row.
@@ -981,7 +993,7 @@ impl ConnectionsPage {
                         .into_any_element(),
                 );
                 let words = format!("{organization_name} no clusters");
-                block.inside.push((words, empty.draw(true, cx)));
+                block.inside.push((words, empty.draw(cx)));
             }
             for cluster in clusters {
                 let shown = organizations::cluster_row(&cluster, &managed, &route, &id);
@@ -1075,7 +1087,7 @@ impl ConnectionsPage {
                     cluster.cluster_id,
                     plane_name
                 );
-                block.inside.push((words, inner.draw(true, cx)));
+                block.inside.push((words, inner.draw(cx)));
             }
             if purged > 0 {
                 block.notes.push(note(organizations::purged_note(purged)));
@@ -1123,7 +1135,7 @@ impl ConnectionsPage {
             return None;
         }
         self.connection_parts(&key, connection, &mut block, window, cx);
-        Some(block.draw(false, cx))
+        Some(block.draw(cx))
     }
 
     /// What a connection adds to its row: its standing, what it needs and the fix for it, the
@@ -1360,6 +1372,7 @@ impl ConnectionsPage {
                 graph.clone(),
             )
             .style(ButtonStyle::Outlined)
+            .start_icon(Icon::new(IconName::Blocks))
             .tip(ds::tooltip(if hidden {
                 format!("Open {graph}. It is hidden from the picker; Show it below.")
             } else {
@@ -1948,6 +1961,26 @@ mod tests {
         assert!(drawn(&format!("source-{cluster}"), cx));
     }
 
+    /// A note goes on from the standing the row already shows.
+    #[test]
+    fn a_note_does_not_repeat_the_standing() {
+        assert_eq!(
+            without_standing(
+                "Not signed in. Omnigraph Cloud is in private preview.",
+                "Not signed in"
+            ),
+            "Omnigraph Cloud is in private preview."
+        );
+        assert_eq!(
+            without_standing("Signed in as ada.", "Not signed in"),
+            "Signed in as ada."
+        );
+        assert_eq!(
+            without_standing("Not signed in", "Not signed in"),
+            "Not signed in"
+        );
+    }
+
     /// The filter's rule: every word, any case, anywhere in the name, address or origin.
     #[test]
     fn the_filter_reads_every_word_in_any_case() {
@@ -1987,7 +2020,7 @@ mod tests {
         type_in(&filter, "nothing like this", cx);
         cx.run_until_parked();
         assert!(!drawn("source-server:https://s4.test", cx));
-        assert!(drawn("source-filter-clear", cx), "the way back is offered");
+        assert!(drawn("source-filter-active", cx), "the way back is offered");
         // Esc in the field clears it.
         filter.update_in(cx, |field, window, cx| {
             window.focus(&field.focus_handle(cx), cx)
@@ -2079,5 +2112,36 @@ mod tests {
         assert!(drawn("source-cluster:https://plane.test/org_1/01A", cx));
         assert!(drawn("source-cluster:https://plane.test/org_2/01C", cx));
         assert!(!drawn("source-server:https://s1.test", cx));
+    }
+
+    /// A long list's filter and the address field stay inside the narrowest tab, and the filter
+    /// keeps at least the design system's search width while filtering.
+    #[gpui::test]
+    fn at_a_narrow_width_the_filter_and_the_address_fit(cx: &mut TestAppContext) {
+        let (registry, _world) = world(OperatorFile::default(), cx);
+        for n in 0..9 {
+            add(&registry, &format!("https://s{n}.test"), cx);
+        }
+        for width in [320., 360., 640.] {
+            let (page, cx) = page(width, cx);
+            let filter = page.read_with(cx, |page, _| page.filter.clone());
+            type_in(&filter, "s1", cx);
+            cx.run_until_parked();
+            for name in [
+                "source-filter",
+                "source-filter-active",
+                "connections-address",
+            ] {
+                let bounds = cx
+                    .debug_bounds(selector(name))
+                    .unwrap_or_else(|| panic!("{name} at {width}"));
+                assert!(
+                    bounds.left() >= px(0.) && bounds.right() <= px(width),
+                    "{name} at {width}: {bounds:?}"
+                );
+            }
+            let field = cx.debug_bounds("source-filter").unwrap();
+            assert!(field.size.width >= px(ds::size::SEARCH_MIN.min(width - 48.)));
+        }
     }
 }

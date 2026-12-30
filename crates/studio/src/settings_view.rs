@@ -1296,7 +1296,7 @@ impl Render for SettingsView {
                     .child(
                         div()
                             .flex_1()
-                            .min_w(px(ds::size::FIELD * 0.7))
+                            .min_w(px(ds::size::SEARCH_MIN))
                             .max_w(px(ds::size::FIELD))
                             .child(ds::search_field(self.search.clone(), cx).w_full()),
                     )
