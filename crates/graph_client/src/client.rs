@@ -85,7 +85,7 @@ pub struct ApiErrorSummary {
     pub message: String,
     pub code: Option<crate::api::ErrorCode>,
     /// The server's diagnostic for a refused query: where in the text, and what (spec 007).
-    pub diagnostic: Option<Value>,
+    pub diagnostic: Option<Box<Value>>,
     /// Why a commit's changes could not be compared with its parent's (a 409), and the type
     /// at a schema boundary. Boxed, so every read's error stays small.
     pub change_diff_refusal: Option<Box<crate::api::ChangeDiffRefusalOutput>>,
@@ -2132,7 +2132,7 @@ fn summary(raw: &RawResponse) -> ApiErrorSummary {
             status: status.as_u16(),
             message: named(error.error, error.unknown_code.as_deref()),
             code: error.code,
-            diagnostic: error.diagnostic,
+            diagnostic: error.diagnostic.map(Box::new),
             change_diff_refusal: error.change_diff_refusal.map(Box::new),
             challenge,
             unauthorized,

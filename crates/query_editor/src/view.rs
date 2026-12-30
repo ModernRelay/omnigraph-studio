@@ -443,7 +443,7 @@ impl Failure {
         let diagnostic = match error {
             ReadError::Refused(summary) => summary
                 .diagnostic
-                .as_ref()
+                .as_deref()
                 .and_then(|d| server_diagnostic(d, sent, map)),
             _ => None,
         };
@@ -7966,12 +7966,12 @@ mod tests {
                     status: 400,
                     message: "parse error".into(),
                     code: Some(ErrorCode::BadRequest),
-                    diagnostic: Some(json!({
+                    diagnostic: Some(Box::new(json!({
                         "code": "Q002", "position": {"line": 1, "column": 13, "byte": at},
                         "expected": "a parameter list", "fix": "add `()`",
                         "suggestion": {"applicability": "machine_applicable",
                                        "edits": [{"start": at, "end": at, "replacement": "()"}]},
-                    })),
+                    }))),
                     change_diff_refusal: None,
                     challenge: None,
                     unauthorized: None,
@@ -8018,12 +8018,12 @@ mod tests {
                 status: 400,
                 message: "parse error".into(),
                 code: Some(ErrorCode::BadRequest),
-                diagnostic: Some(json!({
+                diagnostic: Some(Box::new(json!({
                     "code": "Q002", "position": {"line": 1, "column": 13, "byte": at},
                     "expected": "a parameter list",
                     "suggestion": {"applicability": "machine_applicable",
                                    "edits": [{"start": at, "end": at, "replacement": "()"}]},
-                })),
+                }))),
                 change_diff_refusal: None,
                 challenge: None,
                 unauthorized: None,
