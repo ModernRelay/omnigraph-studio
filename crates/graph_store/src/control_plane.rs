@@ -129,6 +129,9 @@ pub struct ControlPlane {
     service: Option<Service>,
     sign_in: SignIn,
     oauth: Option<OAuthSource>,
+    /// What the keychain holds for it while no sign-in is held: what the last one's ending left
+    /// (an item it would not delete, which the next launch reads back), else nothing.
+    left: Kept,
     /// The sign-in, or a launch's read of its keychain item, under way.
     signing_in: Option<Task<()>>,
     /// Whether the launch's read of its keychain item is over ([`Self::when_kept_read`]), and
@@ -157,6 +160,7 @@ impl ControlPlane {
             context,
             service: None,
             oauth: None,
+            left: Kept::Nothing,
             signing_in: None,
             kept_read: false,
             kept_waiters: Vec::new(),
@@ -222,6 +226,10 @@ impl ControlPlane {
         if let Some(handle) = &self.handle {
             handle.hold(source.clone());
         }
+        // A sign-in held answers for the item itself.
+        if source.is_some() {
+            self.left = Kept::Nothing;
+        }
         self.oauth = source;
         cx.emit(PlaneSignInChanged);
     }
@@ -284,11 +292,12 @@ impl ControlPlane {
         self.listings.get(organization)
     }
 
-    /// What the keychain holds for it.
+    /// What the keychain holds for it, which the next launch reads (spec 016, Custody): the
+    /// sign-in held answers for it; with none held, what the last one's ending left.
     pub fn keychain(&self) -> Kept {
         self.oauth
             .as_ref()
-            .map_or(Kept::Nothing, OAuthSource::kept_in_keychain)
+            .map_or_else(|| self.left.clone(), OAuthSource::kept_in_keychain)
     }
 
     /// Resolves once the launch's read of the keychain item is over, at once when it is: the
@@ -540,7 +549,10 @@ impl ControlPlane {
         self.reading = None;
         self.organizations = None;
         self.listings.clear();
+        // Its ending forgot the item already: one the keychain would not delete stays said.
+        let left = self.keychain();
         self.hold(None, cx);
+        self.left = left;
         let service = oauth_client::host_of(&self.route);
         self.sign_in = SignIn::Offered {
             why: Some(format!("Your sign-in at {service} ended. Sign in again.")),
@@ -562,7 +574,20 @@ impl ControlPlane {
                 .context
                 .as_ref()
                 .and_then(|context| context.turns.next(&self.key()).0);
-            drop(source.end(how, before));
+            // What the ending left is said once it is known, unless a sign-in is held by then,
+            // which answers for the item itself.
+            let ending = source.end(how, before);
+            cx.spawn(async move |this, cx| {
+                let kept = ending.await;
+                this.update(cx, |this, cx| {
+                    if this.oauth.is_none() && this.left != kept {
+                        this.left = kept;
+                        cx.notify();
+                    }
+                })
+                .ok();
+            })
+            .detach();
         }
         self.sign_in = SignIn::Offered {
             service: oauth_client::host_of(&self.route),
@@ -888,7 +913,7 @@ where
                     ControlError::Unauthenticated(None)
                 }
             })?;
-        let mut client = ControlClient::new(http.clone(), route, token.into_string())?;
+        let mut client = ControlClient::new(http.clone(), route, token.secret().to_owned())?;
         if let Some(organization) = organization {
             client = client.in_organization(organization);
         }
@@ -896,7 +921,7 @@ where
         match answer {
             Err(ControlError::Unauthenticated(_)) if !refreshed => {
                 refreshed = true;
-                source.note_refused();
+                source.note_refused(token.secret());
             }
             Err(ControlError::Unauthenticated(problem)) => {
                 return Err(ControlError::SignInRefused(problem));
@@ -1549,7 +1574,8 @@ mod tests {
             assert_eq!(error.remedy(), control_client::Remedy::AnotherAccount);
             assert!(p.holds_sign_in());
         });
-        // Asked once, and once more with the refreshed token: then it stops.
+        // Asked once, and once more with the refreshed token: then it stops. The 401 names the
+        // token the plane sent, so it is that token the sign-in drops and refreshes.
         let served = served.lock().unwrap();
         let asked = served
             .log
@@ -1557,6 +1583,16 @@ mod tests {
             .filter(|line| line.starts_with("refused"))
             .count();
         assert_eq!(asked, 2, "{:?}", served.log);
+        let first = served
+            .log
+            .iter()
+            .position(|l| l.starts_with("refused"))
+            .unwrap();
+        let refreshes = served.log[first..]
+            .iter()
+            .filter(|l| l.starts_with("token refresh_token"))
+            .count();
+        assert_eq!(refreshes, 1, "refreshed between the two: {:?}", served.log);
     }
 
     /// The control plane's refusal of a data token reaches the connection as it came, with who
@@ -1673,7 +1709,7 @@ mod tests {
         assert!(!refused.passing);
 
         // Refused by the cluster, the next is not asked for within the minute.
-        source.note_refused();
+        source.note_refused("data-token");
         let paused = smol::block_on(source.token(Arc::default())).unwrap_err();
         assert!(paused.passing);
 
@@ -1794,5 +1830,29 @@ mod tests {
         plane.update(cx, |p, cx| p.read_clusters(cx));
         cx.run_until_parked();
         assert_eq!(served.lock().unwrap().requests.len(), before);
+        assert_eq!(plane.read_with(cx, |p, _| p.keychain()), Kept::Nothing);
+    }
+
+    /// A sign-out the keychain would not delete is said once the ending knows, as the next
+    /// launch reads the item back; a sign-in taken after answers for the item itself. Before,
+    /// the plane dropped what its ending learned, and said nothing of the item.
+    #[gpui::test]
+    fn a_sign_out_the_keychain_would_not_delete_is_said(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let served = Arc::new(Mutex::new(Served::default()));
+        let (plane, keychain) = kept(&served, cx);
+        assert_eq!(plane.read_with(cx, |p, _| p.keychain()), Kept::This);
+        keychain
+            .refuses_deletes
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        plane.update(cx, |p, cx| p.sign_out(cx));
+        until(cx, "the ending's answer", |cx| {
+            matches!(plane.read_with(cx, |p, _| p.keychain()), Kept::Left(_))
+        });
+        assert_eq!(
+            plane.read_with(cx, |p, _| p.keychain()),
+            Kept::Left("the keychain refused".into())
+        );
+        assert!(!plane.read_with(cx, |p, _| p.holds_sign_in()));
     }
 }

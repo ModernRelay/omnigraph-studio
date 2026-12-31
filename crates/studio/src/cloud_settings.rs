@@ -3,7 +3,7 @@
 //! Open a graph (the palette's Graphs scope, its Clusters view).
 
 use gpui::{AnyElement, Context, Entity, Subscription};
-use graph_store::sign_in::SignIn;
+use graph_store::sign_in::{Kept, SignIn, keychain_words};
 use graph_store::{ConnectionRegistry, ControlPlane};
 use studio_ui::ds::Tipped as _;
 use studio_ui::ds::{self, space};
@@ -73,11 +73,22 @@ impl Render for CloudPage {
     }
 }
 
-fn signed_in_line(account: Option<&str>, service: &str) -> String {
+fn signed_in_line(account: Option<&str>, service: &str, kept: &Kept) -> String {
     let who = account
         .map(|name| format!(" as {name}"))
         .unwrap_or_default();
-    format!("Signed in{who} at {service}. One sign-in reaches every organization's clusters.")
+    let line =
+        format!("Signed in{who} at {service}. One sign-in reaches every organization's clusters.");
+    with_keychain(line, kept, true)
+}
+
+/// `line`, followed by what the keychain holds when the next launch would find other than the
+/// person assumes ([`keychain_words`]).
+fn with_keychain(line: String, kept: &Kept, signed_in: bool) -> String {
+    match keychain_words(kept, signed_in) {
+        Some(words) => format!("{line} {words}"),
+        None => line,
+    }
 }
 
 fn account_row(
@@ -85,13 +96,14 @@ fn account_row(
     title: &'static str,
     cx: &mut Context<CloudPage>,
 ) -> AnyElement {
-    let (route, cloud, state, account) = {
+    let (route, cloud, state, account, kept) = {
         let p = plane.read(cx);
         (
             p.route.clone(),
             p.is_default(),
             p.sign_in_state().clone(),
             p.account_name(),
+            p.keychain(),
         )
     };
     let state = &state;
@@ -102,7 +114,7 @@ fn account_row(
         SignIn::SignedIn { service, .. } => {
             let refresh = plane.clone();
             (
-                signed_in_line(account.as_deref(), service),
+                signed_in_line(account.as_deref(), service, &kept),
                 h_flex()
                     .gap(px(space::SM))
                     .child(
@@ -164,16 +176,17 @@ fn account_row(
             // Omnigraph Cloud, signed out: what it is today, and the waitlist beside Sign in,
             // which stays the primary button (spec 047).
             let waitlist = command_palette::waitlist::offered(plane.read(cx));
+            let line = why.as_ref().map(|why| why.to_string()).unwrap_or_else(|| {
+                if waitlist {
+                    format!("Not signed in. {}", command_palette::waitlist::PREVIEW)
+                } else {
+                    "Not signed in. One sign-in lists every organization you are a member of, \
+                     with its clusters."
+                        .to_owned()
+                }
+            });
             (
-                why.as_ref().map(|why| why.to_string()).unwrap_or_else(|| {
-                    if waitlist {
-                        format!("Not signed in. {}", command_palette::waitlist::PREVIEW)
-                    } else {
-                        "Not signed in. One sign-in lists every organization you are a member \
-                         of, with its clusters."
-                            .to_owned()
-                    }
-                }),
+                with_keychain(line, &kept, false),
                 h_flex()
                     .gap(px(space::SM))
                     .when(waitlist, |row| {
@@ -213,11 +226,48 @@ mod tests {
     #[test]
     fn the_account_row_names_who_is_signed_in() {
         assert_eq!(
-            super::signed_in_line(Some("ada@example.com"), "login.platform.omnigraph.dev"),
+            super::signed_in_line(
+                Some("ada@example.com"),
+                "login.platform.omnigraph.dev",
+                &Kept::This
+            ),
             "Signed in as ada@example.com at login.platform.omnigraph.dev. One sign-in reaches \
              every organization's clusters."
         );
-        assert!(super::signed_in_line(None, "login.test").starts_with("Signed in at login.test."));
+        assert!(
+            super::signed_in_line(None, "login.test", &Kept::This)
+                .starts_with("Signed in at login.test.")
+        );
+    }
+
+    /// The account row says when the next launch will find other than the person assumes: a
+    /// sign-in the keychain did not keep lasts until Studio quits, and an item it would not
+    /// delete, signed in or out, may be read back. Before, the row said "Signed in" alone, and
+    /// the next launch asked for a sign-in, or signed in again after a sign-out, unannounced.
+    #[test]
+    fn the_account_row_says_what_the_keychain_did_not_keep() {
+        let line = |kept: &Kept| super::signed_in_line(None, "login.test", kept);
+        assert!(!line(&Kept::This).contains("keychain"));
+        assert!(
+            line(&Kept::Nothing).ends_with(
+                "The keychain did not keep the sign-in, so it lasts until Studio quits."
+            ),
+            "{}",
+            line(&Kept::Nothing)
+        );
+        let left = Kept::Left("locked".into());
+        assert!(line(&left).contains("lasts until Studio quits"));
+        assert!(line(&left).contains("would not delete (locked)"));
+        let signed_out = super::with_keychain("Not signed in.".into(), &left, false);
+        assert!(
+            signed_out
+                .starts_with("Not signed in. The keychain kept a sign-in it would not delete"),
+            "{signed_out}"
+        );
+        assert_eq!(
+            super::with_keychain("Not signed in.".into(), &Kept::Nothing, false),
+            "Not signed in."
+        );
     }
 
     /// Omnigraph Cloud's plane, as the `default_control_plane` setting makes it.

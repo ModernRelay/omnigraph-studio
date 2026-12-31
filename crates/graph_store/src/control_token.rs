@@ -126,13 +126,13 @@ impl TokenSource for ControlTokenSource {
         async move {
             let organization = organization.as_deref();
             let token = access(&source).await?;
-            let mut answer = issue(&plane, token, organization, &cluster_id, &endpoint).await;
+            let mut answer = issue(&plane, &token, organization, &cluster_id, &endpoint).await;
             // One silent refresh of the control plane's own token (spec 021, Errors); a 401 to
             // the refreshed one is the sign-in refused, not its age.
             if matches!(answer, Err(ControlError::Unauthenticated(_))) {
-                source.note_refused();
+                source.note_refused(token.secret());
                 let token = access(&source).await?;
-                answer = match issue(&plane, token, organization, &cluster_id, &endpoint).await {
+                answer = match issue(&plane, &token, organization, &cluster_id, &endpoint).await {
                     Err(ControlError::Unauthenticated(problem)) => {
                         Err(ControlError::SignInRefused(problem))
                     }
@@ -167,7 +167,9 @@ impl TokenSource for ControlTokenSource {
         Some(self.organization.clone())
     }
 
-    fn note_refused(&self) {
+    /// It holds no data token, so a refusal drops nothing: it only puts off the next ask. A
+    /// connection tells it only of a refusal of the token it holds now.
+    fn note_refused(&self, _refused: &str) {
         self.refused.store(true, Ordering::SeqCst);
     }
 }
@@ -225,12 +227,13 @@ async fn access(source: &OAuthSource) -> Result<Token, NoToken> {
 /// here: a lost answer is asked for again only by the next read that needs a token.
 async fn issue(
     plane: &PlaneHandle,
-    access: Token,
+    access: &Token,
     organization: Option<&str>,
     cluster_id: &str,
     endpoint: &str,
 ) -> Result<Envelope<DataCredential>, ControlError> {
-    let mut client = ControlClient::new(plane.http.clone(), &plane.route, access.into_string())?;
+    let mut client =
+        ControlClient::new(plane.http.clone(), &plane.route, access.secret().to_owned())?;
     if let Some(organization) = organization {
         client = client.in_organization(organization);
     }
