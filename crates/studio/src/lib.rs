@@ -40,7 +40,7 @@ use studio_actions::registry;
 use studio_actions::update::{CheckForUpdates, DownloadUpdate, RestartToUpdate, ViewReleaseNotes};
 use studio_actions::workspace::{
     About, DecreaseFontSize, IncreaseFontSize, NewWindow, OpenLink, OpenSettings, Quit,
-    ResetFontSize, RevealLog,
+    ResetFontSize, RevealLog, SignInToOmnigraphCloud,
 };
 use studio_update::{UpdateState, Updater};
 use studio_workspace::{SavedGraph, SavedWindow, ToastKind, Workspace};
@@ -164,6 +164,7 @@ pub fn init(cx: &mut App) {
         |cx| update_is(cx, |state| matches!(state, UpdateState::Available { .. })),
         cx,
     );
+    register_cloud_sign_in(cx);
     cx.on_action(|_: &ViewReleaseNotes, cx| {
         if let Some(updater) = Updater::global(cx) {
             let url = updater.read(cx).release_notes_url();
@@ -269,6 +270,44 @@ pub fn init(cx: &mut App) {
         );
     })
     .detach();
+}
+
+/// Omnigraph Cloud's sign-in, one action for every place that offers it (the palette, the first
+/// Open dialog, the empty window): it starts the control plane's own sign-in, the one Settings
+/// shows, and is offered while [`cloud_to_sign_in`] holds. App-wide, so it runs with no graph and
+/// with one.
+fn register_cloud_sign_in(cx: &mut App) {
+    cx.on_action(|_: &SignInToOmnigraphCloud, cx| {
+        if let Some(plane) = cloud_to_sign_in(cx) {
+            plane.update(cx, |plane, cx| plane.sign_in(cx));
+        }
+    });
+    registry::when::<SignInToOmnigraphCloud>(|cx| cloud_to_sign_in(cx).is_some(), cx);
+}
+
+/// Omnigraph Cloud's control plane, when signing in to it is what the person can do: it is the
+/// plane at the `default_control_plane` address, that address is Omnigraph Cloud's own, and the
+/// plane is signed out (its sign-in offered, or one that could not start, which asking again
+/// retries). Not one signed in, even to no organization (that is the waitlist's, spec 047), one
+/// under way (its own surfaces say so and cancel it), a custom or off plane, or one whose
+/// server offers no sign-in.
+pub(crate) fn cloud_to_sign_in(cx: &App) -> Option<Entity<graph_store::ControlPlane>> {
+    use graph_store::sign_in::SignIn;
+    let registry = ConnectionRegistry::try_global(cx)?;
+    registry
+        .read(cx)
+        .control_planes
+        .iter()
+        .find(|plane| {
+            let plane = plane.read(cx);
+            plane.is_default()
+                && waitlist::is_cloud_address(&plane.route)
+                && matches!(
+                    plane.sign_in_state(),
+                    SignIn::Offered { .. } | SignIn::Unavailable(_)
+                )
+        })
+        .cloned()
 }
 
 /// Whether the updater's state is one `test` accepts.
@@ -2915,6 +2954,89 @@ mod start_tests {
         );
         assert!(
             cx.update(|window, cx| modal.read(cx).focus_handle(cx).contains_focused(window, cx))
+        );
+    }
+
+    /// Omnigraph Cloud's sign-in is offered only while it is what can be done: Cloud on at its own
+    /// address, signed out (or a sign-in that could not start, which asking again retries). Not
+    /// signed in, even to no organization; not under way; not off, not another plane; and it
+    /// starts the plane's own sign-in, the one Settings offers, with no second mechanism.
+    #[gpui::test]
+    fn cloud_sign_in_is_offered_only_while_it_is_what_can_be_done(cx: &mut TestAppContext) {
+        let (registry, _servers, _asked) = studio_with_servers(cx);
+        cx.update(register_cloud_sign_in);
+        let offered = |cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                studio_actions::registry::is_available(&SignInToOmnigraphCloud, cx)
+                    && cloud_to_sign_in(cx).is_some()
+            })
+        };
+        assert!(!offered(cx), "Cloud is off: no plane");
+        let plane = registry.update(cx, |registry, cx| {
+            registry.hold_cloud_for_tests(studio_settings::OMNIGRAPH_CLOUD, cx)
+        });
+        assert!(offered(cx), "signed out");
+        plane.update(cx, |plane, cx| plane.unavailable_for_test("no network", cx));
+        assert!(offered(cx), "a sign-in that could not start is asked again");
+        plane.update(cx, |plane, cx| plane.waiting_for_test(cx));
+        assert!(
+            !offered(cx),
+            "under way: its own surfaces say so and cancel it"
+        );
+        plane.update(cx, |plane, cx| {
+            plane.signed_in_for_test(Vec::new(), Vec::new(), cx)
+        });
+        assert!(
+            !offered(cx),
+            "signed in to no organization is the waitlist's"
+        );
+        plane.update(cx, |plane, cx| {
+            plane.signed_in_for_test(
+                vec![control_client::OrganizationSummary {
+                    organization_id: "org_1".into(),
+                    name: None,
+                }],
+                Vec::new(),
+                cx,
+            )
+        });
+        assert!(!offered(cx), "signed in");
+        // A custom plane, or Cloud's address when it is not the default, is not Cloud.
+        let custom = registry.update(cx, |registry, cx| {
+            registry.hold_cloud_for_tests("https://plane.example.test", cx)
+        });
+        assert!(
+            !offered(cx),
+            "the default plane is custom now, and Cloud is not it"
+        );
+        let _ = custom;
+    }
+
+    /// The action starts the plane's own sign-in: its state leaves "offered" at once (no browser,
+    /// no network here: the plane's fake transport answers nothing), and nothing starts when it
+    /// is not offered.
+    #[gpui::test]
+    fn the_action_starts_the_planes_own_sign_in(cx: &mut TestAppContext) {
+        let (registry, _servers, _asked) = studio_with_servers(cx);
+        cx.update(register_cloud_sign_in);
+        let (_workspace, cx) = cx.add_window_view(Workspace::new);
+        cx.dispatch_action(SignInToOmnigraphCloud);
+        let plane = registry.update(cx, |registry, cx| {
+            registry.hold_cloud_for_tests(studio_settings::OMNIGRAPH_CLOUD, cx)
+        });
+        let state = |cx: &mut gpui::VisualTestContext| {
+            plane.read_with(cx, |plane, _| {
+                matches!(
+                    plane.sign_in_state(),
+                    graph_store::sign_in::SignIn::Offered { .. }
+                )
+            })
+        };
+        assert!(state(cx));
+        cx.dispatch_action(SignInToOmnigraphCloud);
+        assert!(
+            !state(cx),
+            "the sign-in began: Settings' Cancel is the way out"
         );
     }
 

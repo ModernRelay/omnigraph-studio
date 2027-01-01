@@ -71,6 +71,25 @@ A graph row that needs a token or sign-in keeps its panel in the picker.
 Shared flows, not copies: `open_failure::run_connection_offer` (sign in, cancel, as another account) is
 used by the graph's page and the page; the registry's `keep_token`, `try_graph`, `add_graph`, `open_cluster`.
 
+### Omnigraph Cloud's sign-in
+
+One conditional action, `SignInToOmnigraphCloud`, starts the control plane's own sign-in (the
+`ControlPlane::sign_in` Settings' Sign in runs); there is no second mechanism. It is offered
+(`cloud_to_sign_in`, its registry condition) while the plane at the `default_control_plane`
+address is Omnigraph Cloud's own and is signed out, or its last sign-in could not start (asking
+again retries). Not while it is signed in (even to no organization: that is the waitlist's rule,
+spec 047, and is not conflated), under way (its own surfaces say so, and Settings' Cancel ends
+it), off, custom, or without a sign-in to offer. It is shown once in each place that leads a
+person to a graph or a command:
+
+- ⌘K: a command, in All and Commands, with a graph open or none (the action is app-wide).
+- The Open dialog Studio shows first (and the Graphs scope): a row after the graphs and before
+  Connections…, in the Graphs scope alone, since All lists the command.
+- The window with no graph, behind that dialog: "Sign in to Omnigraph Cloud" under "Open a graph".
+
+Status, Cancel and Try again are the existing surfaces: Settings › Connections and
+Settings › Omnigraph Cloud. Settings' Connections page keeps its plane row's own Sign in.
+
 ### Retired
 
 `View::Connections` and its rows (server, sign-in, cluster, note, open-by-ID, local), `GraphsAt`,
@@ -105,6 +124,9 @@ used by the graph's page and the page; the registry's `keep_token`, `try_graph`,
 | 2026-12-30 | First run | `a_first_run_leads_to_adding_and_a_recipe_is_a_disclosure` | Pass |
 | 2026-12-30 | Picker row and links open the page | `the_picker_and_links_open_settings_on_connections`, `graphs_is_one_list_of_what_is_known_and_what_is_offered` | Pass |
 | 2027-01-01 | The dialog: pasted address filled, keyboard in the field, ↵ adds and closes, errors inline with the text kept, Esc cancels | `add_connection` `enter_adds_the_server_that_answers_and_closes`, `an_error_is_said_in_the_dialog_and_escape_cancels`; `studio` `the_picker_and_links_open_settings_on_connections` | Pass |
+| 2027-01-01 | Cloud sign-in is offered only while signed out or retrying (not signed in, with or without an organization, not under way, not off or custom); the action starts the plane's own sign-in | `studio` `cloud_sign_in_is_offered_only_while_it_is_what_can_be_done`, `the_action_starts_the_planes_own_sign_in` | Pass |
+| 2027-01-01 | Once in ⌘K (All, Commands), once as the Graphs-scope row after the graphs, ↵ runs the action, nowhere when not offered | `command_palette` `cloud_sign_in_is_offered_once_where_it_belongs` | Pass |
+| 2027-01-01 | The empty window offers a graph, then Cloud sign-in, or none | `studio_workspace` `an_empty_window_offers_a_graph_and_then_cloud_sign_in` | Pass |
 | 2027-01-01 | Rows hold no form: Connect… and Open by ID… ask in a dialog; token masked, kept, cleared; Esc sends nothing; a typed ID is tried, not listed | `connection_prompt` `a_token_is_entered_masked_kept_and_cleared`, `escape_cancels_a_token_unsent`, `a_graph_id_is_tried_not_listed`; `studio` `a_row_asks_in_a_dialog_for_the_server_it_names` | Pass |
 | 2027-01-01 | No form on the page; the recipe is a disclosure, open when empty | `a_first_run_leads_to_adding_and_a_recipe_is_a_disclosure` | Pass |
 | 2027-01-01 | Rows keep a menu; the page scrolls at short heights | `every_source_is_listed_with_its_standing_and_actions`, `a_tall_page_scrolls_top_to_bottom_and_back` | Pass |

@@ -28,7 +28,7 @@ use graph_store::{
 };
 use studio_actions::palette::{OpenGraphMenu, TogglePinnedGraph};
 use studio_actions::workspace::{
-    AddConnection, OpenConnections, OpenListedGraph, UpdateListedGraph,
+    AddConnection, OpenConnections, OpenListedGraph, SignInToOmnigraphCloud, UpdateListedGraph,
 };
 use studio_ui::ds::{self, Tipped as _, space};
 use studio_workspace::graph_windows::GraphWindow;
@@ -36,7 +36,7 @@ use studio_workspace::open_failure::{self, Offer, OpenFailure, Place};
 use ui::prelude::*;
 
 use crate::matching::{Candidate, Group};
-use crate::{CommandPalette, Row};
+use crate::{CommandPalette, Mode, Row, Scope};
 
 /// What a graph of the list needs of the person before it opens: its row's mark and its panel.
 #[derive(Clone, Debug, PartialEq)]
@@ -110,6 +110,9 @@ pub(crate) enum GraphRow {
         source: String,
         pinned: bool,
     },
+    /// Sign in to Omnigraph Cloud, after the graphs, while signing in is what can be done: ↵ runs
+    /// the one action every place that offers it runs (`SignInToOmnigraphCloud`).
+    SignInToCloud,
     /// The way to Settings › Connections (spec 068): every source of graphs, with what each
     /// needs. `typed` is the text typed, when it reads as an address, which Connections puts in
     /// its field ready to look up; `attention` counts what needs the person there.
@@ -217,13 +220,14 @@ impl GraphRow {
                 Place::Cluster { .. } => IconName::Public,
                 Place::Server { .. } => IconName::Server,
             },
+            GraphRow::SignInToCloud => IconName::UserCheck,
             GraphRow::Connections { .. } => IconName::Server,
         }
     }
 
     /// Whether it is a graph, which a count of matches counts; the other is the way on.
     pub(crate) fn is_result(&self) -> bool {
-        !matches!(self, GraphRow::Connections { .. })
+        !matches!(self, GraphRow::Connections { .. } | GraphRow::SignInToCloud)
     }
 
     /// What its end says: a mark, or the way on.
@@ -242,7 +246,7 @@ impl GraphRow {
             GraphRow::Offered { pinned: true, .. } => ("Pinned".into(), false),
             GraphRow::Offered { .. } => (String::new(), false),
             GraphRow::Connections { typed: Some(_), .. } => ("Add".into(), false),
-            GraphRow::Connections { .. } => (String::new(), false),
+            GraphRow::Connections { .. } | GraphRow::SignInToCloud => (String::new(), false),
         }
     }
 }
@@ -612,6 +616,7 @@ pub(crate) fn boosted(cx: &App) -> Vec<String> {
 pub(crate) fn rows(
     text: &str,
     here: Option<&Address>,
+    offer_sign_in: bool,
     cx: &App,
 ) -> (Vec<GraphRow>, Vec<Candidate>) {
     let mut out: Vec<(GraphRow, Candidate)> = Vec::new();
@@ -621,6 +626,25 @@ pub(crate) fn rows(
     let registry = registry.read(cx);
     let typed = text.trim();
     graph_rows(registry, typed, here, cx, &mut out);
+    // After the graphs and before the way to Connections, once: in the Graphs scope alone, since
+    // the All scope lists the action itself.
+    if offer_sign_in
+        && studio_actions::registry::is_available(&SignInToOmnigraphCloud, cx)
+        && let Some(at) = out.len().checked_sub(1)
+    {
+        out.insert(
+            at,
+            (
+                GraphRow::SignInToCloud,
+                Candidate {
+                    label: "Sign in to Omnigraph Cloud".into(),
+                    key: "sign-in:cloud".into(),
+                    group: Group::Way,
+                    also: "login account".into(),
+                },
+            ),
+        );
+    }
     out.into_iter().unzip()
 }
 
@@ -1142,7 +1166,8 @@ impl CommandPalette {
             .session
             .as_ref()
             .map(|session| session.read(cx).address.clone());
-        let (rows, candidates) = rows(&text, here.as_ref(), cx);
+        let offer_sign_in = self.mode == Mode::Picker(Scope::Graphs);
+        let (rows, candidates) = rows(&text, here.as_ref(), offer_sign_in, cx);
         // The graph rows lead the fixed rows; the others keep their order after them.
         let mut kept_rows = Vec::new();
         let mut kept_candidates = Vec::new();
@@ -1211,6 +1236,7 @@ impl CommandPalette {
             GraphRow::Listed { .. } | GraphRow::Served { .. } | GraphRow::Offered { .. } => {
                 ("Open", true)
             }
+            GraphRow::SignInToCloud => ("Sign in", false),
             GraphRow::Connections { typed: Some(_), .. } => ("Add", false),
             GraphRow::Connections { .. } => ("Show", false),
         })
@@ -1236,6 +1262,11 @@ impl CommandPalette {
             }
             // The sources are Settings' page: this closes the picker and shows it, with an
             // address typed put in its field.
+            GraphRow::SignInToCloud => {
+                self.give_back_focus(window, cx);
+                cx.emit(gpui::DismissEvent);
+                window.dispatch_action(Box::new(SignInToOmnigraphCloud), cx);
+            }
             GraphRow::Connections { typed, .. } => {
                 self.give_back_focus(window, cx);
                 cx.emit(gpui::DismissEvent);
@@ -1823,6 +1854,11 @@ impl CommandPalette {
                         .into(),
                 ));
             }
+            GraphRow::SignInToCloud => lines.push(text(
+                "Signs in to Omnigraph Cloud in your browser: the graphs of its clusters are then \
+                 listed."
+                    .into(),
+            )),
             GraphRow::Connections { typed, attention } => {
                 lines.push(text(match (typed, attention) {
                     (Some(typed), _) => format!(

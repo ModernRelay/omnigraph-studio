@@ -111,7 +111,7 @@ pub fn offered(plane: &ControlPlane) -> bool {
 }
 
 /// Whether `route` is Omnigraph Cloud's own address (`OMNIGRAPH_CLOUD`), whatever its last `/`.
-fn is_cloud_address(route: &str) -> bool {
+pub fn is_cloud_address(route: &str) -> bool {
     route.trim().trim_end_matches('/') == studio_settings::OMNIGRAPH_CLOUD.trim_end_matches('/')
 }
 

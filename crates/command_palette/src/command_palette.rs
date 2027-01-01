@@ -3299,6 +3299,70 @@ mod tests {
         );
     }
 
+    /// Whether Omnigraph Cloud's sign-in is offered, for the test below: Studio's own condition
+    /// lives in the `studio` crate, which this one does not link.
+    static SIGN_IN_OFFERED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    /// Omnigraph Cloud's sign-in is one action, offered once in every place the palette lists it:
+    /// a command (in All and Commands, with a graph open), and in the Graphs scope (the first Open
+    /// dialog) as a row after the graphs and before the way to Connections, not also in All. It
+    /// is listed nowhere while it is not offered, and ↵ on its row runs the action.
+    #[gpui::test]
+    async fn cloud_sign_in_is_offered_once_where_it_belongs(cx: &mut TestAppContext) {
+        use std::sync::atomic::Ordering;
+        use studio_actions::workspace::SignInToOmnigraphCloud;
+        let ran = std::rc::Rc::new(std::cell::Cell::new(0));
+        listed_server(false, cx);
+        cx.update(|cx| {
+            let ran = ran.clone();
+            cx.on_action(move |_: &SignInToOmnigraphCloud, _| ran.set(ran.get() + 1));
+            studio_actions::registry::when::<SignInToOmnigraphCloud>(
+                |_| SIGN_IN_OFFERED.load(Ordering::SeqCst),
+                cx,
+            );
+        });
+        let count = |keys: &[String], what: &str| keys.iter().filter(|k| k.contains(what)).count();
+        for offered in [true, false] {
+            SIGN_IN_OFFERED.store(offered, Ordering::SeqCst);
+            let want = usize::from(offered);
+            // As a command, in Commands and in All, with a graph open.
+            for scope in [Scope::Commands, Scope::All] {
+                let session = session(cx);
+                let (palette, cx) = palette(scope, session, cx);
+                type_text(&palette, "sign in to omnigraph cloud", cx);
+                let keys = listed(&palette, cx);
+                assert_eq!(
+                    count(&keys, "SignInToOmnigraphCloud"),
+                    want,
+                    "{scope:?}: {keys:?}"
+                );
+                assert_eq!(count(&keys, "sign-in:cloud"), 0, "no row in {scope:?}");
+            }
+            // As a row of the Graphs scope: after the graphs, before Connections, once.
+            let session = session(cx);
+            let (palette, cx) = palette(Scope::Graphs, session, cx);
+            let keys = listed(&palette, cx);
+            assert_eq!(count(&keys, "sign-in:cloud"), want, "{keys:?}");
+            assert_eq!(count(&keys, "SignInToOmnigraphCloud"), 0);
+            if offered {
+                let at = keys.iter().position(|k| k == "sign-in:cloud").unwrap();
+                assert!(
+                    keys[..at]
+                        .iter()
+                        .all(|k| k.starts_with("graph:") || k.starts_with("offer:"))
+                );
+                assert_eq!(keys[at + 1], "show:connections");
+                type_text(&palette, "sign in to omnigraph", cx);
+                palette.update_in(cx, |palette, window, cx| {
+                    palette.run_selected(false, window, cx)
+                });
+                cx.run_until_parked();
+                assert_eq!(ran.get(), 1, "↵ runs the one action");
+            }
+        }
+    }
+
     /// Graphs lists the graphs Studio's environment server serves, which are in no list, and ↵
     /// opens one without adding it (spec 053, rule 6): a Studio started on the server's `blank`
     /// offered no way to its `schemaonly`.

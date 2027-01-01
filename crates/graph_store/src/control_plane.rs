@@ -202,6 +202,16 @@ impl ControlPlane {
         self.set_default(is_default, cx);
     }
 
+    /// Its sign-in is under way, waiting for the browser: what a view of "Signing in…" is tested
+    /// with, without a sign-in service.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn waiting_for_test(&mut self, cx: &mut Context<Self>) {
+        self.sign_in = SignIn::Waiting {
+            service: oauth_client::host_of(&self.route),
+        };
+        cx.notify();
+    }
+
     /// Its sign-in details could not be read, for `why`: what a view of "Sign-in unavailable" is
     /// tested with, without a sign-in service.
     #[cfg(any(test, feature = "test-support"))]

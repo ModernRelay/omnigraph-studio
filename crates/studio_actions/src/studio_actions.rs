@@ -438,6 +438,12 @@ pub mod workspace {
             About: person(Window).unbound(),
             /// Open Studio's settings.
             OpenSettings: person(Window),
+            /// Sign in to Omnigraph Cloud in your browser: one sign-in lists every organization you
+            /// belong to, with its clusters. Offered while Omnigraph Cloud is on and you are signed
+            /// out.
+            SignInToOmnigraphCloud: person(Outside)
+                .unbound()
+                .when("Omnigraph Cloud is off, or you are signed in to it already."),
             /// Switch the window's graph to another branch.
             SwitchBranch: person(Window),
             /// Open a new window.

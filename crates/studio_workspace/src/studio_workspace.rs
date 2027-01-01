@@ -5561,25 +5561,46 @@ impl Workspace {
                              action: Box<dyn Action>,
                              cx: &mut Context<Self>| {
             let binding = ui::KeyBinding::for_action_in(action.as_ref(), &focus, cx);
-            studio_ui::ds::button(id, label)
-                .full_width()
-                .style(ButtonStyle::Outlined)
-                .start_icon(Icon::new(icon))
-                .key_binding(binding)
-                .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
+            div().w_full().debug_selector(|| id.into()).child(
+                studio_ui::ds::button(id, label)
+                    .full_width()
+                    .style(ButtonStyle::Outlined)
+                    .start_icon(Icon::new(icon))
+                    .key_binding(binding)
+                    .on_click(move |_, window, cx| {
+                        window.dispatch_action(action.boxed_clone(), cx)
+                    }),
+            )
         };
         if self.session.is_none() {
+            // A graph first; Omnigraph Cloud's sign-in under it while it is what can be done
+            // (one action, whichever place offers it).
+            let sign_in = studio_actions::registry::is_available(
+                &studio_actions::workspace::SignInToOmnigraphCloud,
+                cx,
+            )
+            .then(|| {
+                action_button(
+                    "sign-in-cloud",
+                    "Sign in to Omnigraph Cloud",
+                    IconName::UserCheck,
+                    Box::new(studio_actions::workspace::SignInToOmnigraphCloud),
+                    cx,
+                )
+            });
             return studio_ui::ds::empty_state(IconName::Server, "No graph open")
                 .child(
-                    div()
+                    v_flex()
                         .w(px(studio_ui::ds::size::STATE_ACTIONS))
+                        .gap(px(studio_ui::ds::space::XS))
                         .child(action_button(
                             "open-graph",
                             "Open a graph",
                             IconName::FolderOpen,
                             Box::new(studio_actions::workspace::OpenGraph),
                             cx,
-                        )),
+                        ))
+                        .children(sign_in),
                 )
                 .into_any_element();
         }
@@ -6945,6 +6966,43 @@ pub fn workspace_for(window: &Window) -> Option<Entity<Workspace>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whether Omnigraph Cloud's sign-in is offered, for the test below: the condition is
+    /// Studio's, given at its start.
+    static SIGN_IN_OFFERED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    /// A window with no graph offers a graph first, and under it, while it is what can be done,
+    /// Omnigraph Cloud's sign-in: the same action every other place runs, and nothing when it is
+    /// not offered.
+    #[gpui::test]
+    fn an_empty_window_offers_a_graph_and_then_cloud_sign_in(cx: &mut gpui::TestAppContext) {
+        use std::sync::atomic::Ordering;
+        use studio_actions::workspace::SignInToOmnigraphCloud;
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            studio_settings::init_test(cx);
+            studio_actions::registry::when::<SignInToOmnigraphCloud>(
+                |_| SIGN_IN_OFFERED.load(Ordering::SeqCst),
+                cx,
+            );
+        });
+        SIGN_IN_OFFERED.store(false, Ordering::SeqCst);
+        let (workspace, cx) = cx.add_window_view(Workspace::new);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("open-graph").is_some());
+        assert!(
+            cx.debug_bounds("sign-in-cloud").is_none(),
+            "not offered, not drawn"
+        );
+        SIGN_IN_OFFERED.store(true, Ordering::SeqCst);
+        workspace.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        let open = cx.debug_bounds("open-graph").expect("a graph first");
+        let sign_in = cx.debug_bounds("sign-in-cloud").expect("then sign in");
+        assert!(sign_in.top() > open.bottom(), "graph-first order");
+        assert_eq!(sign_in.size.width, open.size.width, "one column, one width");
+    }
 
     /// The same words again, with no follow-up, join the toast already up and count, rather than
     /// stacking (two identical toasts stacked, the second hiding what came after); a toast with a
