@@ -520,10 +520,10 @@ pub mod workspace {
     entry!(AddConnection: person(Window).unbound());
 
     /// Connect to a server with a token: a dialog asks for it, and Studio keeps it in the keychain
-    /// for that address.
-    #[derive(Clone, Debug, Default, PartialEq, Deserialize, JsonSchema, Action)]
+    /// for that address. It names its server, so the palette cannot build it: a row's button runs
+    /// it.
+    #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
     #[action(namespace = studio)]
-    #[serde(default)]
     pub struct ConnectWithToken {
         /// The server's address, as Settings › Connections lists it.
         pub server: String,
@@ -531,9 +531,8 @@ pub mod workspace {
     entry!(ConnectWithToken: person(Window).unbound());
 
     /// Open a graph by its ID on a server that lists none to you: a dialog asks for the ID.
-    #[derive(Clone, Debug, Default, PartialEq, Deserialize, JsonSchema, Action)]
+    #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
     #[action(namespace = studio)]
-    #[serde(default)]
     pub struct OpenGraphById {
         /// The server's address, as Settings › Connections lists it.
         pub server: String,

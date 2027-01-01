@@ -1466,7 +1466,17 @@ impl CommandPalette {
             window,
             |this, _, _: &gpui::DismissEvent, window, cx| {
                 this.graph_menu = None;
-                window.focus(&this.query.focus_handle(cx), cx);
+                // Rename… from the menu asked for the name field, and the menu's closing
+                // gives the keyboard back to where it came from: the name, while one is asked.
+                let naming = this
+                    .graphs
+                    .as_ref()
+                    .is_some_and(|state| state.naming.is_some());
+                let focus = match (&this.graphs, naming) {
+                    (Some(state), true) => state.label.focus_handle(cx),
+                    _ => this.query.focus_handle(cx),
+                };
+                window.focus(&focus, cx);
                 cx.notify();
             },
         );
@@ -1527,7 +1537,7 @@ impl CommandPalette {
         );
         if let Some(state) = self.graphs.as_mut() {
             state.said = Some((
-                format!("Hid {name}. Show it again in Settings › Connection.").into(),
+                format!("Hid {name}. Show it again in Settings › Connections.").into(),
                 false,
             ));
         }
@@ -1728,6 +1738,34 @@ impl CommandPalette {
         }
     }
 
+    /// The panel's part that names the graph at `address`: its line, and the name field with Save
+    /// (↵ in the field saves). A graph of the list and one a source only offers are named alike.
+    fn name_parts(
+        &self,
+        address: &Address,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+        lines: &mut Vec<AnyElement>,
+        rows: &mut Vec<AnyElement>,
+    ) {
+        let Some(state) = self.graphs.as_ref() else {
+            return;
+        };
+        lines
+            .push(ds::text::meta(format!("A name for {} here.", address.graph)).into_any_element());
+        rows.push(
+            div()
+                .debug_selector(|| "graph-name-field".into())
+                .child(ds::field_row(
+                    ds::field_frame(false, cx).child(ds::field_input(state.label.clone())),
+                    [ds::button("graph-name-save", "Save")
+                        .style(ButtonStyle::Filled)
+                        .on_click(cx.listener(|this, _, window, cx| this.save_name(window, cx)))],
+                ))
+                .into_any_element(),
+        );
+    }
+
     /// The chosen row's panel, under the list: what fixes a graph that needs the person, or its
     /// name and removal; what an offer, a cluster or an address does.
     pub(crate) fn render_graph_panel(
@@ -1774,18 +1812,7 @@ impl CommandPalette {
                 let held =
                     format!("Close {name} in its window first: its tabs are saved by address");
                 if state.naming.as_ref() == Some(address) {
-                    lines.push(text(format!("A name for {} here.", address.graph)));
-                    rows.push(
-                        ds::field_row(
-                            ds::field_frame(false, cx).child(ds::field_input(state.label.clone())),
-                            [
-                                button("graph-name-save", "Save", ButtonStyle::Filled).on_click(
-                                    cx.listener(|this, _, window, cx| this.save_name(window, cx)),
-                                ),
-                            ],
-                        )
-                        .into_any_element(),
-                    );
+                    self.name_parts(address, window, cx, &mut lines, &mut rows);
                 } else {
                     match need {
                         Some(Need::Failure(failure)) => {
@@ -1839,6 +1866,10 @@ impl CommandPalette {
                         None => lines.push(text(origin.to_string())),
                     }
                 }
+            }
+            // The name asked for, as for a graph of the list: the name is Studio's own.
+            GraphRow::Offered { entry, .. } if state.naming.as_ref() == Some(&entry.address) => {
+                self.name_parts(&entry.address, window, cx, &mut lines, &mut rows);
             }
             GraphRow::Offered { source, .. } => {
                 status = Some(source.clone().into());

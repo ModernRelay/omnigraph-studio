@@ -287,7 +287,7 @@ fn register_cloud_sign_in(cx: &mut App) {
 
 /// Omnigraph Cloud's control plane, when signing in to it is what the person can do: it is the
 /// plane at the `default_control_plane` address, that address is Omnigraph Cloud's own, and the
-/// plane is signed out (its sign-in offered, or one that could not start, which asking again
+/// plane has read what the keychain kept and is signed out (its sign-in offered, or one that could not start, which asking again
 /// retries). Not one signed in, even to no organization (that is the waitlist's, spec 047), one
 /// under way (its own surfaces say so and cancel it), a custom or off plane, or one whose
 /// server offers no sign-in.
@@ -302,6 +302,9 @@ pub(crate) fn cloud_to_sign_in(cx: &App) -> Option<Entity<graph_store::ControlPl
             let plane = plane.read(cx);
             plane.is_default()
                 && waitlist::is_cloud_address(&plane.route)
+                // A sign-in the keychain kept is still being read at launch, and the plane is
+                // "offered" until it is: asking now would drop it for a new sign-in.
+                && plane.kept_read()
                 && matches!(
                     plane.sign_in_state(),
                     SignIn::Offered { .. } | SignIn::Unavailable(_)
@@ -1242,7 +1245,7 @@ fn link_cluster(
     let detail = match answer {
         None => {
             return Err(format!(
-                "Sign in to {plane_name} under “Open a graph”, then open the link again."
+                "Sign in to {plane_name} in Settings › Connections, then open the link again."
             ));
         }
         Some(Err(
@@ -2413,10 +2416,9 @@ mod start_tests {
         let unsigned = cx.update(|cx| {
             link_cluster(&address, &cluster_identity("01I"), &plane, "Acme", None, cx)
         });
-        assert!(
-            unsigned
-                .unwrap_err()
-                .starts_with("Sign in to Omnigraph Cloud")
+        assert_eq!(
+            unsigned.unwrap_err(),
+            "Sign in to Omnigraph Cloud in Settings › Connections, then open the link again."
         );
     }
 
@@ -2975,6 +2977,10 @@ mod start_tests {
         let plane = registry.update(cx, |registry, cx| {
             registry.hold_cloud_for_tests(studio_settings::OMNIGRAPH_CLOUD, cx)
         });
+        // At launch a plane is "offered" until the keychain's read of a kept sign-in is over:
+        // asking then would drop the kept one for a new sign-in.
+        assert!(!offered(cx), "the kept sign-in is still being read");
+        cx.run_until_parked();
         assert!(offered(cx), "signed out");
         plane.update(cx, |plane, cx| plane.unavailable_for_test("no network", cx));
         assert!(offered(cx), "a sign-in that could not start is asked again");
@@ -3012,6 +3018,25 @@ mod start_tests {
         let _ = custom;
     }
 
+    /// The two actions that name a server cannot be built without one, so the palette, which
+    /// builds what it lists from an empty object, offers neither; a row's button builds them.
+    #[gpui::test]
+    fn actions_that_need_a_server_are_not_offered_by_the_palette(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            for name in ["studio::ConnectWithToken", "studio::OpenGraphById"] {
+                assert!(
+                    cx.build_action(name, None).is_err(),
+                    "{name} built with no server"
+                );
+                assert!(
+                    cx.build_action(name, Some(serde_json::json!({"server": "https://a.test"})))
+                        .is_ok(),
+                    "{name} builds with one"
+                );
+            }
+        });
+    }
+
     /// The action starts the plane's own sign-in: its state leaves "offered" at once (no browser,
     /// no network here: the plane's fake transport answers nothing), and nothing starts when it
     /// is not offered.
@@ -3024,6 +3049,8 @@ mod start_tests {
         let plane = registry.update(cx, |registry, cx| {
             registry.hold_cloud_for_tests(studio_settings::OMNIGRAPH_CLOUD, cx)
         });
+        // Once the launch's read of what the keychain kept is over.
+        cx.run_until_parked();
         let state = |cx: &mut gpui::VisualTestContext| {
             plane.read_with(cx, |plane, _| {
                 matches!(

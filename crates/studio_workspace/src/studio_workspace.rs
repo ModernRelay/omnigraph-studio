@@ -480,6 +480,11 @@ pub struct Workspace {
     _quit_subscription: Subscription,
     _activation_subscription: Subscription,
     _registry_subscription: Option<Subscription>,
+    /// The control planes the window follows, so what it offers about one (Omnigraph Cloud's
+    /// sign-in, in the empty window) is drawn again when the plane changes: its kept sign-in read
+    /// at launch, a sign-in begun or ended.
+    watched_planes: HashSet<EntityId>,
+    _plane_subscriptions: Vec<Subscription>,
     /// Each open graph's session, shown or parked: a write's outcome is toasted whichever
     /// graph is shown when it lands.
     _graph_subscriptions: HashMap<EntityId, Subscription>,
@@ -712,7 +717,8 @@ impl Workspace {
         let registry = ConnectionRegistry::try_global(cx);
         let registry_subscription = registry.as_ref().map(|registry| {
             cx.observe(registry, |this, registry, cx| {
-                this.show_server_notices(&registry, cx)
+                this.show_server_notices(&registry, cx);
+                this.follow_planes(&registry, cx);
             })
         });
         // The window's graphs ask after their branch heads at once when it becomes active and a
@@ -807,6 +813,8 @@ impl Workspace {
             }),
             _activation_subscription: activation_subscription,
             _registry_subscription: registry_subscription,
+            watched_planes: HashSet::new(),
+            _plane_subscriptions: Vec::new(),
             _graph_subscriptions: HashMap::new(),
             _attention_sources: HashMap::new(),
             outcomes_toasted: HashMap::new(),
@@ -814,6 +822,7 @@ impl Workspace {
         };
         if let Some(registry) = registry {
             this.show_server_notices(&registry, cx);
+            this.follow_planes(&registry, cx);
         }
         this.watch_performance(cx);
         // The inspector is in its dock from the start, as the sidebar's panels are: a new
@@ -3072,6 +3081,17 @@ impl Workspace {
                 Box::new(studio_actions::workspace::OpenSettings),
                 cx,
             );
+        }
+    }
+
+    /// Follows each control plane the registry holds, once, drawing the window again when one
+    /// changes.
+    fn follow_planes(&mut self, registry: &Entity<ConnectionRegistry>, cx: &mut Context<Self>) {
+        for plane in registry.read(cx).control_planes.clone() {
+            if self.watched_planes.insert(plane.entity_id()) {
+                self._plane_subscriptions
+                    .push(cx.observe(&plane, |_, _, cx| cx.notify()));
+            }
         }
     }
 
@@ -7002,6 +7022,51 @@ mod tests {
         let sign_in = cx.debug_bounds("sign-in-cloud").expect("then sign in");
         assert!(sign_in.top() > open.bottom(), "graph-first order");
         assert_eq!(sign_in.size.width, open.size.width, "one column, one width");
+    }
+
+    /// The empty window draws again when a control plane it offers something about changes, with
+    /// no hand to notify it: Omnigraph Cloud's sign-in is offered once the keychain's read of a
+    /// kept sign-in is over, and the window shows it then.
+    #[gpui::test]
+    fn the_empty_window_follows_a_plane_after_its_kept_read(cx: &mut gpui::TestAppContext) {
+        use studio_actions::workspace::SignInToOmnigraphCloud;
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            studio_settings::init_test(cx);
+        });
+        let (registry, _asked) = cx.update(ConnectionRegistry::init_for_tests);
+        // Studio's condition in miniature: a plane that has read what the keychain kept.
+        cx.update(|cx| {
+            studio_actions::registry::when::<SignInToOmnigraphCloud>(
+                |cx| {
+                    ConnectionRegistry::try_global(cx).is_some_and(|registry| {
+                        registry
+                            .read(cx)
+                            .control_planes
+                            .iter()
+                            .any(|plane| plane.read(cx).kept_read())
+                    })
+                },
+                cx,
+            )
+        });
+        let (workspace, cx) = cx.add_window_view(Workspace::new);
+        assert!(cx.debug_bounds("open-graph").is_some());
+        assert!(cx.debug_bounds("sign-in-cloud").is_none(), "no plane yet");
+        // The plane arrives after the window, its kept sign-in read still to come.
+        registry.update(cx, |registry, cx| {
+            registry.hold_cloud_for_tests("https://plane.test", cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            workspace.read_with(cx, |workspace, _| workspace.watched_planes.len()),
+            1,
+            "the window follows the plane, so a change to it draws the window again"
+        );
+        assert!(
+            cx.debug_bounds("sign-in-cloud").is_some(),
+            "drawn once the read is over, by nothing but the plane"
+        );
     }
 
     /// The same words again, with no follow-up, join the toast already up and count, rather than

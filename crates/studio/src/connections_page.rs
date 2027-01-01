@@ -872,7 +872,26 @@ impl ConnectionsPage {
                 let mut inner = Block::new(key.clone(), IconName::Server, cluster.name.clone());
                 inner.origin = format!("{organization_name} · {}", shown.meta);
                 match &connection {
-                    Some(connection) => self.connection_parts(&key, connection, &mut inner, cx),
+                    Some(connection) => {
+                        self.connection_parts(&key, connection, &mut inner, cx);
+                        // A cluster connection the registry made at start and nothing has asked
+                        // yet: it says so, and the row offers to ask, as for one not made.
+                        if connection.read(cx).state == ConnectionState::Idle {
+                            let target = connection.clone();
+                            inner.actions.push(tagged(
+                                format!("show-{key}"),
+                                ds::button(
+                                    SharedString::from(format!("show-{key}")),
+                                    "Show graphs",
+                                )
+                                .style(ButtonStyle::Outlined)
+                                .tip(ds::tooltip("Connect to the cluster and list its graphs"))
+                                .on_click(move |_, _, cx| {
+                                    target.update(cx, |c, cx| c.connect_if_idle(cx))
+                                }),
+                            ));
+                        }
+                    }
                     None if cluster.data_endpoint.is_some() => {
                         inner.standing = Some(Standing {
                             label: "Not connected".into(),
@@ -1840,5 +1859,63 @@ mod tests {
             let field = cx.debug_bounds("source-filter").unwrap();
             assert!(field.size.width >= px(ds::size::SEARCH_MIN.min(width - 48.)));
         }
+    }
+
+    /// A cluster connection the registry made at start, which nothing has asked yet, says "Not
+    /// connected" and offers Show graphs, as a cluster with no connection does; the button
+    /// connects it.
+    #[gpui::test]
+    fn an_idle_cluster_connection_offers_show_graphs(cx: &mut TestAppContext) {
+        let (registry, _world) = world(OperatorFile::default(), cx);
+        let plane = registry.update(cx, |registry, cx| {
+            registry.hold_cloud_for_tests("https://plane.test", cx)
+        });
+        let meta = json!({"provenance": "service_db", "assurance": "observed", "stale": false,
+                          "observed_at": "2026-11-05T00:00:00Z"});
+        let cluster_json = json!({
+            "cluster_id": "01A", "name": "alpha", "incarnation": "01I",
+            "canonical_root": "s3://b/c",
+            "binding": {"mode": "github", "repository": "a/g", "ref": "main"},
+            "state": "ready", "cell": {"namespace": "ns", "cluster": "cell"},
+            "created_by": "u", "created_at": "2026-11-01T00:00:00Z",
+            "data_endpoint": "https://ok.test", "mcp_url": "https://ok.test/mcp",
+        });
+        let listed: control_client::Envelope<control_client::ClusterList> = serde_json::from_value(
+            json!({"data": {"clusters": [cluster_json.clone()]}, "meta": meta}),
+        )
+        .unwrap();
+        plane.update(cx, |plane, cx| {
+            plane.signed_in_for_test(
+                vec![control_client::OrganizationSummary {
+                    organization_id: "org_1".into(),
+                    name: Some("Acme".into()),
+                }],
+                vec![("org_1".into(), Listing::Listed(listed))],
+                cx,
+            )
+        });
+        // The registry's connection for the cluster, made and not asked.
+        let view: control_client::ClusterView = serde_json::from_value(cluster_json).unwrap();
+        let connection = registry.update(cx, |registry, cx| {
+            registry.open_cluster(&plane, "org_1", &view, cx)
+        });
+        let connection = connection.expect("a connection for a cluster with an endpoint");
+        let (_page, cx) = page(900., cx);
+        let key = "cluster:https://plane.test/org_1/01A";
+        assert_eq!(
+            connection.read_with(cx, |c, _| c.state.clone()),
+            ConnectionState::Idle,
+            "nothing has asked it"
+        );
+        assert!(
+            drawn(&format!("show-{key}"), cx),
+            "the row offers Show graphs"
+        );
+        click(&format!("show-{key}"), cx);
+        assert_ne!(
+            connection.read_with(cx, |c, _| c.state.clone()),
+            ConnectionState::Idle,
+            "the button asked it"
+        );
     }
 }

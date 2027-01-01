@@ -3602,6 +3602,109 @@ mod tests {
         cx.run_until_parked();
     }
 
+    /// Rename… from a graph's menu, by the keyboard alone, on the row at `at`: the menu opens
+    /// with Shift-F10 (as the keymap has it), ↓ ↓ chooses Rename… and ↵ takes it. Then the name
+    /// field is drawn with the keyboard in it, typing goes there and not to the search, and ↵ in
+    /// it saves. Returns the name typed.
+    fn rename_by_keyboard(
+        palette: &Entity<CommandPalette>,
+        at: usize,
+        name: &str,
+        cx: &mut VisualTestContext,
+    ) {
+        cx.update(|_, cx| {
+            cx.bind_keys([
+                gpui::KeyBinding::new("enter", menu::Confirm, None),
+                gpui::KeyBinding::new("down", menu::SelectNext, None),
+                gpui::KeyBinding::new("escape", menu::Cancel, None),
+                gpui::KeyBinding::new("shift-f10", OpenGraphMenu, Some("CommandPalette > Editor")),
+            ])
+        });
+        palette.update_in(cx, |palette, window, cx| {
+            palette.select(at, cx);
+            window.focus(&palette.query.focus_handle(cx), cx);
+        });
+        cx.simulate_keystrokes("shift-f10");
+        cx.run_until_parked();
+        assert!(
+            palette.read_with(cx, |palette, _| palette.graph_menu.is_some()),
+            "the menu opened from the keyboard"
+        );
+        cx.simulate_keystrokes("down down enter");
+        cx.run_until_parked();
+        assert!(
+            palette.read_with(cx, |palette, _| palette.graph_menu.is_none()),
+            "the menu closed"
+        );
+        // The name field is drawn, and has the keyboard: the menu's closing did not take it.
+        assert!(
+            cx.debug_bounds("graph-name-field").is_some(),
+            "the name field is drawn"
+        );
+        let focused = cx.update(|window, cx| {
+            palette
+                .read(cx)
+                .graphs
+                .as_ref()
+                .is_some_and(|state| state.label.focus_handle(cx).is_focused(window))
+        });
+        assert!(focused, "the keyboard is in the name field");
+        cx.simulate_input(name);
+        assert_eq!(
+            palette.read_with(cx, |palette, cx| palette.query.read(cx).text(cx)),
+            "",
+            "typing did not go to the search"
+        );
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+    }
+
+    /// Rename… from the menu on a graph of the list: by the keyboard alone, the field is drawn,
+    /// focused, takes the typing and ↵ saves the name (and does not open the graph).
+    #[gpui::test]
+    async fn rename_of_a_listed_graph_works_from_the_keyboard(cx: &mut TestAppContext) {
+        listed_server(false, cx);
+        let session = session(cx);
+        let (palette, cx) = palette(Scope::Graphs, session, cx);
+        let knowledge =
+            graph_store::graph_list::Address::server("https://server.test", "knowledge").unwrap();
+        let at = graph_keys(&palette, cx)
+            .iter()
+            .position(|key| key.starts_with("graph:"))
+            .unwrap();
+        rename_by_keyboard(&palette, at, "Main knowledge", cx);
+        let label = cx.update(|_, cx| {
+            ConnectionRegistry::global(cx)
+                .read(cx)
+                .entry(&knowledge)
+                .and_then(|entry| entry.label.clone())
+        });
+        assert_eq!(label.as_deref(), Some("Main knowledge"));
+    }
+
+    /// The same for a graph a source only offers: the panel draws the field too, and the name
+    /// keeps the graph in the list.
+    #[gpui::test]
+    async fn rename_of_an_offered_graph_works_from_the_keyboard(cx: &mut TestAppContext) {
+        listed_server(false, cx);
+        let session = session(cx);
+        let (palette, cx) = palette(Scope::Graphs, session, cx);
+        let notes =
+            graph_store::graph_list::Address::server("https://server.test", "notes").unwrap();
+        let at = graph_keys(&palette, cx)
+            .iter()
+            .position(|key| key.starts_with("offer:"))
+            .unwrap();
+        rename_by_keyboard(&palette, at, "Field notes", cx);
+        let label = cx.update(|_, cx| {
+            ConnectionRegistry::global(cx)
+                .read(cx)
+                .entry(&notes)
+                .and_then(|entry| entry.label.clone())
+        });
+        assert_eq!(label.as_deref(), Some("Field notes"));
+    }
+
     /// Hide, from the menu, leaves a graph out of the list, whichever source offers it, and
     /// changes nothing else: the list, the pins and the recents hold what they held. It is shown
     /// again by its key.
@@ -3692,7 +3795,7 @@ mod tests {
             palette.graphs.as_ref().and_then(|state| state.said.clone())
         });
         assert!(
-            said.is_some_and(|(words, error)| !error && words.contains("Settings › Connection")),
+            said.is_some_and(|(words, error)| !error && words.ends_with("Settings › Connections.")),
             "it says where to show it again"
         );
     }

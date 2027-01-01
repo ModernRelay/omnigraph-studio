@@ -274,6 +274,9 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A tab scoped to one graph lists only that graph's sections: Connections is in the
+        // first, so it is the whole tab's that is shown.
+        self.set_scope(Scope::All, window, cx);
         self.section = Some(CONNECTION);
         self.search
             .update(cx, |search, cx| search.set_text("", window, cx));
@@ -1781,5 +1784,42 @@ mod tests {
             let back = cx.debug_bounds("add-connection").expect("drawn").top();
             assert_eq!(back, start, "{width}x{height}: back at the top");
         }
+    }
+
+    /// Connections, asked for while the tab is scoped to the open graph (whose sections lack
+    /// it), shows the whole tab's Connections page, not the first section the scope has.
+    #[gpui::test]
+    fn connections_is_shown_from_a_tab_scoped_to_a_graph(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            editor::init(cx);
+            studio_settings::init_test(cx);
+            graph_store::ConnectionRegistry::init_for_tests(cx);
+        });
+        let graph = Some(("server:https://a.test/g".to_owned(), "g".to_owned()));
+        let (view, cx): (_, &mut VisualTestContext) =
+            cx.add_window_view(move |window, cx| SettingsView::new(graph, crate::tell, window, cx));
+        cx.simulate_resize(gpui::size(px(1000.), px(700.)));
+        view.update_in(cx, |view, window, cx| {
+            view.set_scope(Scope::Graph("server:https://a.test/g".into()), window, cx)
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("add-connection").is_none(),
+            "not there in the graph's scope"
+        );
+        view.update_in(cx, |view, window, cx| {
+            view.show_connections(None, window, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(view.read_with(cx, |view, _| view.scope.clone()), Scope::All);
+        assert_eq!(
+            view.read_with(cx, |view, _| view.section()),
+            Some(CONNECTION)
+        );
+        assert!(
+            cx.debug_bounds("add-connection").is_some(),
+            "the Connections page is drawn"
+        );
     }
 }

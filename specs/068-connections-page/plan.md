@@ -77,7 +77,8 @@ One conditional action, `SignInToOmnigraphCloud`, starts the control plane's own
 `ControlPlane::sign_in` Settings' Sign in runs); there is no second mechanism. It is offered
 (`cloud_to_sign_in`, its registry condition) while the plane at the `default_control_plane`
 address is Omnigraph Cloud's own and is signed out, or its last sign-in could not start (asking
-again retries). Not while it is signed in (even to no organization: that is the waitlist's rule,
+again retries) and has read what the keychain kept at launch (until it has, a kept sign-in would be
+dropped for a new one, and the plane's change draws the windows that offer it again). Not while it is signed in (even to no organization: that is the waitlist's rule,
 spec 047, and is not conflated), under way (its own surfaces say so, and Settings' Cancel ends
 it), off, custom, or without a sign-in to offer. It is shown once in each place that leads a
 person to a graph or a command:
@@ -89,6 +90,19 @@ person to a graph or a command:
 
 Status, Cancel and Try again are the existing surfaces: Settings › Connections and
 Settings › Omnigraph Cloud. Settings' Connections page keeps its plane row's own Sign in.
+
+### Review follow-ups
+
+- Rename… from a graph's menu keeps the keyboard in the name field (the menu's closing gives it
+  back to the name while one is asked), and a graph a source only offers is named through the same
+  panel part as a listed one; tested by keyboard alone (Shift-F10, ↓ ↓ ↵, typing, ↵).
+- Connections, asked for from a tab scoped to one graph, shows the whole tab's page (the scope
+  goes back to all graphs first).
+- A window follows each control plane the registry holds, and a plane with nothing kept draws
+  its observers once its read is over; the empty window's Cloud sign-in appears then.
+- `ConnectWithToken` and `OpenGraphById` name their server and have no default, so the palette
+  cannot build them; a row's button does. A cluster connection the registry made and nothing
+  has asked offers Show graphs.
 
 ### Retired
 
@@ -127,6 +141,8 @@ Settings › Omnigraph Cloud. Settings' Connections page keeps its plane row's o
 | 2027-01-01 | Cloud sign-in is offered only while signed out or retrying (not signed in, with or without an organization, not under way, not off or custom); the action starts the plane's own sign-in | `studio` `cloud_sign_in_is_offered_only_while_it_is_what_can_be_done`, `the_action_starts_the_planes_own_sign_in` | Pass |
 | 2027-01-01 | Once in ⌘K (All, Commands), once as the Graphs-scope row after the graphs, ↵ runs the action, nowhere when not offered | `command_palette` `cloud_sign_in_is_offered_once_where_it_belongs` | Pass |
 | 2027-01-01 | The empty window offers a graph, then Cloud sign-in, or none | `studio_workspace` `an_empty_window_offers_a_graph_and_then_cloud_sign_in` | Pass |
+| 2027-01-01 | Rename… from the menu, by keyboard alone, for a listed and an offered graph: field drawn, focused, typing and ↵ save | `command_palette` `rename_of_a_listed_graph_works_from_the_keyboard`, `rename_of_an_offered_graph_works_from_the_keyboard` (red before: the keyboard stayed in the search; no field for an offered graph) | Pass |
+| 2027-01-01 | Connections from a graph-scoped tab; an idle cluster offers Show graphs; kept read before Cloud sign-in; the empty window follows a plane; palette builds no server action | `settings_view` `connections_is_shown_from_a_tab_scoped_to_a_graph`; `connections_page` `an_idle_cluster_connection_offers_show_graphs`; `studio` `cloud_sign_in_is_offered_only_while_it_is_what_can_be_done`, `actions_that_need_a_server_are_not_offered_by_the_palette`; `studio_workspace` `the_empty_window_follows_a_plane_after_its_kept_read` | Pass |
 | 2027-01-01 | Rows hold no form: Connect… and Open by ID… ask in a dialog; token masked, kept, cleared; Esc sends nothing; a typed ID is tried, not listed | `connection_prompt` `a_token_is_entered_masked_kept_and_cleared`, `escape_cancels_a_token_unsent`, `a_graph_id_is_tried_not_listed`; `studio` `a_row_asks_in_a_dialog_for_the_server_it_names` | Pass |
 | 2027-01-01 | No form on the page; the recipe is a disclosure, open when empty | `a_first_run_leads_to_adding_and_a_recipe_is_a_disclosure` | Pass |
 | 2027-01-01 | Rows keep a menu; the page scrolls at short heights | `every_source_is_listed_with_its_standing_and_actions`, `a_tall_page_scrolls_top_to_bottom_and_back` | Pass |

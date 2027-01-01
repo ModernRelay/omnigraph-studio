@@ -365,6 +365,9 @@ impl ControlPlane {
             this.update(cx, |this, cx| {
                 this.kept_was_read();
                 let Some((subject, refresh, found)) = kept else {
+                    // Nothing kept: the plane stays signed out, and what waited on the read (a
+                    // sign-in offered only once it is over) is drawn again.
+                    cx.notify();
                     return;
                 };
                 this.signing_in = None;
