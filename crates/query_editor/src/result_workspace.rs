@@ -340,7 +340,7 @@ impl Failure {
         let diagnostic = match error {
             ReadError::Refused(summary) => summary
                 .diagnostic
-                .as_ref()
+                .as_deref()
                 .and_then(|d| server_diagnostic(d, sent, map)),
             _ => None,
         };

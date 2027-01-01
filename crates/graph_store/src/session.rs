@@ -793,6 +793,15 @@ pub struct LastChange {
     pub at: i64,
 }
 
+/// Recovery belongs to one token serial, including a quiet renewal that keeps
+/// the credential. A delayed refusal cannot restart recovery for that serial.
+#[derive(Clone, Copy)]
+enum ReadRecovery {
+    Idle,
+    Refused(u64),
+    Reloaded(u64),
+}
+
 pub struct GraphSession {
     pub connection: Entity<Connection>,
     pub graph_id: String,
@@ -1021,10 +1030,7 @@ pub struct GraphSession {
     /// A new token came while the graph was parked: its counts, catalog and branch list are
     /// read under it when shown again ([`Self::read_again_for_credential`]).
     credential_owed: bool,
-    /// A read was answered 401 under the token held, which nothing reads again unless the token
-    /// changes: the connection ready again with that token reads it
-    /// ([`Self::connection_state_changed`]).
-    read_refused: bool,
+    read_recovery: ReadRecovery,
     /// Whether the connection was ready when last heard from.
     connection_ready: bool,
     /// What the credential may do was forgotten while parked: it is read when shown again.
@@ -1177,7 +1183,7 @@ impl GraphSession {
             recheck_owed: false,
             names_owed: false,
             credential_owed: false,
-            read_refused: false,
+            read_recovery: ReadRecovery::Idle,
             connection_ready: false,
             access_owed: false,
             _connection_watch: None,
@@ -1296,7 +1302,6 @@ impl GraphSession {
         let credential = client.credential_changes();
         if credential != self.credential {
             self.credential = credential;
-            self.read_refused = false;
             self.forget_reads();
             self.read_again_for_credential(cx);
         }
@@ -1378,6 +1383,8 @@ impl GraphSession {
     /// lets go of the old token's answers and the reads still out under it, and reads under the
     /// new one when shown again.
     fn read_again_for_credential(&mut self, cx: &mut Context<Self>) {
+        self.read_recovery =
+            ReadRecovery::Reloaded(self.connection.read(cx).client().token_serial());
         // Nothing was read yet: the first show reads it all under the token it then has.
         if !self.opened {
             return;
@@ -1483,9 +1490,22 @@ impl GraphSession {
                     .update(cx, |connection, cx| connection.read_failed(cx));
             }
             Err(ReadError::Refused(error)) if error.status == 401 => {
-                self.read_refused = true;
+                let client = self.connection.read(cx).client();
+                let serial = client.token_serial();
+                if error.token_serial != client.current_token_serial() {
+                    // Renewal won the race. Reload session and view reads once for
+                    // the replacement, even when several late responses arrive.
+                    if client.holds_token()
+                        && client.credential_changes() == self.credential
+                        && !matches!(self.read_recovery, ReadRecovery::Refused(at) | ReadRecovery::Reloaded(at) if at == serial)
+                    {
+                        self.read_again_for_credential(cx);
+                    }
+                    return;
+                }
+                self.read_recovery = ReadRecovery::Refused(serial);
                 if error.unauthorized == Some(Unauthorized::TokenRefused) {
-                    self.token_refused(cx);
+                    self.token_refused(error.token_serial, cx);
                 }
             }
             _ => {
@@ -3035,9 +3055,9 @@ impl GraphSession {
     /// connection asks its source again, once for the token held
     /// ([`Connection::request_refused`]). A 401 that refused no token (one that never arrived, as
     /// a proxy drops it) is not told here: the next token would fare no better.
-    pub fn token_refused(&mut self, cx: &mut Context<Self>) {
+    fn token_refused(&mut self, serial: Option<u64>, cx: &mut Context<Self>) {
         self.connection
-            .update(cx, |connection, cx| connection.request_refused(cx));
+            .update(cx, |connection, cx| connection.request_refused(serial, cx));
     }
 
     /// The connection's state moved. Ready again with the token a read was refused under (one
@@ -3050,13 +3070,23 @@ impl GraphSession {
     fn connection_state_changed(&mut self, cx: &mut Context<Self>) {
         let ready = self.connection.read(cx).state == ConnectionState::Ready;
         let was_ready = std::mem::replace(&mut self.connection_ready, ready);
-        if !ready || was_ready {
+        if !ready {
             return;
         }
-        if self.read_refused && self.client(cx).credential_changes() == self.credential {
-            self.read_refused = false;
+        // Refusal won the race. A quiet renewal can keep the connection ready
+        // throughout, so a change of serial also releases the waiting reads.
+        let client = self.connection.read(cx).client();
+        if let ReadRecovery::Refused(at) = self.read_recovery
+            && (!was_ready || at != client.token_serial())
+            && client.credential_changes() == self.credential
+        {
             self.read_again_for_credential(cx);
-        } else if self.unavailable.is_some() {
+            return;
+        }
+        if was_ready {
+            return;
+        }
+        if self.unavailable.is_some() {
             if self.opened {
                 self.recheck_after = RECHECK_FIRST;
                 self._recheck = None;
@@ -5190,9 +5220,8 @@ impl GraphSession {
                 // not sent again.
                 if let WriteOutcome::Refused(error) = &outcome
                     && error.unauthorized == Some(Unauthorized::TokenRefused)
-                    && !error.token_replaced
                 {
-                    this.token_refused(cx);
+                    this.token_refused(error.token_serial, cx);
                 }
                 let log = log(this, &outcome, cx);
                 this.finish_write(log, kind, parent, cx);
@@ -9687,12 +9716,55 @@ mod tests {
         assert_eq!(asked(), 3, "the lapsed token asked about again");
         assert!(carried("t3"));
 
+        let reloads = Rc::new(std::cell::Cell::new(0));
+        let seen = reloads.clone();
+        let _events = cx.update(|cx| {
+            cx.subscribe(&session, move |_, event: &SessionEvent, _| {
+                if matches!(event, SessionEvent::CredentialChanged) {
+                    seen.set(seen.get() + 1);
+                }
+            })
+        });
+        *accepted.lock().unwrap() = "t4";
+        let client = session.update(cx, |session, cx| session.client(cx));
+        let late = client.branches("knowledge").await;
+        assert!(matches!(&late, Err(ReadError::Refused(error)) if error.status == 401));
+        client.renew_token("t4".into(), None);
+        // Deliver the same stale answer through two view reads. Both share one recovery.
+        let reads: Vec<_> = (0..2)
+            .map(|_| {
+                let result = late.clone();
+                session.update(cx, |session, cx| {
+                    session.counted_read("branches", async move { result }, cx)
+                })
+            })
+            .collect();
+        cx.run_until_parked();
+        drop(reads);
+        assert_eq!(asked(), 3, "a late read refusal leaves the renewal alone");
+        assert_eq!(reloads.get(), 1);
+        assert!(carried("t4"));
+        session.read_with(cx, |session, _| {
+            assert!(matches!(session.branches, Loadable::Loaded(_)));
+        });
+
         // A token that never arrives, as a proxy drops it: the 401 refused no token, and the
         // source is asked nothing, as the next would fare no better.
         *accepted.lock().unwrap() = DROPPED;
         session.update(cx, |session, cx| session.reload(cx));
         cx.run_until_parked();
         assert_eq!(asked(), 3, "a token that never arrived asks nothing");
+
+        // The reverse ordering: a refusal stands when a quiet renewal arrives.
+        *accepted.lock().unwrap() = "t5";
+        connection.update(cx, |connection, cx| {
+            connection.client().renew_token("t5".into(), None);
+            cx.emit(ConnectionEvent::StateChanged);
+        });
+        cx.run_until_parked();
+        assert_eq!(asked(), 3);
+        assert_eq!(reloads.get(), 2);
+        assert!(carried("t5"));
     }
 
     /// A graph whose reads were refused because its token never arrived (a proxy dropped it)
@@ -9980,6 +10052,29 @@ mod tests {
         cx.run_until_parked();
         assert!(matches!(write.await, WriteOutcome::Refused(_)));
         assert_eq!(asked(), 3, "a token that never arrived asks nothing");
+
+        // A quiet renewal after classification but before the session handles the refusal.
+        *accepted.lock().unwrap() = "t4";
+        let before = writes.load(Ordering::SeqCst);
+        let write = session.update(cx, |session, cx| {
+            let client = session.client(cx);
+            session.run_write(
+                async move {
+                    let request = BranchStart::Head("main".into()).request("late".into());
+                    let outcome = client.create_branch("knowledge", &request).await;
+                    client.renew_token("t4".into(), None);
+                    outcome
+                },
+                |_| None,
+                |_, _, _| WriteLog::new("late".into(), "Create branch late".into()),
+                |_, _, _| {},
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        assert!(matches!(write.await, WriteOutcome::Refused(_)));
+        assert_eq!(writes.load(Ordering::SeqCst), before + 1);
+        assert_eq!(asked(), 3, "the late refusal says nothing about t4");
     }
 
     /// A graph shown while its connection's token is still on its way from the CLI sends
@@ -11107,6 +11202,7 @@ mod tests {
                 change_diff_refusal: None,
                 challenge: None,
                 unauthorized: None,
+                token_serial: None,
                 disposition: None,
             })
         };
@@ -11128,6 +11224,7 @@ mod tests {
                 change_diff_refusal: None,
                 challenge: None,
                 unauthorized: None,
+                token_serial: None,
                 disposition: None,
             })
         };

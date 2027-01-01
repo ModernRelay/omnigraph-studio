@@ -85,7 +85,7 @@ pub struct ApiErrorSummary {
     pub message: String,
     pub code: Option<crate::api::ErrorCode>,
     /// The server's diagnostic for a refused query: where in the text, and what (spec 007).
-    pub diagnostic: Option<Value>,
+    pub diagnostic: Option<Box<Value>>,
     /// Why a commit's changes could not be compared with its parent's (a 409), and the type
     /// at a schema boundary. Boxed, so every read's error stays small.
     pub change_diff_refusal: Option<Box<crate::api::ChangeDiffRefusalOutput>>,
@@ -94,6 +94,8 @@ pub struct ApiErrorSummary {
     pub challenge: Option<Box<Challenge>>,
     /// What a 401 says of the token the read carried; `None` for any other status.
     pub unauthorized: Option<Unauthorized>,
+    /// The token sent with this read, by serial only. A renewal can overtake delivery.
+    pub token_serial: Option<u64>,
     /// What the server says to do next (since 0.14.0): retry, recover, fix. `None` from an
     /// older server or an answer Studio could not read.
     pub disposition: Option<crate::api::DispositionOutput>,
@@ -419,7 +421,7 @@ impl ServerHealth {
 struct RawResponse {
     /// The token the request carried: a refusal of one replaced since is not this client's
     /// last word ([`GraphClient::fetch_reading`]).
-    carried: Option<Arc<str>>,
+    token_serial: Option<u64>,
     status: StatusCode,
     contract: Option<String>,
     /// `Retry-After` in seconds; the HTTP-date form is not used by Omnigraph.
@@ -761,14 +763,14 @@ impl GraphClient {
     fn note_answer(
         &self,
         url: &Url,
-        carried: &Option<Arc<str>>,
+        carried: Option<u64>,
         status: StatusCode,
         contract: Option<&str>,
     ) {
         if (status.is_success() || status == StatusCode::FORBIDDEN)
             && speaks_contract(contract)
             && self.graph_of(url).is_some()
-            && *carried == self.token()
+            && carried == self.current_token_serial()
         {
             self.note_refusal_asked(None);
         }
@@ -841,21 +843,25 @@ impl GraphClient {
         method: Method,
         url: &Url,
         carry: Carry,
-    ) -> (http_client::Builder, Option<Arc<str>>) {
+    ) -> (http_client::Builder, Option<u64>) {
         let builder = Request::builder()
             .method(method)
             .uri(url.as_str())
             .header(CONTRACT_HEADER, CONTRACT)
             .follow_redirects(RedirectPolicy::NoFollow);
-        let carried = match carry {
-            Carry::Token => self.token(),
-            Carry::Nothing => None,
-        };
-        let builder = match &carried {
-            Some(token) => builder.header("authorization", format!("Bearer {token}")),
-            None => builder,
-        };
-        (builder, carried)
+        if matches!(carry, Carry::Token) {
+            let held = self
+                .token
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(token) = &held.value {
+                return (
+                    builder.header("authorization", format!("Bearer {token}")),
+                    Some(held.serial),
+                );
+            }
+        }
+        (builder, None)
     }
 
     /// Sends `request`, made by [`Self::request`] for `url`, and counts a refusal of it
@@ -1053,15 +1059,32 @@ impl GraphClient {
 
     /// Whether a token is held, so the next request sends one.
     pub fn holds_token(&self) -> bool {
-        self.token
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .value
-            .is_some()
+        self.current_token_serial().is_some()
     }
 
-    /// Whether the token held has ended, as its lease says. One in its last moments is sent: its
-    /// renewal came before, and a refusal of it asks again.
+    /// The serial a request would carry now, including quiet renewals.
+    pub fn current_token_serial(&self) -> Option<u64> {
+        let held = self
+            .token
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        held.value.as_ref().map(|_| held.serial)
+    }
+
+    /// Name only the token the server refused, even if renewal overtook delivery.
+    pub fn held_token_at(&self, serial: Option<u64>) -> Option<Arc<str>> {
+        let serial = serial?;
+        let held = self
+            .token
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if held.serial != serial {
+            return None;
+        }
+        held.value.clone()
+    }
+
+    /// Whether the token held has ended, as its lease says.
     pub fn holds_ended_token(&self) -> bool {
         let held = self
             .token
@@ -1158,14 +1181,6 @@ impl GraphClient {
             .ends
     }
 
-    fn token(&self) -> Option<Arc<str>> {
-        self.token
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .value
-            .clone()
-    }
-
     pub fn base_url(&self) -> &str {
         self.base.as_str()
     }
@@ -1242,7 +1257,7 @@ impl GraphClient {
         carry: Carry,
     ) -> Result<RawResponse, NoAnswer> {
         let head = method == Method::HEAD;
-        let (builder, carried) = self.request(method, &url, carry);
+        let (builder, token_serial) = self.request(method, &url, carry);
         let mut builder = builder.timeout(timeout);
         // A body is JSON unless the caller names its type: a Blob put's is raw bytes.
         if body.is_some()
@@ -1286,9 +1301,9 @@ impl GraphClient {
         let bytes = read_body(response.into_body(), skip, keep, length)
             .await
             .map_err(|error| NoAnswer::Lost(describe_transport(&error.into())))?;
-        self.note_answer(&url, &carried, status, contract.as_deref());
+        self.note_answer(&url, token_serial, status, contract.as_deref());
         Ok(RawResponse {
-            carried,
+            token_serial,
             status,
             contract,
             retry_after,
@@ -1391,7 +1406,9 @@ impl GraphClient {
             // Refused for a token replaced while the read was under way (a renewal, a refresh
             // after another read's refusal): read again, once, with the one held now, rather
             // than say a refusal of a token already gone, which would ask for yet another.
-            if raw.status == StatusCode::UNAUTHORIZED && !read_again && raw.carried != self.token()
+            if raw.status == StatusCode::UNAUTHORIZED
+                && !read_again
+                && raw.token_serial != self.current_token_serial()
             {
                 read_again = true;
                 continue;
@@ -1598,6 +1615,7 @@ impl GraphClient {
                     change_diff_refusal: None,
                     challenge: None,
                     unauthorized: None,
+                    token_serial: None,
                     disposition: None,
                 }))
             }
@@ -1663,16 +1681,7 @@ impl GraphClient {
         headers: &[(&str, &str)],
     ) -> WriteOutcome<T> {
         match self.send(method, url, body, headers, WRITE_TIMEOUT).await {
-            Ok(raw) => {
-                let token_replaced = raw.carried != self.token();
-                match classify_write(raw) {
-                    WriteOutcome::Refused(error) => WriteOutcome::Refused(ApiError {
-                        token_replaced,
-                        ..error
-                    }),
-                    outcome => outcome,
-                }
-            }
+            Ok(raw) => classify_write(raw),
             Err(no) => unanswered(no),
         }
     }
@@ -2117,16 +2126,17 @@ fn summary(raw: &RawResponse) -> ApiErrorSummary {
         .then(|| Challenge::bearer(&raw.headers))
         .flatten()
         .map(Box::new);
-    let unauthorized = unauthorized_of(status, &raw.headers, raw.carried.is_some());
+    let unauthorized = unauthorized_of(status, &raw.headers, raw.token_serial.is_some());
     match ErrorOutput::from_body(&raw.body) {
         Ok(error) => ApiErrorSummary {
             status: status.as_u16(),
             message: named(error.error, error.unknown_code.as_deref()),
             code: error.code,
-            diagnostic: error.diagnostic,
+            diagnostic: error.diagnostic.map(Box::new),
             change_diff_refusal: error.change_diff_refusal.map(Box::new),
             challenge,
             unauthorized,
+            token_serial: raw.token_serial,
             disposition: error.disposition,
         },
         Err(_) => ApiErrorSummary {
@@ -2140,6 +2150,7 @@ fn summary(raw: &RawResponse) -> ApiErrorSummary {
             change_diff_refusal: None,
             challenge,
             unauthorized,
+            token_serial: raw.token_serial,
             disposition: None,
         },
     }
@@ -2190,7 +2201,7 @@ pub fn judge_write<'a>(
                 status: status.as_u16(),
                 body,
                 unauthorized: None,
-                token_replaced: false,
+                token_serial: None,
             }),
             Some(DispositionEffects::Unknown | DispositionEffects::Partial) => Answered::Unknown {
                 reason: format!(
@@ -2236,7 +2247,8 @@ fn classify_write<T: DeserializeOwned>(raw: RawResponse) -> WriteOutcome<T> {
             },
         },
         Answered::Refused(error) => WriteOutcome::Refused(ApiError {
-            unauthorized: unauthorized_of(raw.status, &raw.headers, raw.carried.is_some()),
+            unauthorized: unauthorized_of(raw.status, &raw.headers, raw.token_serial.is_some()),
+            token_serial: raw.token_serial,
             ..error
         }),
         Answered::Unknown { reason } => WriteOutcome::Unknown { reason },
@@ -3467,14 +3479,25 @@ mod tests {
         });
         let client = client(http);
         held.set(client.clone()).ok();
-        assert!(matches!(
-            block_on(client.mutate("g", &ChangeRequest::default(), None)),
-            WriteOutcome::Refused(ApiError {
-                status: 401,
-                token_replaced: true,
-                ..
-            })
-        ));
+        let sent = client.token_serial();
+        let refused = || {
+            let WriteOutcome::Refused(error) =
+                block_on(client.mutate("g", &ChangeRequest::default(), None))
+            else {
+                panic!("expected a refusal");
+            };
+            assert_eq!(error.status, 401);
+            error.token_serial
+        };
+        assert_eq!(refused(), Some(sent));
+        assert_ne!(sent, client.token_serial());
+
+        // The second write finishes before the next renewal, but its outcome
+        // reaches the UI afterwards. It still names the token sent.
+        let delayed = refused();
+        assert_eq!(delayed, Some(client.token_serial()));
+        client.renew_token("t3".into(), None);
+        assert_ne!(delayed, Some(client.token_serial()));
     }
 
     /// A 401 says what became of the token its request carried, from its challenge and whether
@@ -4316,6 +4339,7 @@ mod tests {
                 change_diff_refusal: None,
                 challenge: None,
                 unauthorized: None,
+                token_serial: None,
                 disposition: None,
             }
             .historical_gap()

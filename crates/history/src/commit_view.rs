@@ -1575,6 +1575,7 @@ mod tests {
                 }),
                 challenge: None,
                 unauthorized: None,
+                token_serial: None,
                 disposition: None,
             })
         };

@@ -1821,7 +1821,7 @@ mod tests {
         WriteOutcome::Refused(ApiError {
             status,
             unauthorized: None,
-            token_replaced: false,
+            token_serial: None,
             body: ErrorOutput {
                 error: "policy denied".into(),
                 precondition_failure: precondition.then(|| PreconditionFailureOutput {
@@ -1869,7 +1869,7 @@ mod tests {
         let unauthorized = WriteOutcome::Refused(ApiError {
             status: 401,
             unauthorized: Some(graph_client::Unauthorized::TokenNotReceived),
-            token_replaced: false,
+            token_serial: None,
             body: ErrorOutput {
                 error: "unauthorized".into(),
                 ..Default::default()
