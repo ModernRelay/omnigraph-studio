@@ -230,6 +230,9 @@ pub(crate) fn account<T: 'static>(
                             .debug_selector(move || format!("cloud-sign-in-{id}"))
                             .child(
                                 ds::action_button(("cloud-sign-in", id), "Sign in")
+                                    // Connections has no primary action: its rows' buttons are
+                                    // all secondary.
+                                    .when(!promote, |button| button.style(ButtonStyle::Outlined))
                                     .tip(ds::tooltip(format!("Opens {host} in your browser")))
                                     .on_click(cx.listener(move |_, _, _, cx| {
                                         p.update(cx, |p, cx| p.sign_in(cx))

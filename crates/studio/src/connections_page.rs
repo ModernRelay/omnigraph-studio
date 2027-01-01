@@ -27,7 +27,7 @@ use graph_store::{
     ClusterIdentity, Connection, ConnectionRegistry, ConnectionState, ControlPlane, GraphListing,
     Listing, Organizations, ServerSource,
 };
-use studio_actions::workspace::{AddConnection, OpenListedGraph};
+use studio_actions::workspace::{AddConnection, ConnectWithToken, OpenGraphById, OpenListedGraph};
 use studio_ui::ds::menu::ContextMenu;
 use studio_ui::ds::{self, Dotted as _, Tipped as _, space};
 use studio_workspace::open_failure::{self, Offer, OpenFailure};
@@ -93,7 +93,12 @@ pub(crate) fn connection_standing(
     failure: Option<&OpenFailure>,
 ) -> Standing {
     let (label, tone) = match (failure, &connection.state) {
-        (Some(OpenFailure::Unreachable { .. }), _) => (connection.label(), Tone::Bad),
+        (Some(OpenFailure::TokenNeeded), _) => ("Token required".to_owned(), Tone::Attention),
+        (Some(OpenFailure::TokenRefused), _) => ("Token refused".to_owned(), Tone::Attention),
+        (Some(OpenFailure::TokenNotReceived), _) => {
+            ("Token not received".to_owned(), Tone::Attention)
+        }
+        (Some(OpenFailure::Unreachable { .. }), _) => ("Not answering".to_owned(), Tone::Bad),
         (Some(OpenFailure::Unreadable), _) => (connection.label(), Tone::Bad),
         (Some(_), _) => (connection.label(), Tone::Attention),
         (None, ConnectionState::Ready) => ("Connected".to_owned(), Tone::Good),
@@ -127,7 +132,7 @@ pub(crate) fn origin_words(
     plane: Option<&str>,
 ) -> String {
     let from = match (source, origin) {
-        (ServerSource::Environment, _) => "Environment · OMNIGRAPH_STUDIO_SERVER".to_owned(),
+        (ServerSource::Environment, _) => "Environment".to_owned(),
         (_, Origin::Config { key, .. }) => format!("Config file · target {key}"),
         (_, Origin::ControlPlane) => format!("Cluster of {}", plane.unwrap_or("a control plane")),
         (_, Origin::Link) => "Opened from a link".to_owned(),
@@ -170,8 +175,6 @@ pub(crate) struct ConnectionsPage {
     /// Narrows the sources shown by name, address, origin, organization or cluster. It only
     /// changes what is drawn: no source, connection or setting changes with it.
     filter: Entity<Editor>,
-    /// A token, or a graph's ID, being typed for a source, by the source's key and what for.
-    fields: Vec<(String, Entity<Editor>)>,
     /// Whether the recipe for a first graph on this computer is open.
     recipe_open: bool,
     /// What the last action of a source said ("Copied.", why a token was not kept), by key.
@@ -199,7 +202,6 @@ impl ConnectionsPage {
         });
         let mut this = Self {
             filter,
-            fields: Vec::new(),
             recipe_open: false,
             notes: Vec::new(),
             all_graphs: HashSet::new(),
@@ -268,44 +270,6 @@ impl ConnectionsPage {
         cx.notify();
     }
 
-    /// A menu entry that copies `value`, and says so on the source's row.
-    fn copy_entry(&self, key: &str, label: &str, value: String, cx: &mut Context<Self>) -> More {
-        let page = cx.entity().downgrade();
-        let key = key.to_owned();
-        (
-            label.to_owned().into(),
-            Rc::new(move |_, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
-                page.update(cx, |page, cx| page.say(&key, "Copied.", false, cx))
-                    .ok();
-            }),
-        )
-    }
-
-    /// The field for `what` of the source at `key`, made when first drawn: a token is masked.
-    fn field(
-        &mut self,
-        key: &str,
-        what: &str,
-        placeholder: &str,
-        masked: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Entity<Editor> {
-        let id = format!("{key}/{what}");
-        if let Some((_, field)) = self.fields.iter().find(|(held, _)| *held == id) {
-            return field.clone();
-        }
-        let field = cx.new(|cx| {
-            let mut editor = Editor::single_line(window, cx);
-            editor.set_placeholder_text(placeholder, window, cx);
-            editor.set_masked(masked, cx);
-            editor
-        });
-        self.fields.push((id, field.clone()));
-        field
-    }
-
     fn say(
         &mut self,
         key: &str,
@@ -325,65 +289,18 @@ impl ConnectionsPage {
             .map(|(_, words, error)| (words.clone(), *error))
     }
 
-    /// Keeps the token typed for `connection`, in Studio's keychain, and connects with it
-    /// (spec 053, Credentials): the one token store.
-    fn keep_token(
-        &mut self,
-        key: &str,
-        connection: &Entity<Connection>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let field = self.field(key, "token", "Token", true, window, cx);
-        let token = field.read(cx).text(cx);
-        if token.trim().is_empty() {
-            self.say(key, "Enter the token.", true, cx);
-            return;
-        }
-        field.update(cx, |editor, cx| editor.set_text("", window, cx));
-        self.notes.retain(|(held, ..)| held != key);
-        let kept = ConnectionRegistry::global(cx).update(cx, |registry, cx| {
-            registry.keep_token(connection, token, cx)
-        });
+    /// A menu entry that copies `value`, and says so on the source's row.
+    fn copy_entry(&self, key: &str, label: &str, value: String, cx: &mut Context<Self>) -> More {
+        let page = cx.entity().downgrade();
         let key = key.to_owned();
-        cx.spawn(async move |this, cx| {
-            if let Err(error) = kept.await {
-                this.update(cx, |this, cx| this.say(&key, error, true, cx))
+        (
+            label.to_owned().into(),
+            Rc::new(move |_, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
+                page.update(cx, |page, cx| page.say(&key, "Copied.", false, cx))
                     .ok();
-            }
-        })
-        .detach();
-        cx.notify();
-    }
-
-    /// Opens the graph with the ID typed for a server that lists none to this credential. The
-    /// graph is only tried: it joins the list once a window has read its schema, so a mistyped
-    /// ID saves nothing (spec 059).
-    fn open_by_id(
-        &mut self,
-        key: &str,
-        connection: &Entity<Connection>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let field = self.field(key, "id", "Graph ID", false, window, cx);
-        let id = field.read(cx).text(cx);
-        let id = id.trim();
-        if id.is_empty() || id.contains(char::is_whitespace) {
-            self.say(key, "Enter the graph's ID.", true, cx);
-            return;
-        }
-        let address = ConnectionRegistry::global(cx)
-            .update(cx, |registry, cx| registry.try_graph(connection, id, cx));
-        field.update(cx, |editor, cx| editor.set_text("", window, cx));
-        self.notes.retain(|(held, ..)| held != key);
-        window.dispatch_action(
-            Box::new(OpenListedGraph {
-                key: address.key(),
-                new_window: false,
             }),
-            cx,
-        );
+        )
     }
 
     /// Opens `graph` of `connection`: added to the list as opening it adds it, then opened.
@@ -403,30 +320,6 @@ impl ConnectionsPage {
             }),
             cx,
         );
-    }
-
-    /// A field of text, ↵ in it runs `confirm`, and its buttons beside it.
-    fn field_row(
-        &self,
-        selector: String,
-        field: Entity<Editor>,
-        buttons: impl IntoIterator<Item = ds::Button>,
-        confirm: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        ds::field_row(
-            ds::field_frame(false, cx)
-                .key_context("SettingsField")
-                .on_action(
-                    cx.listener(move |this, _: &menu::Confirm, window, cx| {
-                        confirm(this, window, cx)
-                    }),
-                )
-                .child(ds::field_input(field)),
-            buttons,
-        )
-        .debug_selector(move || selector.clone())
-        .into_any_element()
     }
 }
 
@@ -457,8 +350,6 @@ struct Block {
     notes: Vec<AnyElement>,
     /// What the source serves.
     graphs: Option<AnyElement>,
-    /// Fields that fix it: a token, a graph's ID.
-    fields: Vec<AnyElement>,
     /// The buttons a source needs answered now (Sign in, Connect, Try again).
     actions: Vec<AnyElement>,
     /// What else can be done with it, in its menu: Refresh, Copy address.
@@ -481,7 +372,6 @@ impl Block {
             standing: None,
             notes: Vec::new(),
             graphs: None,
-            fields: Vec::new(),
             actions: Vec::new(),
             more: Vec::new(),
             inside: Vec::new(),
@@ -546,14 +436,14 @@ impl Block {
                 h_flex()
                     .w_full()
                     .min_w_0()
-                    .flex_wrap()
+                    // The standing never wraps under the icon: the name gives way to it, so it
+                    // stays on the name's line, and the text below stays on the name's indent.
                     .items_start()
-                    .gap_x(px(space::MD))
-                    .gap_y(px(space::XS))
+                    .gap(px(space::MD))
                     .child(
                         v_flex()
                             .flex_1()
-                            .min_w(px(ds::size::SETTING_LABEL))
+                            .min_w_0()
                             .gap(px(space::XXS))
                             .child(
                                 h_flex()
@@ -585,7 +475,6 @@ impl Block {
                     .pl(px(INDENT))
                     .children(self.notes)
                     .children(self.graphs)
-                    .children(self.fields)
                     .when(!self.actions.is_empty(), |col| {
                         col.child(
                             h_flex()
@@ -618,7 +507,7 @@ impl Block {
 }
 
 impl Render for ConnectionsPage {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(registry) = ConnectionRegistry::try_global(cx) else {
             return div().into_any_element();
         };
@@ -635,7 +524,7 @@ impl Render for ConnectionsPage {
         let mut inside_a_plane: HashSet<EntityId> = HashSet::new();
         let mut total = 0;
         for plane in &planes {
-            let (block, held) = self.plane_block(plane, &mut inside_a_plane, window, cx);
+            let (block, held) = self.plane_block(plane, &mut inside_a_plane, cx);
             total += held;
             blocks.extend(block);
         }
@@ -652,7 +541,7 @@ impl Render for ConnectionsPage {
         servers.sort_by(|a, b| a.0.cmp(&b.0));
         for (_, connection) in servers {
             total += 1;
-            blocks.extend(self.server_block(&connection, window, cx));
+            blocks.extend(self.server_block(&connection, cx));
         }
         let count = blocks.len();
         let query = self.filter.read(cx).text(cx);
@@ -810,7 +699,6 @@ impl ConnectionsPage {
         &mut self,
         plane: &Entity<ControlPlane>,
         inside_a_plane: &mut HashSet<EntityId>,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> (Option<AnyElement>, usize) {
         let (key, name, route, standing, signed) = {
@@ -839,7 +727,7 @@ impl ConnectionsPage {
         }
         block.haystack = format!("{} {}", block.title, block.origin);
         if signed {
-            self.plane_clusters(plane, &mut block, inside_a_plane, window, cx);
+            self.plane_clusters(plane, &mut block, inside_a_plane, cx);
         }
         let total = 1 + block.inside.len();
         // A control plane that matches shows all its clusters; one that does not shows the
@@ -863,7 +751,6 @@ impl ConnectionsPage {
         plane: &Entity<ControlPlane>,
         block: &mut Block,
         inside_a_plane: &mut HashSet<EntityId>,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let registry = ConnectionRegistry::global(cx);
@@ -955,7 +842,7 @@ impl ConnectionsPage {
                 empty
                     .notes
                     .push(note(organizations::NO_CLUSTERS.to_owned()));
-                empty.fields.push(
+                empty.notes.push(
                     ds::command_field("create-cluster", organizations::create_command(), cx)
                         .into_any_element(),
                 );
@@ -985,9 +872,7 @@ impl ConnectionsPage {
                 let mut inner = Block::new(key.clone(), IconName::Server, cluster.name.clone());
                 inner.origin = format!("{organization_name} · {}", shown.meta);
                 match &connection {
-                    Some(connection) => {
-                        self.connection_parts(&key, connection, &mut inner, window, cx)
-                    }
+                    Some(connection) => self.connection_parts(&key, connection, &mut inner, cx),
                     None if cluster.data_endpoint.is_some() => {
                         inner.standing = Some(Standing {
                             label: "Not connected".into(),
@@ -1055,7 +940,6 @@ impl ConnectionsPage {
     fn server_block(
         &mut self,
         connection: &Entity<Connection>,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let registry = ConnectionRegistry::global(cx);
@@ -1090,10 +974,14 @@ impl ConnectionsPage {
             format!("{words} · {host}")
         };
         block.haystack = format!("{} {} {url}", block.title, block.origin);
+        // The variable that named it is found by the filter, and not said in the row.
+        if source == ServerSource::Environment {
+            block.haystack.push_str(" OMNIGRAPH_STUDIO_SERVER");
+        }
         if !matches_filter(&self.filter.read(cx).text(cx), &block.haystack) {
             return None;
         }
-        self.connection_parts(&key, connection, &mut block, window, cx);
+        self.connection_parts(&key, connection, &mut block, cx);
         Some(block.draw(cx))
     }
 
@@ -1104,7 +992,6 @@ impl ConnectionsPage {
         key: &str,
         connection: &Entity<Connection>,
         block: &mut Block,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let registry = ConnectionRegistry::global(cx);
@@ -1133,29 +1020,25 @@ impl ConnectionsPage {
                 match offer {
                     Offer::OpenGraph | Offer::OpenListed(_) => {}
                     Offer::Token { .. } => {
-                        let field = self.field(key, "token", "Token", true, window, cx);
-                        let (note_key, target) = (key.to_owned(), connection.clone());
-                        let (note_key_enter, target_enter) = (note_key.clone(), target.clone());
-                        block.fields.push(
-                            self.field_row(
-                                format!("connect-{key}"),
-                                field,
-                                [ds::button(
-                                    SharedString::from(format!("connect-btn-{key}")),
-                                    "Connect",
+                        // A button, not a form: the dialog asks for the token.
+                        let server = url.clone();
+                        block.actions.push(tagged(
+                            format!("connect-{key}"),
+                            ds::button(
+                                SharedString::from(format!("connect-btn-{key}")),
+                                "Connect…",
+                            )
+                            .style(ButtonStyle::Outlined)
+                            .tip(ds::tooltip("Enter the token its operator gave you"))
+                            .on_click(move |_, window, cx| {
+                                window.dispatch_action(
+                                    Box::new(ConnectWithToken {
+                                        server: server.clone(),
+                                    }),
+                                    cx,
                                 )
-                                .style(ButtonStyle::Filled)
-                                .on_click(cx.listener(
-                                    move |this, _, window, cx| {
-                                        this.keep_token(&note_key, &target, window, cx)
-                                    },
-                                ))],
-                                move |this, window, cx| {
-                                    this.keep_token(&note_key_enter, &target_enter, window, cx)
-                                },
-                                cx,
-                            ),
-                        );
+                            }),
+                        ));
                     }
                     Offer::CopyAccessRequest => {
                         if let Some((holder, principal)) = failure.access_holder() {
@@ -1194,14 +1077,16 @@ impl ConnectionsPage {
                         block.actions.push(tagged(
                             format!("retry-{key}"),
                             ds::button(SharedString::from(format!("retry-{key}")), "Try again")
-                                .style(ButtonStyle::Filled)
+                                .style(ButtonStyle::Outlined)
                                 .on_click(cx.listener(move |_, _, _, cx| {
                                     target.update(cx, |c, cx| c.connect(cx))
                                 })),
                         ));
                     }
                     other => {
-                        let (label, style) = open_failure::label_of(other);
+                        // Rows carry secondary buttons; the page has no primary action.
+                        let (label, _) = open_failure::label_of(other);
+                        let style = ButtonStyle::Outlined;
                         let (offer, target) = (other.clone(), connection.clone());
                         block.actions.push(tagged(
                             format!("offer-{index}-{key}"),
@@ -1229,27 +1114,24 @@ impl ConnectionsPage {
             block.graphs = Some(self.graphs_line(key, connection, &graphs, &ids, ready, cx));
         }
         if denied {
-            let field = self.field(key, "id", "Graph ID", false, window, cx);
-            let (note_key, target) = (key.to_owned(), connection.clone());
-            let (note_key_enter, target_enter) = (note_key.clone(), target.clone());
-            block.fields.push(
-                self.field_row(
-                    format!("open-id-{key}"),
-                    field,
-                    [
-                        ds::button(SharedString::from(format!("open-id-{key}")), "Open")
-                            .style(ButtonStyle::Outlined)
-                            .tip(ds::tooltip("Open the graph with this ID on this server"))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_by_id(&note_key, &target, window, cx)
-                            })),
-                    ],
-                    move |this, window, cx| {
-                        this.open_by_id(&note_key_enter, &target_enter, window, cx)
-                    },
-                    cx,
-                ),
-            );
+            let server = url.clone();
+            block.actions.push(tagged(
+                format!("open-id-{key}"),
+                ds::button(
+                    SharedString::from(format!("open-id-btn-{key}")),
+                    "Open by ID…",
+                )
+                .style(ButtonStyle::Outlined)
+                .tip(ds::tooltip("Open a graph by its ID on this server"))
+                .on_click(move |_, window, cx| {
+                    window.dispatch_action(
+                        Box::new(OpenGraphById {
+                            server: server.clone(),
+                        }),
+                        cx,
+                    )
+                }),
+            ));
         }
         // What else can be done with a connection is in its menu.
         if failure.is_none() {
@@ -1504,33 +1386,8 @@ mod tests {
         cx.debug_bounds(selector(name)).is_some()
     }
 
-    /// Puts the keyboard in `field` and presses ↵ there: what Connect, Open and Look up do.
-    fn confirm_in(field: &Entity<Editor>, cx: &mut VisualTestContext) {
-        field.update_in(cx, |field, window, cx| {
-            window.focus(&field.focus_handle(cx), cx)
-        });
-        cx.dispatch_action(menu::Confirm);
-        cx.run_until_parked();
-    }
-
     fn type_in(field: &Entity<Editor>, text: &str, cx: &mut VisualTestContext) {
         field.update_in(cx, |editor, window, cx| editor.set_text(text, window, cx));
-    }
-
-    fn field_of(
-        page: &Entity<ConnectionsPage>,
-        key: &str,
-        what: &str,
-        cx: &mut VisualTestContext,
-    ) -> Entity<Editor> {
-        let id = format!("{key}/{what}");
-        page.read_with(cx, |page, _| {
-            page.fields
-                .iter()
-                .find(|(held, _)| *held == id)
-                .map(|(_, field)| field.clone())
-                .unwrap_or_else(|| panic!("no {id} field"))
-        })
     }
 
     /// Words a state is drawn with, from the facts alone.
@@ -1543,7 +1400,7 @@ mod tests {
                 "http://127.0.0.1:8787",
                 None
             ),
-            "This computer · Environment · OMNIGRAPH_STUDIO_SERVER"
+            "This computer · Environment"
         );
         assert_eq!(
             origin_words(
@@ -1644,33 +1501,6 @@ mod tests {
         assert_eq!(entries, 1, "opening a graph keeps it");
     }
 
-    /// A token typed for a server that asks for one is kept and connects it, and the field is
-    /// emptied: the one token store, as the graph's page uses.
-    #[gpui::test]
-    fn a_token_is_kept_and_the_server_connects(cx: &mut TestAppContext) {
-        let (registry, _world) = world(OperatorFile::default(), cx);
-        let server = add(&registry, "https://token.test", cx);
-        let (page, cx) = page(900., cx);
-        let key = "server:https://token.test";
-        // Nothing typed: it says so and sends nothing.
-        let field = field_of(&page, key, "token", cx);
-        confirm_in(&field, cx);
-        assert_eq!(
-            page.read_with(cx, |page, _| page.said_of(key)),
-            Some(("Enter the token.".into(), true))
-        );
-        type_in(&field, "secret", cx);
-        confirm_in(&field, cx);
-        cx.run_until_parked();
-        assert!(field.read_with(cx, |field, cx| field.text(cx)).is_empty());
-        assert_eq!(
-            server.read_with(cx, |c, _| c.state.clone()),
-            ConnectionState::Ready
-        );
-        assert!(!drawn(&format!("connect-{key}"), cx), "no longer asks");
-        assert!(drawn(&format!("more-{key}"), cx));
-    }
-
     /// Try again connects a server that did not answer once it does, and lists its graphs.
     #[gpui::test]
     fn try_again_reconnects_a_server_that_was_down(cx: &mut TestAppContext) {
@@ -1693,44 +1523,6 @@ mod tests {
             drawn(&format!("graph-0-{key}"), cx),
             "its graphs are listed"
         );
-    }
-
-    /// A server that lists no graphs to the credential opens a graph by its ID: tried, not
-    /// listed, so a mistyped ID saves nothing; ↵ in the field does the same as Open.
-    #[gpui::test]
-    fn a_graph_is_opened_by_id_where_listing_is_denied(cx: &mut TestAppContext) {
-        let (registry, _world) = world(OperatorFile::default(), cx);
-        add(&registry, "https://denied.test", cx);
-        let (page, cx) = page(900., cx);
-        let opened = Rc::new(RefCell::new(Vec::new()));
-        cx.update(|_, cx| {
-            let opened = opened.clone();
-            cx.on_action(move |action: &OpenListedGraph, _| {
-                opened.borrow_mut().push(action.key.clone())
-            });
-        });
-        let key = "server:https://denied.test";
-        let field = field_of(&page, key, "id", cx);
-        confirm_in(&field, cx);
-        assert_eq!(
-            page.read_with(cx, |page, _| page.said_of(key)),
-            Some(("Enter the graph's ID.".into(), true))
-        );
-        type_in(&field, "secret-graph", cx);
-        confirm_in(&field, cx);
-        assert_eq!(
-            *opened.borrow(),
-            ["server:https://denied.test/secret-graph"]
-        );
-        let (entries, tried) = registry.read_with(cx, |registry, _| {
-            (
-                registry.entries().len(),
-                registry
-                    .tried("server:https://denied.test/secret-graph")
-                    .is_some(),
-            )
-        });
-        assert_eq!((entries, tried), (0, true), "tried, and not yet listed");
     }
 
     /// With no connection at all the page says so and leads with the way to one: Add

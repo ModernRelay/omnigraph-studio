@@ -5,6 +5,7 @@ mod about;
 mod activity;
 mod add_connection;
 mod cloud_settings;
+mod connection_prompt;
 mod connections_page;
 pub mod deep_link;
 #[cfg(debug_assertions)]
@@ -205,6 +206,28 @@ pub fn init(cx: &mut App) {
             },
         );
         workspace.register_action(
+            |workspace, action: &studio_actions::workspace::ConnectWithToken, window, cx| {
+                prompt_connection(
+                    workspace,
+                    connection_prompt::Ask::Token,
+                    &action.server,
+                    window,
+                    cx,
+                );
+            },
+        );
+        workspace.register_action(
+            |workspace, action: &studio_actions::workspace::OpenGraphById, window, cx| {
+                prompt_connection(
+                    workspace,
+                    connection_prompt::Ask::GraphId,
+                    &action.server,
+                    window,
+                    cx,
+                );
+            },
+        );
+        workspace.register_action(
             |workspace, action: &studio_actions::workspace::AddConnection, window, cx| {
                 open_connections(workspace, None, window, cx);
                 let address = action.address.clone();
@@ -351,6 +374,31 @@ fn open_settings(
         return Some(view);
     }
     None
+}
+
+/// Asks, in a dialog, what the server at `server` wants of the person: its token, or a graph's ID.
+/// A server no longer held asks nothing.
+fn prompt_connection(
+    workspace: &mut Workspace,
+    ask: connection_prompt::Ask,
+    server: &str,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let Some(registry) = graph_store::ConnectionRegistry::try_global(cx) else {
+        return;
+    };
+    let connection = registry
+        .read(cx)
+        .connections
+        .iter()
+        .find(|connection| connection.read(cx).server.url == server)
+        .cloned();
+    if let Some(connection) = connection {
+        workspace.toggle_modal(window, cx, move |window, cx| {
+            connection_prompt::ConnectionPrompt::new(ask, connection, window, cx)
+        });
+    }
 }
 
 /// Opens the settings tab on Connections: every source of graphs, with what each needs. The
@@ -2867,6 +2915,39 @@ mod start_tests {
         );
         assert!(
             cx.update(|window, cx| modal.read(cx).focus_handle(cx).contains_focused(window, cx))
+        );
+    }
+
+    /// A row's "Connect…" and "Open by ID…" ask in a dialog over the page, for the server they
+    /// name; a server no longer held asks nothing.
+    #[gpui::test]
+    fn a_row_asks_in_a_dialog_for_the_server_it_names(cx: &mut TestAppContext) {
+        let (_registry, servers, _asked) = studio_with_servers(cx);
+        let url = servers[0].read_with(cx, |c, _| c.server.url.clone());
+        let (workspace, cx) = cx.add_window_view(Workspace::new);
+        workspace.update_in(cx, |workspace, window, cx| {
+            prompt_connection(
+                workspace,
+                connection_prompt::Ask::Token,
+                "https://gone.test",
+                window,
+                cx,
+            )
+        });
+        assert!(
+            workspace
+                .read_with(cx, |w, _| w
+                    .active_modal::<connection_prompt::ConnectionPrompt>())
+                .is_none()
+        );
+        workspace.update_in(cx, |workspace, window, cx| {
+            prompt_connection(workspace, connection_prompt::Ask::Token, &url, window, cx)
+        });
+        assert!(
+            workspace
+                .read_with(cx, |w, _| w
+                    .active_modal::<connection_prompt::ConnectionPrompt>())
+                .is_some()
         );
     }
 

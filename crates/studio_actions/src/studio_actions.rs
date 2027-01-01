@@ -513,6 +513,27 @@ pub mod workspace {
     }
     entry!(AddConnection: person(Window).unbound());
 
+    /// Connect to a server with a token: a dialog asks for it, and Studio keeps it in the keychain
+    /// for that address.
+    #[derive(Clone, Debug, Default, PartialEq, Deserialize, JsonSchema, Action)]
+    #[action(namespace = studio)]
+    #[serde(default)]
+    pub struct ConnectWithToken {
+        /// The server's address, as Settings › Connections lists it.
+        pub server: String,
+    }
+    entry!(ConnectWithToken: person(Window).unbound());
+
+    /// Open a graph by its ID on a server that lists none to you: a dialog asks for the ID.
+    #[derive(Clone, Debug, Default, PartialEq, Deserialize, JsonSchema, Action)]
+    #[action(namespace = studio)]
+    #[serde(default)]
+    pub struct OpenGraphById {
+        /// The server's address, as Settings › Connections lists it.
+        pub server: String,
+    }
+    entry!(OpenGraphById: person(Window).unbound());
+
     /// Join the Omnigraph Cloud waitlist: opens its page on omnigraph.dev in the browser.
     /// Studio sends nothing itself. Offered while Omnigraph Cloud is on at its own address and
     /// no sign-in there is in an organization (spec 047).

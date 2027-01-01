@@ -34,15 +34,25 @@ server settings, then the hidden graphs (067).
    picker's search opens the dialog with it filled (`AddConnection { address }`).
 2. Each row: icon slot and name, **origin** once under it (environment, config target, added by
    address, link, "Cluster of …", "This computer" first for a loopback address; the address only
-   when it is not the name), **standing** once at the right (a dot and words), then what the person
-   must do: the reason in a line, the token field with Connect, Sign in, Try again, Copy access
-   request, Show graphs, the graph ID field and Open where a server lists none to the credential.
+   when it is not the name; the environment variable that named Studio's own server is found by the
+   filter and not said in the row), **standing** once at the right in plain words (Connected, Token
+   required, Token refused, Not answering, Sign in needed…) on the name's line at every width, so
+   text below stays on the name's indent. No row holds a form. What a source needs is a secondary
+   button that asks in the standard dialog: **Connect…** (its token, in a masked field, handed to
+   the registry's token store and cleared from the field at once), **Open by ID…** (for a server
+   that lists none to the credential; the graph is only tried, spec 059), Sign in, Try again, Copy
+   access request, Show graphs. The page has no primary action: none of its buttons is filled.
    What else can be done is in the row's **⋯ menu**: Refresh, Copy address, a cluster's MCP link,
    endpoint and ID. The graphs a source serves stay on the row, as buttons that open them (dimmed
    when hidden, "Show all" past eight). A control plane's row carries its sign-in and, signed in,
    the account in its origin and its organizations' clusters as nested rows; the waitlist and the
    preview notice stay with Settings › Omnigraph Cloud (`cloud_settings::account(…, promote)`).
-   Servers: token, Sign in, Cancel, Try again, open by ID; environment server: nothing to fix.
+   The one dialog mechanism (`ModalView`, `modal`, `ModalHeader`, Cancel and a confirm, ↵ and Esc,
+   errors inline with the text kept) serves Add connection (`AddConnection`), Connect…
+   (`ConnectWithToken { server }`) and Open by ID… (`OpenGraphById { server }`); the last two are
+   one type, `ConnectionPrompt`, asking for a token or an ID. A token is in the masked field and
+   nowhere else in the dialog; a keychain that did not keep it is said as a warning and the token
+   stays in use until Studio quits.
    **Filter.** Beyond eight sources a filter field sits above the list. It reads every word, in
    any case, in a source's name, address and origin; for a cluster also its organization, endpoint
    and ID. A control plane that matches shows all its clusters; one that does not shows only the
@@ -95,6 +105,7 @@ used by the graph's page and the page; the registry's `keep_token`, `try_graph`,
 | 2026-12-30 | First run | `a_first_run_leads_to_adding_and_a_recipe_is_a_disclosure` | Pass |
 | 2026-12-30 | Picker row and links open the page | `the_picker_and_links_open_settings_on_connections`, `graphs_is_one_list_of_what_is_known_and_what_is_offered` | Pass |
 | 2027-01-01 | The dialog: pasted address filled, keyboard in the field, ↵ adds and closes, errors inline with the text kept, Esc cancels | `add_connection` `enter_adds_the_server_that_answers_and_closes`, `an_error_is_said_in_the_dialog_and_escape_cancels`; `studio` `the_picker_and_links_open_settings_on_connections` | Pass |
+| 2027-01-01 | Rows hold no form: Connect… and Open by ID… ask in a dialog; token masked, kept, cleared; Esc sends nothing; a typed ID is tried, not listed | `connection_prompt` `a_token_is_entered_masked_kept_and_cleared`, `escape_cancels_a_token_unsent`, `a_graph_id_is_tried_not_listed`; `studio` `a_row_asks_in_a_dialog_for_the_server_it_names` | Pass |
 | 2027-01-01 | No form on the page; the recipe is a disclosure, open when empty | `a_first_run_leads_to_adding_and_a_recipe_is_a_disclosure` | Pass |
 | 2027-01-01 | Rows keep a menu; the page scrolls at short heights | `every_source_is_listed_with_its_standing_and_actions`, `a_tall_page_scrolls_top_to_bottom_and_back` | Pass |
 | 2026-12-30 | What the person sees | Offscreen snapshots, loopback synthetic servers only | PR media branch `b7/connections/` |
