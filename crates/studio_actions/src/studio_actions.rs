@@ -489,20 +489,29 @@ pub mod workspace {
         ]
     );
 
-    /// Open Settings › Connections: every source of graphs, its sign-in or token, and its graphs.
-    /// Connect a server or control plane by its address, sign in, try a connection again, and
-    /// open a graph by its ID.
+    /// Open Settings › Connections: every source of graphs, with what each needs, its sign-in or
+    /// token, and its graphs.
     #[derive(Clone, Debug, Default, PartialEq, Deserialize, JsonSchema, Action)]
     #[action(namespace = studio)]
     #[serde(default)]
     pub struct OpenConnections {
-        /// An address to put in the page's field, ready to look up.
-        pub address: Option<String>,
         /// The key of a control plane whose row to show first: what a link to one of its
         /// clusters asks the person to sign in to.
         pub plane: Option<String>,
     }
     entry!(OpenConnections: person(Window).unbound());
+
+    /// Add a connection: look at a server's or a control plane's address and add what answers
+    /// there.
+    #[derive(Clone, Debug, Default, PartialEq, Deserialize, JsonSchema, Action)]
+    #[action(namespace = studio)]
+    #[serde(default)]
+    pub struct AddConnection {
+        /// An address to put in the dialog's field, ready to look at: what was pasted where the
+        /// action was asked for.
+        pub address: Option<String>,
+    }
+    entry!(AddConnection: person(Window).unbound());
 
     /// Join the Omnigraph Cloud waitlist: opens its page on omnigraph.dev in the browser.
     /// Studio sends nothing itself. Offered while Omnigraph Cloud is on at its own address and

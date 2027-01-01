@@ -153,6 +153,10 @@ impl GraphPages {
             })
             .collect();
         let said = self.said.clone();
+        // Nothing hidden, nothing to show again: no empty list, unless an action has a word to say.
+        if rows.is_empty() && said.is_none() {
+            return div().into_any_element();
+        }
         v_flex()
             .w_full()
             .gap(px(space::BETWEEN))

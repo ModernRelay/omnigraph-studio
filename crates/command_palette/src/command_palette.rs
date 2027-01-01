@@ -3281,7 +3281,7 @@ mod tests {
         cx.update(|_, cx| {
             let opens = opens.clone();
             cx.on_action(
-                move |action: &studio_actions::workspace::OpenConnections, _| {
+                move |action: &studio_actions::workspace::AddConnection, _| {
                     opens.borrow_mut().push(action.clone())
                 },
             );
@@ -3292,11 +3292,10 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(
             *opens.borrow(),
-            [studio_actions::workspace::OpenConnections {
+            [studio_actions::workspace::AddConnection {
                 address: Some("https://graphs.example.com".into()),
-                plane: None,
             }],
-            "the address goes to Settings › Connections, ready to look up"
+            "the address goes to the Add connection dialog"
         );
     }
 

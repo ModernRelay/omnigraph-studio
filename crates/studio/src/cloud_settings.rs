@@ -97,15 +97,20 @@ fn account_row(
     cx: &mut Context<CloudPage>,
 ) -> AnyElement {
     let id = plane.entity_id().as_u64();
-    let (description, control) = account(plane, cx);
+    let (description, control) = account(plane, true, cx);
     ds::setting_row(("cloud-account", id), title, description, control, None).into_any_element()
 }
 
 /// What a control plane's sign-in says and the buttons that act on it: Sign in, Cancel, Try
 /// again, Refresh and Sign out. Settings › Omnigraph Cloud and Settings › Connections show it
 /// alike.
+///
+/// With `promote` off (Connections) the line is only what the row cannot say itself: a
+/// keychain that did not keep the sign-in, or why a sign-in could not start; the waitlist and
+/// the preview notice stay with Omnigraph Cloud's own settings.
 pub(crate) fn account<T: 'static>(
     plane: &Entity<ControlPlane>,
+    promote: bool,
     cx: &mut Context<T>,
 ) -> (String, AnyElement) {
     let (route, cloud, state, account, kept) = {
@@ -126,7 +131,11 @@ pub(crate) fn account<T: 'static>(
         SignIn::SignedIn { service, .. } => {
             let refresh = plane.clone();
             (
-                signed_in_line(account.as_deref(), service, &kept),
+                if promote {
+                    signed_in_line(account.as_deref(), service, &kept)
+                } else {
+                    keychain_words(&kept, true).unwrap_or_default()
+                },
                 h_flex()
                     .gap(px(space::SM))
                     .child(
@@ -187,9 +196,11 @@ pub(crate) fn account<T: 'static>(
         SignIn::Offered { why, .. } => {
             // Omnigraph Cloud, signed out: what it is today, and the waitlist beside Sign in,
             // which stays the primary button (spec 047).
-            let waitlist = command_palette::waitlist::offered(plane.read(cx));
+            let waitlist = promote && command_palette::waitlist::offered(plane.read(cx));
             let line = why.as_ref().map(|why| why.to_string()).unwrap_or_else(|| {
-                if waitlist {
+                if !promote {
+                    String::new()
+                } else if waitlist {
                     format!("Not signed in. {}", command_palette::waitlist::PREVIEW)
                 } else {
                     "Not signed in. One sign-in lists every organization you are a member of, \
@@ -198,7 +209,11 @@ pub(crate) fn account<T: 'static>(
                 }
             });
             (
-                with_keychain(line, &kept, false),
+                if line.is_empty() {
+                    keychain_words(&kept, false).unwrap_or_default()
+                } else {
+                    with_keychain(line, &kept, false)
+                },
                 h_flex()
                     .gap(px(space::SM))
                     .when(waitlist, |row| {

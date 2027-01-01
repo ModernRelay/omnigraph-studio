@@ -13,36 +13,26 @@
 //! The graph picker links here and keeps no manager of its own.
 
 use std::collections::HashSet;
+use std::rc::Rc;
 
 use command_palette::{graph_prefs, organizations, place_of_connection, place_words, waitlist};
 use control_client::ClusterView;
 use editor::{Editor, EditorEvent};
 use gpui::{
-    AnyElement, App, ClipboardItem, Context, Entity, EntityId, Focusable as _, SharedString,
-    Subscription, Task, Window,
+    AnyElement, App, ClipboardItem, Context, Entity, EntityId, SharedString, Subscription, Window,
 };
 use graph_store::graph_list::{self, Address, At, Origin};
 use graph_store::sign_in::SignIn;
 use graph_store::{
-    ClusterIdentity, Connection, ConnectionRegistry, ConnectionState, ControlPlane, Found,
-    GraphListing, Listing, Organizations, ServerSource,
+    ClusterIdentity, Connection, ConnectionRegistry, ConnectionState, ControlPlane, GraphListing,
+    Listing, Organizations, ServerSource,
 };
-use studio_actions::workspace::OpenListedGraph;
+use studio_actions::workspace::{AddConnection, OpenListedGraph};
+use studio_ui::ds::menu::ContextMenu;
 use studio_ui::ds::{self, Dotted as _, Tipped as _, space};
 use studio_workspace::open_failure::{self, Offer, OpenFailure};
+use ui::PopoverMenu;
 use ui::prelude::*;
-
-/// `note` without the standing it opens with: the row's dot already says "Not signed in", so its
-/// note goes on from there.
-pub(crate) fn without_standing(note: &str, standing: &str) -> String {
-    match note
-        .strip_prefix(standing)
-        .and_then(|rest| rest.strip_prefix(". "))
-    {
-        Some(rest) if !standing.is_empty() => rest.to_owned(),
-        _ => note.to_owned(),
-    }
-}
 
 /// A row's text and controls start where its title does: past the icon's slot and the gap after it.
 const INDENT: f32 = ds::size::ROW_ICON + space::MD;
@@ -177,17 +167,13 @@ pub(crate) fn served(connection: &Connection) -> Served {
 /// The page's state: its fields, what each action last said and which lists are open. The
 /// sources are not here; they are read from the registry at every draw.
 pub(crate) struct ConnectionsPage {
-    /// The address to look up.
-    address: Entity<Editor>,
     /// Narrows the sources shown by name, address, origin, organization or cluster. It only
     /// changes what is drawn: no source, connection or setting changes with it.
     filter: Entity<Editor>,
     /// A token, or a graph's ID, being typed for a source, by the source's key and what for.
     fields: Vec<(String, Entity<Editor>)>,
-    /// A lookup under way.
-    probing: Option<Task<()>>,
-    /// What the last lookup said, and whether it went wrong.
-    said: Option<(SharedString, bool)>,
+    /// Whether the recipe for a first graph on this computer is open.
+    recipe_open: bool,
     /// What the last action of a source said ("Copied.", why a token was not kept), by key.
     notes: Vec<(String, SharedString, bool)>,
     /// The sources whose whole list of graphs shows.
@@ -201,11 +187,6 @@ pub(crate) struct ConnectionsPage {
 
 impl ConnectionsPage {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let address = cx.new(|cx| {
-            let mut editor = Editor::single_line(window, cx);
-            editor.set_placeholder_text("Server or control plane address…", window, cx);
-            editor
-        });
         let filter = cx.new(|cx| {
             let mut editor = Editor::single_line(window, cx);
             editor.set_placeholder_text("Filter sources by name, address or origin…", window, cx);
@@ -217,11 +198,9 @@ impl ConnectionsPage {
             }
         });
         let mut this = Self {
-            address,
             filter,
             fields: Vec::new(),
-            probing: None,
-            said: None,
+            recipe_open: false,
             notes: Vec::new(),
             all_graphs: HashSet::new(),
             followed: HashSet::new(),
@@ -283,34 +262,24 @@ impl ConnectionsPage {
         }
     }
 
-    /// Shows the page asking for what a link asked for, or for an address typed elsewhere: the
-    /// address is put in the field, ready to look up, and the keyboard is in it.
-    pub(crate) fn show(
-        &mut self,
-        address: Option<String>,
-        plane: Option<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    /// Shows the page asking for what a link asked for: `plane`'s row is marked.
+    pub(crate) fn show(&mut self, plane: Option<String>, cx: &mut Context<Self>) {
         self.asking = plane;
-        if let Some(address) = address {
-            self.address
-                .update(cx, |editor, cx| editor.set_text(address, window, cx));
-        }
-        window.focus(&self.address.focus_handle(cx), cx);
         cx.notify();
     }
 
-    /// What is typed in the address field.
-    #[cfg(test)]
-    pub(crate) fn address_text(&self, cx: &App) -> String {
-        self.address.read(cx).text(cx)
-    }
-
-    /// The address field's focus.
-    #[cfg(test)]
-    pub(crate) fn address_focus(&self, cx: &App) -> gpui::FocusHandle {
-        self.address.focus_handle(cx)
+    /// A menu entry that copies `value`, and says so on the source's row.
+    fn copy_entry(&self, key: &str, label: &str, value: String, cx: &mut Context<Self>) -> More {
+        let page = cx.entity().downgrade();
+        let key = key.to_owned();
+        (
+            label.to_owned().into(),
+            Rc::new(move |_, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
+                page.update(cx, |page, cx| page.say(&key, "Copied.", false, cx))
+                    .ok();
+            }),
+        )
     }
 
     /// The field for `what` of the source at `key`, made when first drawn: a token is masked.
@@ -354,66 +323,6 @@ impl ConnectionsPage {
             .iter()
             .find(|(held, ..)| held == key)
             .map(|(_, words, error)| (words.clone(), *error))
-    }
-
-    /// Looks at what answers at the address typed: a server's graphs then join the list, a
-    /// control plane asks for a sign-in. Nothing is saved but what answers.
-    fn look_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.address.read(cx).text(cx);
-        let text = text.trim().to_owned();
-        if self.probing.is_some() {
-            return;
-        }
-        if text.is_empty() {
-            self.said = Some(("Enter an address.".into(), true));
-            cx.notify();
-            return;
-        }
-        let registry = ConnectionRegistry::global(cx);
-        let probing = registry.read(cx).probe_address(&text, cx);
-        self.said = Some((format!("Looking at {text}…").into(), false));
-        self.probing = Some(cx.spawn_in(window, async move |this, cx| {
-            let found = probing.await;
-            this.update_in(cx, |this, window, cx| {
-                let registry = ConnectionRegistry::global(cx);
-                let said = match found {
-                    Ok(Found::Server(url)) => {
-                        let connection =
-                            registry.update(cx, |registry, cx| registry.add_server(&url, cx));
-                        if let Some(connection) = connection {
-                            connection.update(cx, |c, cx| c.connect_if_idle(cx));
-                        }
-                        (
-                            format!(
-                                "An Omnigraph server answers at {}.",
-                                graph_list::server_name(&url)
-                            ),
-                            false,
-                        )
-                    }
-                    Ok(Found::ControlPlane(route)) => {
-                        registry.update(cx, |registry, cx| registry.add_control_plane(&route, cx));
-                        (
-                            format!(
-                                "Added the control plane {}: sign in to list its clusters.",
-                                graph_list::server_name(&route)
-                            ),
-                            false,
-                        )
-                    }
-                    Err(error) => (error, true),
-                };
-                this.probing = None;
-                if !said.1 {
-                    this.address
-                        .update(cx, |editor, cx| editor.set_text("", window, cx));
-                }
-                this.said = Some((said.0.into(), said.1));
-                this.follow(cx);
-            })
-            .ok();
-        }));
-        cx.notify();
     }
 
     /// Keeps the token typed for `connection`, in Studio's keychain, and connects with it
@@ -534,6 +443,9 @@ fn signed_in(plane: &ControlPlane) -> bool {
     plane.holds_sign_in() || matches!(plane.sign_in_state(), SignIn::SignedIn { .. })
 }
 
+/// One entry of a source's menu: its label, and what it does.
+type More = (SharedString, Rc<dyn Fn(&mut Window, &mut App)>);
+
 /// What a source draws: its words, and the parts under them.
 struct Block {
     id: String,
@@ -547,8 +459,10 @@ struct Block {
     graphs: Option<AnyElement>,
     /// Fields that fix it: a token, a graph's ID.
     fields: Vec<AnyElement>,
-    /// Buttons and the controls that act on the source.
+    /// The buttons a source needs answered now (Sign in, Connect, Try again).
     actions: Vec<AnyElement>,
+    /// What else can be done with it, in its menu: Refresh, Copy address.
+    more: Vec<More>,
     /// Sources inside it: a control plane's clusters, each with the words the filter reads.
     inside: Vec<(String, AnyElement)>,
     /// The words the filter reads: name, origin, address.
@@ -569,6 +483,7 @@ impl Block {
             graphs: None,
             fields: Vec::new(),
             actions: Vec::new(),
+            more: Vec::new(),
             inside: Vec::new(),
             haystack: String::new(),
             asked: false,
@@ -578,6 +493,36 @@ impl Block {
     /// Drawn as a row of a card, or inside its control plane's row.
     fn draw(self, cx: &App) -> AnyElement {
         let selector = format!("source-{}", self.id);
+        // The rest of what can be done with a source: in its menu, where a row's tools are
+        // found, not beside its name.
+        let menu = (!self.more.is_empty()).then(|| {
+            let more = self.more;
+            let selector = format!("more-{}", self.id);
+            let trigger = PopoverMenu::new(SharedString::from(format!("more-{}", self.id)))
+                .trigger(
+                    ds::icon_button(
+                        SharedString::from(format!("more-{}", self.id)),
+                        IconName::Ellipsis,
+                    )
+                    .tip(ds::tooltip("More")),
+                )
+                .menu(move |window, cx| {
+                    let more = more.clone();
+                    Some(ContextMenu::build(window, cx, move |mut menu, _, _| {
+                        for (label, run) in &more {
+                            let run = run.clone();
+                            menu =
+                                menu.entry(label.clone(), None, move |window, cx| run(window, cx));
+                        }
+                        menu
+                    }))
+                })
+                .anchor(gpui::Anchor::TopRight);
+            div()
+                .debug_selector(move || selector.clone())
+                .child(trigger)
+                .into_any_element()
+        });
         let standing = self.standing.map(|standing| {
             h_flex()
                 .flex_none()
@@ -623,7 +568,14 @@ impl Block {
                                 col.child(div().pl(px(INDENT)).child(ds::text::muted(self.origin)))
                             }),
                     )
-                    .children(standing),
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .gap(px(space::SM))
+                            .items_center()
+                            .children(standing)
+                            .children(menu),
+                    ),
             )
             .child(
                 v_flex()
@@ -715,12 +667,13 @@ impl Render for ConnectionsPage {
                 )))
                 .into_any_element()
         } else if blocks.is_empty() {
+            // Nothing to show: the way to a first one, here, where it is asked for.
             ds::card(cx)
                 .px(px(space::XL))
                 .py(px(space::LG))
                 .child(ds::text::muted(
-                    "No sources yet. Add a server or a control plane by its address above, or \
-                     make a graph on this computer below.",
+                    "No connections yet. Add a server or a control plane by its address, or set \
+                     up a graph on this computer.",
                 ))
                 .into_any_element()
         } else {
@@ -736,44 +689,38 @@ impl Render for ConnectionsPage {
                 }))
                 .into_any_element()
         };
-        let said = self.said.clone().map(|(words, error)| {
-            if error {
-                ds::text::error(words)
-            } else {
-                ds::text::meta(words)
-            }
-        });
-        let address_row = self.field_row(
-            "look-up-address".into(),
-            self.address.clone(),
-            [ds::button("look-up-address", "Look up")
-                .style(ButtonStyle::Filled)
-                .on_click(cx.listener(|this, _, window, cx| this.look_up(window, cx)))],
-            |this, window, cx| this.look_up(window, cx),
-            cx,
-        );
+        let empty = total == 0;
+        let recipe_open = self.recipe_open || empty;
         v_flex()
             .w_full()
             .gap(px(space::BETWEEN))
             .child(
                 v_flex()
                     .gap(px(space::SM))
-                    .child(ds::text::body("Add a source"))
-                    .child(ds::text::muted(
-                        "A server or a control plane, by its address. Studio looks at what \
-                         answers there and keeps nothing else.",
-                    ))
                     .child(
-                        div()
-                            .debug_selector(|| "connections-address".into())
-                            .child(address_row),
+                        h_flex()
+                            .w_full()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(space::SM))
+                            .child(ds::text::body("Sources"))
+                            .child(
+                                div().debug_selector(|| "add-connection".into()).child(
+                                    ds::button("add-connection", "Add connection…")
+                                        .style(ButtonStyle::Outlined)
+                                        .tip(ds::tooltip(
+                                            "Look at a server's or a control plane's address",
+                                        ))
+                                        .on_click(|_, window, cx| {
+                                            window.dispatch_action(
+                                                Box::new(AddConnection::default()),
+                                                cx,
+                                            )
+                                        }),
+                                ),
+                            ),
                     )
-                    .children(said),
-            )
-            .child(
-                v_flex()
-                    .gap(px(space::SM))
-                    .child(ds::text::body("Sources"))
                     .when(total > FILTER_FROM || filtering, |col| {
                         col.child(self.filter_row(total, filtering, cx))
                     })
@@ -782,27 +729,47 @@ impl Render for ConnectionsPage {
             .child(
                 v_flex()
                     .gap(px(space::SM))
-                    .child(ds::text::body("On this computer"))
-                    .child(ds::text::muted(
-                        "Paste this into your coding agent. It installs Omnigraph, makes a graph \
-                         on this computer and opens it here.",
-                    ))
-                    .child(
-                        div()
-                            .debug_selector(|| "local-prompt".into())
-                            .child(ds::prompt_field(
-                                "local-prompt",
-                                command_palette::first_run::PROMPT,
-                                cx,
-                            )),
-                    ),
+                    .when(!empty, |col| {
+                        col.child(
+                            h_flex().child(
+                                div().debug_selector(|| "recipe-toggle".into()).child(
+                                    ds::button("recipe-toggle", "Set up a graph on this computer")
+                                        .style(ButtonStyle::Subtle)
+                                        .start_icon(Icon::new(if recipe_open {
+                                            IconName::ChevronDown
+                                        } else {
+                                            IconName::ChevronRight
+                                        }))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.recipe_open = !this.recipe_open;
+                                            cx.notify();
+                                        })),
+                                ),
+                            ),
+                        )
+                    })
+                    .when(recipe_open, |col| {
+                        col.child(ds::text::muted(
+                            "Paste this into your coding agent. It installs Omnigraph, makes a \
+                             graph on this computer and opens it here.",
+                        ))
+                        .child(
+                            div()
+                                .debug_selector(|| "local-prompt".into())
+                                .child(ds::prompt_field(
+                                    "local-prompt",
+                                    command_palette::first_run::PROMPT,
+                                    cx,
+                                )),
+                        )
+                    }),
             )
             .into_any_element()
     }
 }
 
 impl ConnectionsPage {
-    /// The filter for a long list of sources: its own field, apart from the address to look up,
+    /// The filter for a long list of sources: its own field,
     /// with how many sources it leaves in view, and Clear (Esc in the field does the same).
     fn filter_row(&self, total: usize, filtering: bool, cx: &mut Context<Self>) -> AnyElement {
         let field = ds::search_field(self.filter.clone(), cx)
@@ -860,16 +827,16 @@ impl ConnectionsPage {
         block.origin = format!("Control plane · {}", organizations::oauth_host(&route));
         block.standing = Some(standing);
         block.asked = self.asking.as_deref() == Some(key.as_str());
-        let (account, control) = crate::cloud_settings::account(plane, cx);
-        let standing_label = block
-            .standing
-            .as_ref()
-            .map(|standing| standing.label.clone())
-            .unwrap_or_default();
-        block
-            .notes
-            .push(ds::text::meta(without_standing(&account, &standing_label)).into_any_element());
+        // The sign-in's own words, less what the row already says and what a plan's page adds:
+        // Settings › Omnigraph Cloud keeps the waitlist and the whole line.
+        let (account, control) = crate::cloud_settings::account(plane, false, cx);
+        if !account.is_empty() {
+            block.notes.push(ds::text::meta(account).into_any_element());
+        }
         block.actions.push(control);
+        if let Some(who) = plane.read(cx).account_name().filter(|_| signed) {
+            block.origin = format!("{} · {who}", block.origin);
+        }
         block.haystack = format!("{} {}", block.title, block.origin);
         if signed {
             self.plane_clusters(plane, &mut block, inside_a_plane, window, cx);
@@ -1059,25 +1026,14 @@ impl ConnectionsPage {
                         ));
                     }
                 }
-                for (index, (label, value)) in [
+                for (label, value) in [
                     ("Copy MCP link", cluster.mcp_url.clone()),
                     ("Copy endpoint", cluster.data_endpoint.clone()),
                     ("Copy cluster ID", Some(cluster.cluster_id.clone())),
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    let Some(value) = value else { continue };
-                    let note_key = key.clone();
-                    inner.actions.push(tagged(
-                        format!("copy-{index}-{key}"),
-                        ds::button(SharedString::from(format!("copy-{index}-{key}")), label)
-                            .style(ButtonStyle::Subtle)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
-                                this.say(&note_key, "Copied.", false, cx);
-                            })),
-                    ));
+                ] {
+                    if let Some(value) = value {
+                        inner.more.push(self.copy_entry(&key, label, value, cx));
+                    }
                 }
                 let words = format!(
                     "{} {} {} {} {}",
@@ -1125,11 +1081,14 @@ impl ConnectionsPage {
         };
         let key = format!("server:{url}");
         let mut block = Block::new(key.clone(), IconName::Server, name.clone());
-        block.origin = format!(
-            "{} · {}",
-            origin_words(source, &origin, &url, plane.as_deref()),
-            graph_list::server_name(&url)
-        );
+        let words = origin_words(source, &origin, &url, plane.as_deref());
+        let host = graph_list::server_name(&url);
+        // The address, unless the name is it already.
+        block.origin = if host == name {
+            words
+        } else {
+            format!("{words} · {host}")
+        };
         block.haystack = format!("{} {} {url}", block.title, block.origin);
         if !matches_filter(&self.filter.read(cx).text(cx), &block.haystack) {
             return None;
@@ -1265,7 +1224,10 @@ impl ConnectionsPage {
             Served::Graphs(ids) | Served::ListsNone(ids) => ids.clone(),
             _ => Vec::new(),
         };
-        block.graphs = Some(self.graphs_line(key, connection, &graphs, &ids, ready, cx));
+        // Its graphs are said once it answers: a line that only says it has not, repeats the row.
+        if ready || !matches!(graphs, Served::Unknown) {
+            block.graphs = Some(self.graphs_line(key, connection, &graphs, &ids, ready, cx));
+        }
         if denied {
             let field = self.field(key, "id", "Graph ID", false, window, cx);
             let (note_key, target) = (key.to_owned(), connection.clone());
@@ -1289,33 +1251,17 @@ impl ConnectionsPage {
                 ),
             );
         }
-        // Actions that apply to every connection that answers or not.
+        // What else can be done with a connection is in its menu.
         if failure.is_none() {
             let target = connection.clone();
-            block.actions.push(tagged(
-                format!("refresh-{key}"),
-                ds::button(SharedString::from(format!("refresh-{key}")), "Refresh")
-                    .style(ButtonStyle::Outlined)
-                    .tip(ds::tooltip("Check the server and read its graphs again"))
-                    .on_click(
-                        cx.listener(move |_, _, _, cx| target.update(cx, |c, cx| c.connect(cx))),
-                    ),
+            block.more.push((
+                "Refresh".into(),
+                Rc::new(move |_, cx| target.update(cx, |c, cx| c.connect(cx))),
             ));
         }
-        let copied = url;
-        let note_key = key.to_owned();
-        block.actions.push(tagged(
-            format!("copy-address-{key}"),
-            ds::button(
-                SharedString::from(format!("copy-address-{key}")),
-                "Copy address",
-            )
-            .style(ButtonStyle::Subtle)
-            .on_click(cx.listener(move |this, _, _, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
-                this.say(&note_key, "Copied.", false, cx);
-            })),
-        ));
+        block
+            .more
+            .push(self.copy_entry(key, "Copy address", url, cx));
         if let Some((words, error)) = self.said_of(key) {
             block.notes.push(if error {
                 ds::text::error(words).into_any_element()
@@ -1431,7 +1377,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use gpui::{TestAppContext, VisualTestContext};
+    use gpui::{Focusable as _, TestAppContext, VisualTestContext};
     use graph_store::graph_list::GraphList;
     use graph_store::operator_file::OperatorFile;
     use http_client::{AsyncBody, FakeHttpClient, Response};
@@ -1663,19 +1609,19 @@ mod tests {
         ] {
             assert!(drawn(&format!("source-{key}"), cx), "{key} is listed");
         }
-        // A healthy server: its graphs, Refresh, and no fix.
-        assert!(drawn("refresh-server:https://ok.test", cx));
+        // A healthy server: its graphs, its menu, and no fix.
+        assert!(drawn("more-server:https://ok.test", cx));
         assert!(!drawn("connect-server:https://ok.test", cx));
         // One that asks for a token: the field with Connect, no Refresh.
         assert!(drawn("connect-server:https://token.test", cx));
-        assert!(!drawn("refresh-server:https://token.test", cx));
+        assert!(!drawn("retry-server:https://token.test", cx));
         // One that does not answer: Try again.
         assert!(drawn("retry-server:https://down.test", cx));
         // One that lists none: the field for a graph's ID.
         assert!(drawn("open-id-server:https://denied.test", cx));
-        // Every source can have its address copied.
-        assert!(drawn("copy-address-server:https://env.test", cx));
-        assert!(drawn("copy-address-server:https://down.test", cx));
+        // Every source has a menu, where its address is copied.
+        assert!(drawn("more-server:https://env.test", cx));
+        assert!(drawn("more-server:https://down.test", cx));
     }
 
     /// A graph a server serves is a button that opens it: the graph joins the list as opening
@@ -1722,7 +1668,7 @@ mod tests {
             ConnectionState::Ready
         );
         assert!(!drawn(&format!("connect-{key}"), cx), "no longer asks");
-        assert!(drawn(&format!("refresh-{key}"), cx));
+        assert!(drawn(&format!("more-{key}"), cx));
     }
 
     /// Try again connects a server that did not answer once it does, and lists its graphs.
@@ -1787,41 +1733,24 @@ mod tests {
         assert_eq!((entries, tried), (0, true), "tried, and not yet listed");
     }
 
-    /// An address looked up adds the server that answers, and clears the field; an address
-    /// that answers nothing says so and keeps the text.
+    /// With no connection at all the page says so and leads with the way to one: Add
+    /// connection…, and the recipe for a graph on this computer open where it is asked for. With
+    /// connections the recipe is a disclosure, closed until asked.
     #[gpui::test]
-    fn an_address_is_looked_up_and_the_server_joins_the_sources(cx: &mut TestAppContext) {
+    fn a_first_run_leads_to_adding_and_a_recipe_is_a_disclosure(cx: &mut TestAppContext) {
         let (registry, _world) = world(OperatorFile::default(), cx);
-        let (page, cx) = page(900., cx);
-        assert!(drawn("connections-address", cx));
-        assert!(!drawn("source-server:https://new.test", cx));
-        let address = page.read_with(cx, |page, _| page.address.clone());
-        type_in(&address, "https://new.test", cx);
-        confirm_in(&address, cx);
-        cx.run_until_parked();
-        assert!(drawn("source-server:https://new.test", cx));
-        assert!(address.read_with(cx, |field, cx| field.text(cx)).is_empty());
-        let said = page.read_with(cx, |page, _| page.said.clone()).unwrap();
-        assert!(!said.1 && said.0.contains("new.test"), "{said:?}");
-        let held = registry.read_with(cx, |registry, _| registry.connections.len());
-        assert_eq!(held, 1);
-        // Nothing typed.
-        confirm_in(&address, cx);
-        assert_eq!(
-            page.read_with(cx, |page, _| page.said.clone()),
-            Some(("Enter an address.".into(), true))
-        );
-    }
-
-    /// With no source at all the page says so and still offers the way to make one: an address
-    /// to look up, and the recipe for a graph on this computer.
-    #[gpui::test]
-    fn a_first_run_has_no_sources_and_two_ways_to_make_one(cx: &mut TestAppContext) {
-        let (_registry, _world) = world(OperatorFile::default(), cx);
         let (_page, cx) = page(900., cx);
-        assert!(drawn("connections-address", cx));
+        assert!(drawn("add-connection", cx));
+        assert!(drawn("local-prompt", cx), "the empty page shows the recipe");
+        assert!(!drawn("recipe-toggle", cx));
+        add(&registry, "https://ok.test", cx);
+        cx.run_until_parked();
+        assert!(drawn("recipe-toggle", cx));
+        assert!(!drawn("local-prompt", cx), "closed until asked");
+        click("recipe-toggle", cx);
         assert!(drawn("local-prompt", cx));
-        assert!(!drawn("source-server:https://ok.test", cx));
+        click("recipe-toggle", cx);
+        assert!(!drawn("local-prompt", cx));
     }
 
     /// A graph the person hid is still a button on its source, dimmed, and says where to show it.
@@ -1868,7 +1797,7 @@ mod tests {
                     format!("connect-{key}"),
                     format!("retry-{key}"),
                     format!("open-id-{key}"),
-                    format!("refresh-{key}"),
+                    format!("more-{key}"),
                 ] {
                     if let Some(bounds) = cx.debug_bounds(selector(name.clone())) {
                         assert!(
@@ -1947,8 +1876,8 @@ mod tests {
             "an empty organization says so"
         );
         assert!(
-            drawn(&format!("copy-1-{cluster}"), cx),
-            "its endpoint can be copied"
+            drawn(&format!("more-{cluster}"), cx),
+            "its links are copied from its menu"
         );
         // Not connected until asked.
         click(&format!("show-{cluster}"), cx);
@@ -1959,26 +1888,6 @@ mod tests {
         let held = registry.read_with(cx, |registry, _| registry.connections.len());
         assert_eq!(held, 1, "the cluster's connection is held now");
         assert!(drawn(&format!("source-{cluster}"), cx));
-    }
-
-    /// A note goes on from the standing the row already shows.
-    #[test]
-    fn a_note_does_not_repeat_the_standing() {
-        assert_eq!(
-            without_standing(
-                "Not signed in. Omnigraph Cloud is in private preview.",
-                "Not signed in"
-            ),
-            "Omnigraph Cloud is in private preview."
-        );
-        assert_eq!(
-            without_standing("Signed in as ada.", "Not signed in"),
-            "Signed in as ada."
-        );
-        assert_eq!(
-            without_standing("Not signed in", "Not signed in"),
-            "Not signed in"
-        );
     }
 
     /// The filter's rule: every word, any case, anywhere in the name, address or origin.
@@ -1992,7 +1901,7 @@ mod tests {
         assert!(!matches_filter("acme staging", "Acme · prod-1"));
     }
 
-    /// A short list has no filter; a long one has it, apart from the address field, and
+    /// A short list has no filter; a long one has it, apart from Add connection…, and
     /// narrows by name, address or origin, says when nothing matches and clears with Esc.
     /// Filtering draws less and changes nothing: every connection and entry stays.
     #[gpui::test]
@@ -2006,7 +1915,7 @@ mod tests {
         }
         cx.run_until_parked();
         assert!(drawn("source-filter", cx));
-        assert!(drawn("connections-address", cx), "apart from the address");
+        assert!(drawn("add-connection", cx), "apart from the way to add one");
         let filter = page.read_with(cx, |page, _| page.filter.clone());
         type_in(&filter, "s3.test", cx);
         cx.run_until_parked();
@@ -2127,11 +2036,7 @@ mod tests {
             let filter = page.read_with(cx, |page, _| page.filter.clone());
             type_in(&filter, "s1", cx);
             cx.run_until_parked();
-            for name in [
-                "source-filter",
-                "source-filter-active",
-                "connections-address",
-            ] {
+            for name in ["source-filter", "source-filter-active", "add-connection"] {
                 let bounds = cx
                     .debug_bounds(selector(name))
                     .unwrap_or_else(|| panic!("{name} at {width}"));

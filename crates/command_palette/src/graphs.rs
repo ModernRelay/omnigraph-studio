@@ -27,7 +27,9 @@ use graph_store::{
     Organizations, ServerSource,
 };
 use studio_actions::palette::{OpenGraphMenu, TogglePinnedGraph};
-use studio_actions::workspace::{OpenConnections, OpenListedGraph, UpdateListedGraph};
+use studio_actions::workspace::{
+    AddConnection, OpenConnections, OpenListedGraph, UpdateListedGraph,
+};
 use studio_ui::ds::{self, Tipped as _, space};
 use studio_workspace::graph_windows::GraphWindow;
 use studio_workspace::open_failure::{self, Offer, OpenFailure, Place};
@@ -239,7 +241,7 @@ impl GraphRow {
             GraphRow::Served { .. } => (String::new(), false),
             GraphRow::Offered { pinned: true, .. } => ("Pinned".into(), false),
             GraphRow::Offered { .. } => (String::new(), false),
-            GraphRow::Connections { typed: Some(_), .. } => ("Look up".into(), false),
+            GraphRow::Connections { typed: Some(_), .. } => ("Add".into(), false),
             GraphRow::Connections { .. } => (String::new(), false),
         }
     }
@@ -1209,7 +1211,7 @@ impl CommandPalette {
             GraphRow::Listed { .. } | GraphRow::Served { .. } | GraphRow::Offered { .. } => {
                 ("Open", true)
             }
-            GraphRow::Connections { typed: Some(_), .. } => ("Look up", false),
+            GraphRow::Connections { typed: Some(_), .. } => ("Add", false),
             GraphRow::Connections { .. } => ("Show", false),
         })
     }
@@ -1237,13 +1239,16 @@ impl CommandPalette {
             GraphRow::Connections { typed, .. } => {
                 self.give_back_focus(window, cx);
                 cx.emit(gpui::DismissEvent);
-                window.dispatch_action(
-                    Box::new(OpenConnections {
-                        address: typed,
-                        plane: None,
-                    }),
-                    cx,
-                );
+                match typed {
+                    // A pasted address goes straight to the dialog that looks at it.
+                    Some(address) => window.dispatch_action(
+                        Box::new(AddConnection {
+                            address: Some(address),
+                        }),
+                        cx,
+                    ),
+                    None => window.dispatch_action(Box::new(OpenConnections::default()), cx),
+                }
             }
         }
     }
@@ -1821,9 +1826,8 @@ impl CommandPalette {
             GraphRow::Connections { typed, attention } => {
                 lines.push(text(match (typed, attention) {
                     (Some(typed), _) => format!(
-                        "↵ opens Settings › Connections with {typed} ready to look up: a \
-                         server's graphs are then listed with the others, a control plane asks \
-                         you to sign in."
+                        "↵ asks to add {typed} as a connection: a server's graphs are then \
+                         listed with the others, a control plane asks you to sign in."
                     ),
                     (None, 0) => "↵ opens Settings › Connections: every source of graphs, its \
                                   sign-in, token and graphs."

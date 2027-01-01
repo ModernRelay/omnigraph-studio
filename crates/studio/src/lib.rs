@@ -3,6 +3,7 @@
 
 mod about;
 mod activity;
+mod add_connection;
 mod cloud_settings;
 mod connections_page;
 pub mod deep_link;
@@ -200,13 +201,16 @@ pub fn init(cx: &mut App) {
         });
         workspace.register_action(
             |workspace, action: &studio_actions::workspace::OpenConnections, window, cx| {
-                open_connections(
-                    workspace,
-                    action.address.clone(),
-                    action.plane.clone(),
-                    window,
-                    cx,
-                );
+                open_connections(workspace, action.plane.clone(), window, cx);
+            },
+        );
+        workspace.register_action(
+            |workspace, action: &studio_actions::workspace::AddConnection, window, cx| {
+                open_connections(workspace, None, window, cx);
+                let address = action.address.clone();
+                workspace.toggle_modal(window, cx, move |window, cx| {
+                    add_connection::AddConnectionModal::new(address, window, cx)
+                });
             },
         );
         workspace.register_action_when(
@@ -353,16 +357,13 @@ fn open_settings(
 /// graph picker, a status mark and a link that asks for a sign-in all lead here.
 fn open_connections(
     workspace: &mut Workspace,
-    address: Option<String>,
     plane: Option<String>,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
     workspace.hide_modal(window, cx);
     if let Some(view) = open_settings(workspace, window, cx) {
-        view.update(cx, |view, cx| {
-            view.show_connections(address, plane, window, cx)
-        });
+        view.update(cx, |view, cx| view.show_connections(plane, window, cx));
     }
 }
 
@@ -1115,7 +1116,7 @@ fn ask_for_sign_in(plane: &Entity<graph_store::ControlPlane>, cx: &mut App) {
     let key = plane.read(cx).key();
     let show = move |workspace: &Entity<Workspace>, window: &mut Window, cx: &mut App| {
         workspace.update(cx, |workspace, cx| {
-            open_connections(workspace, None, Some(key.clone()), window, cx)
+            open_connections(workspace, Some(key.clone()), window, cx)
         });
         window.activate_window();
     };
@@ -2821,21 +2822,18 @@ mod start_tests {
         assert!(!said.1 && said.0.contains("ghost"));
     }
 
-    /// The picker, a status mark and a link lead to Settings › Connections: the tab opens on it,
-    /// the address typed is in its field with the keyboard there, and the control plane a link
-    /// asks to sign in to is the row marked.
+    /// The picker, a status mark and a link lead to Settings › Connections: the tab opens on it.
+    /// A pasted address goes to the Add connection dialog over it, with the address in its field
+    /// and the keyboard there.
     #[gpui::test]
     fn the_picker_and_links_open_settings_on_connections(cx: &mut TestAppContext) {
         let (_registry, _servers, _asked) = studio_with_servers(cx);
+        cx.update(|cx| {
+            cx.bind_keys([gpui::KeyBinding::new("enter", menu::Confirm, None)]);
+        });
         let (workspace, cx) = cx.add_window_view(Workspace::new);
         workspace.update_in(cx, |workspace, window, cx| {
-            open_connections(
-                workspace,
-                Some("https://typed.test".into()),
-                None,
-                window,
-                cx,
-            )
+            open_connections(workspace, None, window, cx)
         });
         cx.run_until_parked();
         let view = workspace.read_with(cx, |workspace, _| {
@@ -2844,11 +2842,32 @@ mod start_tests {
                 .find_map(|item| item.to_any().downcast::<settings_view::SettingsView>().ok())
                 .expect("the settings tab is open")
         });
-        let (section, typed) =
-            view.read_with(cx, |view, cx| (view.section(), view.address_typed(cx)));
-        assert_eq!(section, Some("Connections"));
-        assert_eq!(typed, "https://typed.test");
-        assert!(cx.update(|window, cx| view.read(cx).address_has_keyboard(window, cx)));
+        assert_eq!(
+            view.read_with(cx, |view, _| view.section()),
+            Some("Connections")
+        );
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.toggle_modal(window, cx, |window, cx| {
+                add_connection::AddConnectionModal::new(
+                    Some("https://typed.test".into()),
+                    window,
+                    cx,
+                )
+            });
+        });
+        let modal = workspace
+            .read_with(cx, |workspace, _| {
+                workspace.active_modal::<add_connection::AddConnectionModal>()
+            })
+            .expect("the dialog is open");
+        let (typed, error, looking) = modal.read_with(cx, |modal, cx| modal.state(cx));
+        assert_eq!(
+            (typed.as_str(), error, looking),
+            ("https://typed.test", None, false)
+        );
+        assert!(
+            cx.update(|window, cx| modal.read(cx).focus_handle(cx).contains_focused(window, cx))
+        );
     }
 
     /// A graph Studio's environment server serves that no list holds (one other than the graph

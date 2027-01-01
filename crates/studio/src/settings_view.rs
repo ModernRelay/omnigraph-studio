@@ -266,12 +266,10 @@ impl SettingsView {
         }
     }
 
-    /// Shows Settings › Connections, as the picker and a link ask for it: with `address` put in
-    /// the field for a lookup, and `plane`'s row marked as asking, with the keyboard in the
-    /// field.
+    /// Shows Settings › Connections, as the picker and a link ask for it, with `plane`'s row
+    /// marked as asking.
     pub fn show_connections(
         &mut self,
-        address: Option<String>,
         plane: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -280,7 +278,7 @@ impl SettingsView {
         self.search
             .update(cx, |search, cx| search.set_text("", window, cx));
         self.sources
-            .update(cx, |sources, cx| sources.show(address, plane, window, cx));
+            .update(cx, |sources, cx| sources.show(plane, cx));
         cx.notify();
     }
 
@@ -288,18 +286,6 @@ impl SettingsView {
     #[cfg(test)]
     pub(crate) fn section(&self) -> Option<&'static str> {
         self.section
-    }
-
-    /// What is typed in Connections' address field, for a test.
-    #[cfg(test)]
-    pub(crate) fn address_typed(&self, cx: &App) -> String {
-        self.sources.read(cx).address_text(cx)
-    }
-
-    /// Whether the keyboard is in Connections' address field, for a test.
-    #[cfg(test)]
-    pub(crate) fn address_has_keyboard(&self, window: &Window, cx: &App) -> bool {
-        self.sources.read(cx).address_focus(cx).is_focused(window)
     }
 
     /// The graph whose scope the tab offers: the window's, which can change while the tab is
@@ -1567,9 +1553,7 @@ mod tests {
                 "{width}"
             );
             assert_eq!(cx.debug_bounds("settings-nav").is_some(), !chips, "{width}");
-            let page = cx
-                .debug_bounds("connections-address")
-                .expect("the address field");
+            let page = cx.debug_bounds("add-connection").expect("the add button");
             assert!(
                 page.right() <= px(width) && page.left() >= px(0.),
                 "the button is inside the tab at {width}: {page:?}"
@@ -1769,7 +1753,7 @@ mod tests {
             cx.run_until_parked();
             cx.run_until_parked();
             let at = gpui::point(px(width - 60.), px(height - 40.));
-            let start = cx.debug_bounds("connections-address").expect("drawn").top();
+            let start = cx.debug_bounds("add-connection").expect("drawn").top();
             let body = cx.debug_bounds("settings-body").expect("the page body");
             assert!(
                 body.bottom() > px(height),
@@ -1779,7 +1763,7 @@ mod tests {
             for _ in 0..30 {
                 wheel(at, -400., cx);
             }
-            let moved = cx.debug_bounds("connections-address").map(|b| b.top());
+            let moved = cx.debug_bounds("add-connection").map(|b| b.top());
             assert!(
                 moved.is_none_or(|top| top < start),
                 "{width}x{height}: the wheel moved the page ({start:?} → {moved:?})"
@@ -1794,7 +1778,7 @@ mod tests {
             for _ in 0..30 {
                 wheel(at, 400., cx);
             }
-            let back = cx.debug_bounds("connections-address").expect("drawn").top();
+            let back = cx.debug_bounds("add-connection").expect("drawn").top();
             assert_eq!(back, start, "{width}x{height}: back at the top");
         }
     }
