@@ -358,6 +358,9 @@ pub mod size {
     pub const FIELD_NARROW: f32 = 180.;
     /// A field in a bar or a row (a bulk edit's value, a setting's text).
     pub const FIELD: f32 = 220.;
+    /// The least a search field gets in a header that wraps its buttons beneath it, so it never
+    /// shrinks to a stub (Settings' header, the sources' filter).
+    pub const SEARCH_MIN: f32 = FIELD * 0.7;
     /// The narrowest a setting's title and description get beside its control
     /// ([`crate::ds::setting_row`]): where the two columns would not both fit, the control goes
     /// under its description.

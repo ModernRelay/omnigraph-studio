@@ -150,7 +150,7 @@ omnigraph-studio://open-cluster?api=<route>&organization=<org>&cluster=<id>&inca
 | What is wrong | Shown |
 |---|---|
 | Studio holds no control plane at `api` | "Studio does not know the control plane at <host>. A link never adds one: Omnigraph Cloud's address is in the settings, and another is one a CLI profile names." |
-| No sign-in held | "Sign in to <plane> under “Open a graph”, then open the link again; a link never signs in." |
+| No sign-in held | "Sign in to <plane> in Settings › Connections, then open the link again; a link never signs in." |
 | The control plane refused or did not answer | "<plane> did not answer for the link's cluster:" and its words |
 | Another incarnation | "<cluster> was deleted and made again since the link was made. Make the link again with `omnigraph studio`." |
 | No data endpoint | "<cluster> has no data endpoint to open yet: it is <state>." |

@@ -795,6 +795,7 @@ stays the person's: `SaveText`, `SaveField`, `SaveDrafts` and `SaveNodeDrafts` a
 | 2026-12-11 | An action dispatched by name takes effect when its effects flush, in a window that is not focused, and in no other window | `studio_workspace` test `an_action_run_by_name_lands_in_its_window_when_effects_flush`: `registry::dispatch("studio::ToggleSidebar")` in the window behind | Confirmed. Nothing changes before the flush |
 | 2026-12-11 | Every GPUI action in Studio has an entry or its owner's row | `crates/studio/tests/registry.rs`, `every_action_has_an_entry_or_its_owners_row`. 965 names: 242 Studio actions, 687 Zed actions under 45 owners, 36 old names | Confirmed. Four Zed owners (`assistant2`, `branches`, `outline_panel`, `zed_actions`) have only old names and need no row |
 | 2026-12-11 | The palette lists what it listed before | `the_palette_leaves_out_what_it_left_out_before` compares each name's `palette` with the removed `hidden` rule. `every_declared_condition_is_given` checks that `When` is exactly the three update actions that had `offered` predicates, and that each predicate is given at start. The predicates are the same functions as before, moved from `offered::when` to `registry::when` | Confirmed for all 965 names |
+| 2027-01-01 | A fourth conditional action: Omnigraph Cloud's sign-in | `every_declared_condition_is_given` now expects `studio::SignInToOmnigraphCloud` beside the three update actions, each given its condition at start ([068](../068-connections-page/plan.md), Omnigraph Cloud's sign-in) | Pass |
 | 2026-12-11 | Every Studio action's key is as its entry says | `crates/studio/tests/keymaps.rs`, `every_action_has_the_key_its_entry_says`, on all three keymaps. 64 entries are `Unbound`: the 28 names of the old `PALETTE_ONLY`, and 36 that take arguments | Confirmed. The test now covers all 242 actions. The old one covered the 199 without arguments |
 | 2026-12-11 | GPUI's schemas are complete: `required` and `additionalProperties: false` | The 43 schemas from `App::action_schemas` | `required` holds. For each schema, an object with just its required fields builds, and one without any of them does not (`every_arguments_schema_is_complete`). No schema has `additionalProperties: false`: serde ignores unknown fields, and saved Cards tabs rely on that. `registry::args` closes every object, `$defs` too, and the test checks it |
 | 2026-12-11 | `Reach::Agents(Effect::Graph)` cannot be written | A `compile_fail` doctest on `AgentEffect`, beside one that compiles with `AgentEffect::Window` | Confirmed |
@@ -872,7 +873,7 @@ stays the person's: `SaveText`, `SaveField`, `SaveDrafts` and `SaveNodeDrafts` a
 Found while building step 1 (2026-12-11):
 
 - **Effect has a fourth value, `Outside`.** `Window`, `Views` and `Graph` could not hold 22
-  actions truthfully. Some write settings or the graph list (the font size, `RemoveListedGraph`).
+  actions truthfully. Some write settings or the graph list (the font size, and once `RemoveListedGraph`, retired by spec 067).
   Some use the clipboard (`CopyLink`, `CopyCell`), another app (`RevealLog`, `ViewReleaseNotes`)
   or a model (`FilterInWords`, `Summarize`). `Quit` and the updates act on Studio itself.
   `AgentEffect` is unchanged, so none of these can reach agents.

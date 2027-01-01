@@ -63,6 +63,7 @@ const EARLIER_LOCAL_TARGET: &str = "local";
 
 /// Where an earlier Studio's state and the operator file are: Studio's own
 /// ([`Places::real`]), or a test's.
+#[derive(Clone)]
 pub(crate) struct Places {
     /// Studio's data directory, which holds `graphs.json` and every other state file.
     pub(crate) data_dir: PathBuf,
@@ -596,35 +597,26 @@ fn rebased(text: &str, from: &Path, to: &Path) -> Option<String> {
     Some(to.join(rest).to_string_lossy().into_owned())
 }
 
-/// Deletes what Studio saved of the graph whose key is `key`: its settings' `graphs` entry, its
-/// tabs and drafts and its saved queries' folder. Every part is tried; the error says each that
-/// failed. As [`move_saved_state`], for a graph no window has open.
-pub(crate) fn delete_saved_state(places: &Places, key: &str) -> Result<(), String> {
-    let mut errors = Vec::new();
-    let settings = studio_settings::edit_file(&places.settings_file, |settings| {
-        settings.graphs.remove(key);
-    });
-    errors.extend(settings.err());
+/// What Settings › Storage › Clear local workspace deletes of the graph whose key is `key`: its
+/// open tabs, their layout and its unsaved drafts, the one file `workspaces/<hash>.json`
+/// ([`studio_workspace::workspace_file`]). Nothing else is touched: its saved queries' folder
+/// and any `.gq` file anywhere, its saved views and per-graph settings (the settings file's
+/// `graphs` entry), its pin, name and hiding, and the graph itself are the person's and stay.
+/// Whether a file was there says whether anything was cleared. As [`move_saved_state`], for a
+/// graph no window has open: the caller checks that, and again before it calls.
+pub(crate) fn clear_workspace(places: &Places, key: &str) -> Result<bool, String> {
     let tabs = places.workspace_file(key);
-    if let Err(error) = std::fs::remove_file(&tabs)
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        errors.push(format!("{} could not be removed: {error}", tabs.display()));
+    match std::fs::remove_file(&tabs) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!("{} could not be removed: {error}", tabs.display())),
     }
-    let queries = places.queries_dir(key);
-    if let Err(error) = std::fs::remove_dir_all(&queries)
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        errors.push(format!(
-            "{} could not be removed: {error}",
-            queries.display()
-        ));
-    }
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(errors.join("; "))
-    }
+}
+
+/// Whether the graph whose key is `key` has tabs or drafts saved, which
+/// [`clear_workspace`] would delete.
+pub(crate) fn has_workspace(places: &Places, key: &str) -> bool {
+    exists(&places.workspace_file(key))
 }
 
 /// How many saved queries the graph whose key is `key` has: the `.gq` files in its folder, as
@@ -1302,10 +1294,10 @@ targets:
         );
     }
 
-    /// Deleting a graph's state removes its settings, tabs and saved queries,
-    /// and nothing of another graph's.
+    /// Clearing a graph's local workspace deletes its tabs and drafts and nothing else: its saved
+    /// queries, other `.gq` files, saved views and settings, and every other graph's state stay.
     #[test]
-    fn deleting_removes_one_graphs_state() {
+    fn clearing_removes_only_one_graphs_tabs_and_drafts() {
         let earlier = Earlier::new();
         earlier.write(
             &earlier.places.settings_file,
@@ -1321,24 +1313,41 @@ targets:
         earlier.query(NEW_LOCAL, "a.gq");
         earlier.tabs(NEW_CRM, "{}");
         earlier.tabs(NEW_LOCAL, "{}");
-        assert_eq!(saved_query_count(&earlier.places, NEW_CRM), 3);
+        assert!(has_workspace(&earlier.places, NEW_CRM));
+        let before = earlier.read(&earlier.places.settings_file);
 
-        delete_saved_state(&earlier.places, NEW_CRM).unwrap();
-        assert_eq!(saved_query_count(&earlier.places, NEW_CRM), 0);
-        assert!(!earlier.places.queries_dir(NEW_CRM).exists());
+        assert_eq!(clear_workspace(&earlier.places, NEW_CRM), Ok(true));
+        assert!(!has_workspace(&earlier.places, NEW_CRM));
         assert!(!earlier.places.workspace_file(NEW_CRM).exists());
-        let graphs = earlier.settings_graphs();
-        assert!(!graphs.contains_key(NEW_CRM));
-        assert_eq!(graphs[NEW_LOCAL].tree_page_size, Some(30));
+        // What the person wrote stays: queries (and the file beside them), views, settings.
+        assert_eq!(saved_query_count(&earlier.places, NEW_CRM), 3);
         assert!(
             earlier
-                .read(&earlier.places.settings_file)
-                .contains("// Kept.")
+                .places
+                .queries_dir(NEW_CRM)
+                .join("notes.txt")
+                .exists()
         );
+        assert_eq!(earlier.read(&earlier.places.settings_file), before);
+        assert_eq!(earlier.settings_graphs()[NEW_CRM].tree_page_size, Some(20));
+        // Another graph's state is untouched.
         assert_eq!(saved_query_count(&earlier.places, NEW_LOCAL), 1);
         assert!(earlier.places.workspace_file(NEW_LOCAL).exists());
-        // A graph with nothing saved deletes nothing, without an error.
-        delete_saved_state(&earlier.places, NEW_INVENTORY).unwrap();
+        // Clearing again, or a graph with nothing saved, clears nothing, without an error.
+        assert_eq!(clear_workspace(&earlier.places, NEW_CRM), Ok(false));
+        assert_eq!(clear_workspace(&earlier.places, NEW_INVENTORY), Ok(false));
+    }
+
+    /// A workspace that cannot be removed is an error that says which file, not a silent keep.
+    #[cfg(unix)]
+    #[test]
+    fn a_workspace_that_cannot_be_cleared_says_so() {
+        let earlier = Earlier::new();
+        // A directory where the file should be: removing a file there fails, but not as absent.
+        let file = earlier.places.workspace_file(NEW_CRM);
+        std::fs::create_dir_all(&file).unwrap();
+        let error = clear_workspace(&earlier.places, NEW_CRM).unwrap_err();
+        assert!(error.contains("could not be removed"), "{error}");
     }
 
     const PEOPLE_GQ: &str = "query everyone() { match { $p: Person } return { $p.name } }\n\n\

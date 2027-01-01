@@ -3,13 +3,17 @@
 
 mod about;
 mod activity;
+mod add_connection;
 mod cloud_settings;
+mod connection_prompt;
+mod connections_page;
 pub mod deep_link;
 #[cfg(debug_assertions)]
 mod design_gallery;
 // Unused until startup, Remove and Update call it (spec 053).
 #[allow(dead_code)]
 mod graph_move;
+mod graph_pages;
 mod graph_windows;
 #[cfg(test)]
 mod joint_tests;
@@ -36,7 +40,7 @@ use studio_actions::registry;
 use studio_actions::update::{CheckForUpdates, DownloadUpdate, RestartToUpdate, ViewReleaseNotes};
 use studio_actions::workspace::{
     About, DecreaseFontSize, IncreaseFontSize, NewWindow, OpenLink, OpenSettings, Quit,
-    ResetFontSize, RevealLog,
+    ResetFontSize, RevealLog, SignInToOmnigraphCloud,
 };
 use studio_update::{UpdateState, Updater};
 use studio_workspace::{SavedGraph, SavedWindow, ToastKind, Workspace};
@@ -160,6 +164,7 @@ pub fn init(cx: &mut App) {
         |cx| update_is(cx, |state| matches!(state, UpdateState::Available { .. })),
         cx,
     );
+    register_cloud_sign_in(cx);
     cx.on_action(|_: &ViewReleaseNotes, cx| {
         if let Some(updater) = Updater::global(cx) {
             let url = updater.read(cx).release_notes_url();
@@ -196,6 +201,42 @@ pub fn init(cx: &mut App) {
         workspace.register_action(|workspace, _: &OpenSettings, window, cx| {
             open_settings(workspace, window, cx);
         });
+        workspace.register_action(
+            |workspace, action: &studio_actions::workspace::OpenConnections, window, cx| {
+                open_connections(workspace, action.plane.clone(), window, cx);
+            },
+        );
+        workspace.register_action(
+            |workspace, action: &studio_actions::workspace::ConnectWithToken, window, cx| {
+                prompt_connection(
+                    workspace,
+                    connection_prompt::Ask::Token,
+                    &action.server,
+                    window,
+                    cx,
+                );
+            },
+        );
+        workspace.register_action(
+            |workspace, action: &studio_actions::workspace::OpenGraphById, window, cx| {
+                prompt_connection(
+                    workspace,
+                    connection_prompt::Ask::GraphId,
+                    &action.server,
+                    window,
+                    cx,
+                );
+            },
+        );
+        workspace.register_action(
+            |workspace, action: &studio_actions::workspace::AddConnection, window, cx| {
+                open_connections(workspace, None, window, cx);
+                let address = action.address.clone();
+                workspace.toggle_modal(window, cx, move |window, cx| {
+                    add_connection::AddConnectionModal::new(address, window, cx)
+                });
+            },
+        );
         workspace.register_action_when(
             |workspace, _| workspace.session().is_some(),
             |workspace, _: &studio_actions::workspace::CopyLink, _, cx| copy_link(workspace, cx),
@@ -229,6 +270,47 @@ pub fn init(cx: &mut App) {
         );
     })
     .detach();
+}
+
+/// Omnigraph Cloud's sign-in, one action for every place that offers it (the palette, the first
+/// Open dialog, the empty window): it starts the control plane's own sign-in, the one Settings
+/// shows, and is offered while [`cloud_to_sign_in`] holds. App-wide, so it runs with no graph and
+/// with one.
+fn register_cloud_sign_in(cx: &mut App) {
+    cx.on_action(|_: &SignInToOmnigraphCloud, cx| {
+        if let Some(plane) = cloud_to_sign_in(cx) {
+            plane.update(cx, |plane, cx| plane.sign_in(cx));
+        }
+    });
+    registry::when::<SignInToOmnigraphCloud>(|cx| cloud_to_sign_in(cx).is_some(), cx);
+}
+
+/// Omnigraph Cloud's control plane, when signing in to it is what the person can do: it is the
+/// plane at the `default_control_plane` address, that address is Omnigraph Cloud's own, and the
+/// plane has read what the keychain kept and is signed out (its sign-in offered, or one that could not start, which asking again
+/// retries). Not one signed in, even to no organization (that is the waitlist's, spec 047), one
+/// under way (its own surfaces say so and cancel it), a custom or off plane, or one whose
+/// server offers no sign-in.
+pub(crate) fn cloud_to_sign_in(cx: &App) -> Option<Entity<graph_store::ControlPlane>> {
+    use graph_store::sign_in::SignIn;
+    let registry = ConnectionRegistry::try_global(cx)?;
+    registry
+        .read(cx)
+        .control_planes
+        .iter()
+        .find(|plane| {
+            let plane = plane.read(cx);
+            plane.is_default()
+                && waitlist::is_cloud_address(&plane.route)
+                // A sign-in the keychain kept is still being read at launch, and the plane is
+                // "offered" until it is: asking now would drop it for a new sign-in.
+                && plane.kept_read()
+                && matches!(
+                    plane.sign_in_state(),
+                    SignIn::Offered { .. } | SignIn::Unavailable(_)
+                )
+        })
+        .cloned()
 }
 
 /// Whether the updater's state is one `test` accepts.
@@ -334,6 +416,45 @@ fn open_settings(
         return Some(view);
     }
     None
+}
+
+/// Asks, in a dialog, what the server at `server` wants of the person: its token, or a graph's ID.
+/// A server no longer held asks nothing.
+fn prompt_connection(
+    workspace: &mut Workspace,
+    ask: connection_prompt::Ask,
+    server: &str,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let Some(registry) = graph_store::ConnectionRegistry::try_global(cx) else {
+        return;
+    };
+    let connection = registry
+        .read(cx)
+        .connections
+        .iter()
+        .find(|connection| connection.read(cx).server.url == server)
+        .cloned();
+    if let Some(connection) = connection {
+        workspace.toggle_modal(window, cx, move |window, cx| {
+            connection_prompt::ConnectionPrompt::new(ask, connection, window, cx)
+        });
+    }
+}
+
+/// Opens the settings tab on Connections: every source of graphs, with what each needs. The
+/// graph picker, a status mark and a link that asks for a sign-in all lead here.
+fn open_connections(
+    workspace: &mut Workspace,
+    plane: Option<String>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    workspace.hide_modal(window, cx);
+    if let Some(view) = open_settings(workspace, window, cx) {
+        view.update(cx, |view, cx| view.show_connections(plane, window, cx));
+    }
 }
 
 /// A window's options, at `bounds` or else where the last moved window was.
@@ -801,7 +922,7 @@ fn link_opened(cx: &mut App) {
 /// Opens "Open a graph", the palette's Graphs scope, which checks the servers it lists.
 fn show_open_dialog(workspace: &Entity<Workspace>, window: &mut Window, cx: &mut App) {
     workspace.update(cx, |workspace, cx| {
-        command_palette::open_graphs(workspace, command_palette::GraphsAt::Graphs, window, cx)
+        command_palette::open_graphs(workspace, window, cx)
     });
 }
 
@@ -1079,17 +1200,13 @@ fn open_cluster_link(
     .detach();
 }
 
-/// Shows "Open a graph" at `plane`'s sign-in: what a link to one of its clusters asks for first.
+/// Shows Settings › Connections at `plane`'s sign-in: what a link to one of its clusters asks for
+/// first.
 fn ask_for_sign_in(plane: &Entity<graph_store::ControlPlane>, cx: &mut App) {
     let key = plane.read(cx).key();
     let show = move |workspace: &Entity<Workspace>, window: &mut Window, cx: &mut App| {
         workspace.update(cx, |workspace, cx| {
-            command_palette::open_graphs(
-                workspace,
-                command_palette::GraphsAt::SignIn(key.clone()),
-                window,
-                cx,
-            )
+            open_connections(workspace, Some(key.clone()), window, cx)
         });
         window.activate_window();
     };
@@ -1128,7 +1245,7 @@ fn link_cluster(
     let detail = match answer {
         None => {
             return Err(format!(
-                "Sign in to {plane_name} under “Open a graph”, then open the link again."
+                "Sign in to {plane_name} in Settings › Connections, then open the link again."
             ));
         }
         Some(Err(
@@ -1767,37 +1884,65 @@ mod start_tests {
         })
     }
 
-    /// The list's Remove, asked in the turn its graph's window is asked for, before GPUI has
-    /// built that window: the window is opening with the graph, and its session will save its
-    /// tabs under the graph's address, so Remove is refused as for an open window and neither the
-    /// entry nor what Studio saved of it goes (spec 053, Correction 16).
+    /// Places to keep a graph's saved state in, in a folder of their own.
+    fn places_in_a_folder() -> graph_move::Places {
+        let data_dir = tempfile::tempdir().unwrap().keep();
+        graph_move::Places {
+            settings_file: data_dir.join("settings.json"),
+            operator_file: None,
+            data_dir,
+        }
+    }
+
+    /// Tabs saved for the graph at `address`, in `places`.
+    fn save_tabs(places: &graph_move::Places, address: &Address) {
+        let file = studio_workspace::workspace_file(&places.data_dir, &address.key());
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, "{}").unwrap();
+    }
+
+    /// Clearing a local workspace, asked in the turn its graph's window is asked for, before GPUI
+    /// has built that window: the window is opening with the graph, and its session will save its
+    /// tabs under the graph's address, so clearing is refused as for an open window and what
+    /// Studio saved stays (spec 053, Correction 16; spec 067).
     #[gpui::test]
-    fn remove_waits_for_a_window_opening_with_the_graph(cx: &mut TestAppContext) {
+    fn clearing_waits_for_a_window_opening_with_the_graph(cx: &mut TestAppContext) {
         let (registry, _) = two_graphs(cx);
         let knowledge = Address::server("http://127.0.0.1:8787", "knowledge").unwrap();
-        let (workspace, cx) = window_to_ask_in(cx);
+        let places = places_in_a_folder();
+        save_tabs(&places, &knowledge);
+        let (_workspace, cx) = window_to_ask_in(cx);
+        // Asked in the turn after the open, as a click is, before GPUI has built the window.
+        let refusal = std::rc::Rc::new(std::cell::RefCell::new(None));
         cx.update(|window, cx| {
             window.dispatch_action(open_listed(&knowledge, true), cx);
-            window.dispatch_action(
-                Box::new(studio_actions::workspace::RemoveListedGraph {
-                    key: knowledge.key(),
-                }),
-                cx,
-            );
+            let (key, places, refusal) = (knowledge.key(), places.clone(), refusal.clone());
+            // The dispatch is itself queued, and the open defers once more: asked after both.
+            window.defer(cx, move |window, cx| {
+                window.defer(cx, move |_, cx| {
+                    *refusal.borrow_mut() = Some((
+                        listed_graphs::clear_refusal(&key, cx),
+                        listed_graphs::clear_local_workspace(&key, &places, cx),
+                    ));
+                })
+            });
         });
         cx.run_until_parked();
-        assert!(
-            registry.read_with(cx, |registry, _| registry.lists(&knowledge)),
-            "still listed"
-        );
         assert_eq!(
-            last_toast(&workspace, cx),
-            "Close knowledge in its window first."
+            refusal.take(),
+            Some((
+                Some("Close knowledge in its window first.".to_owned()),
+                Err("Close knowledge in its window first.".to_owned())
+            ))
         );
+        assert!(graph_move::has_workspace(&places, &knowledge.key()));
+        cx.run_until_parked();
+        assert!(registry.read_with(cx, |registry, _| registry.lists(&knowledge)));
+        assert!(graph_move::has_workspace(&places, &knowledge.key()));
         assert_eq!(windows_graphs(cx), [vec!["knowledge".to_owned()]]);
     }
 
-    /// The list's Update, asked in the turn its graph's window is asked for: refused, as Remove
+    /// The list's Update, asked in the turn its graph's window is asked for: refused, as clearing
     /// is, so the window opening at the old address does not save under an address the list no
     /// longer holds.
     #[gpui::test]
@@ -2271,10 +2416,9 @@ mod start_tests {
         let unsigned = cx.update(|cx| {
             link_cluster(&address, &cluster_identity("01I"), &plane, "Acme", None, cx)
         });
-        assert!(
-            unsigned
-                .unwrap_err()
-                .starts_with("Sign in to Omnigraph Cloud")
+        assert_eq!(
+            unsigned.unwrap_err(),
+            "Sign in to Omnigraph Cloud in Settings › Connections, then open the link again."
         );
     }
 
@@ -2555,7 +2699,7 @@ mod start_tests {
 
     /// The list's actions run from a window, as the palette dispatches them: each reads every
     /// window's workspace, the one dispatching included, so none may run inside its update.
-    /// Opening a graph no window holds, removing one, and refusing to remove the one shown.
+    /// Opening a graph no window holds, and refusing to clear the one shown.
     #[gpui::test]
     fn the_lists_actions_run_from_a_window(cx: &mut TestAppContext) {
         let (registry, servers, _asked) = studio_with_servers(cx);
@@ -2578,21 +2722,381 @@ mod start_tests {
             assert_eq!(workspace.session().unwrap().read(cx).graph_id, "notes");
         });
 
-        cx.dispatch_action(studio_actions::workspace::RemoveListedGraph { key: other.key() });
+        // Clearing the local workspace of the graph shown is refused, of the other it is not.
+        let places = places_in_a_folder();
+        save_tabs(&places, &shown);
+        save_tabs(&places, &other);
+        let (refused, cleared) = cx.update(|_, cx| {
+            (
+                listed_graphs::clear_local_workspace(&shown.key(), &places, cx),
+                listed_graphs::clear_local_workspace(&other.key(), &places, cx),
+            )
+        });
+        assert_eq!(refused, Err("Close notes in its window first.".to_owned()));
+        assert_eq!(cleared, Ok(true));
+        assert!(graph_move::has_workspace(&places, &shown.key()));
+        assert!(!graph_move::has_workspace(&places, &other.key()));
+        assert_eq!(
+            registry.read_with(cx, |registry, _| registry.entries().len()),
+            2,
+            "nothing leaves the list"
+        );
+    }
+
+    /// The Storage page over `places`, in a window.
+    fn storage_page(
+        places: graph_move::Places,
+        cx: &mut TestAppContext,
+    ) -> (
+        Entity<graph_pages::GraphPages>,
+        &mut gpui::VisualTestContext,
+    ) {
+        let (pages, cx) = cx.add_window_view(|_, cx| {
+            graph_pages::GraphPages::with_places(graph_pages::Page::Storage, places, cx)
+        });
         cx.run_until_parked();
-        cx.dispatch_action(studio_actions::workspace::RemoveListedGraph { key: shown.key() });
+        (pages, cx)
+    }
+
+    fn click(selector: &'static str, cx: &mut gpui::VisualTestContext) {
+        let bounds = cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} was not drawn"));
+        cx.simulate_click(bounds.center(), gpui::Modifiers::none());
         cx.run_until_parked();
-        let left: Vec<Address> = registry.read_with(cx, |registry, _| {
-            registry
-                .entries()
-                .iter()
-                .map(|entry| entry.address.clone())
-                .collect()
+    }
+
+    /// Clear local workspace… asks first, naming what goes and what stays; confirmed, it deletes
+    /// the graph's tabs and drafts and nothing else: its saved query, its settings, its place in
+    /// the list. Cancelled, nothing is deleted.
+    #[gpui::test]
+    fn clearing_a_local_workspace_asks_and_deletes_only_tabs(cx: &mut TestAppContext) {
+        let (registry, servers, _asked) = studio_with_servers(cx);
+        let notes = listed(&servers[0], "notes", cx);
+        let places = places_in_a_folder();
+        save_tabs(&places, &notes);
+        let queries = places.data_dir.join("queries");
+        std::fs::create_dir_all(&queries).unwrap();
+        let (pages, cx) = storage_page(places, cx);
+        let data = pages.read_with(cx, |pages, _| pages.places.data_dir.clone());
+        let saved_query = studio_settings::queries_dir_in(&data, &notes.key()).join("keep.gq");
+        std::fs::create_dir_all(saved_query.parent().unwrap()).unwrap();
+        std::fs::write(
+            &saved_query,
+            "query q() { match { $p: Person } return { $p.slug } }",
+        )
+        .unwrap();
+
+        // Asking deletes nothing; cancelling leaves it all.
+        click("clear-workspace-0", cx);
+        assert_eq!(
+            pages.read_with(cx, |p, _| p.clearing.clone()),
+            Some(notes.key())
+        );
+        assert!(pages.read_with(cx, |p, _| graph_move::has_workspace(
+            &p.places,
+            &notes.key()
+        )));
+        click("clear-workspace-no-0", cx);
+        assert_eq!(pages.read_with(cx, |p, _| p.clearing.clone()), None);
+        assert!(studio_workspace::workspace_file(&data, &notes.key()).exists());
+
+        // Confirmed: the tabs go, the queries and the list stay.
+        click("clear-workspace-0", cx);
+        click("clear-workspace-yes-0", cx);
+        assert!(!studio_workspace::workspace_file(&data, &notes.key()).exists());
+        assert!(saved_query.exists(), "a saved query is the person's");
+        assert!(registry.read_with(cx, |registry, _| registry.lists(&notes)));
+        let said = pages.read_with(cx, |p, _| p.said.clone()).unwrap();
+        assert_eq!(said, ("Cleared notes.".into(), false));
+        // With nothing left saved the button is off.
+        assert!(pages.read_with(cx, |p, _| p.clearing.is_none()));
+    }
+
+    /// A graph open in a window cannot have its workspace cleared, and the page says why; one
+    /// opened after the person was asked is refused when they confirm, and nothing is deleted.
+    #[gpui::test]
+    fn clearing_is_refused_for_an_open_graph_and_checked_again_at_the_end(cx: &mut TestAppContext) {
+        let (_registry, servers, _asked) = studio_with_servers(cx);
+        cx.update(listed_graphs::init);
+        let notes = listed(&servers[0], "notes", cx);
+        let places = places_in_a_folder();
+        save_tabs(&places, &notes);
+        let (pages, cx) = storage_page(places, cx);
+        // Asked while nothing has it open.
+        click("clear-workspace-0", cx);
+        assert_eq!(
+            pages.read_with(cx, |p, _| p.clearing.clone()),
+            Some(notes.key())
+        );
+        // A window opens the graph before the person confirms.
+        let (workspace, window) = cx.add_window_view(Workspace::new);
+        window.update(|window, cx| {
+            let focus = workspace.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+        });
+        window.dispatch_action(studio_actions::workspace::OpenListedGraph {
+            key: notes.key(),
+            new_window: false,
+        });
+        window.run_until_parked();
+        click("clear-workspace-yes-0", cx);
+        let said = pages.read_with(cx, |p, _| p.said.clone()).unwrap();
+        assert_eq!(
+            said,
+            ("Not cleared: Close notes in its window first.".into(), true)
+        );
+        assert!(pages.read_with(cx, |p, _| graph_move::has_workspace(
+            &p.places,
+            &notes.key()
+        )));
+        // Offered again, the button is off and says why; a click asks nothing.
+        click("clear-workspace-0", cx);
+        assert_eq!(pages.read_with(cx, |p, _| p.clearing.clone()), None);
+    }
+
+    /// A workspace that cannot be removed is said, not hidden, and the page stays usable.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_clearing_that_fails_says_so(cx: &mut TestAppContext) {
+        let (_registry, servers, _asked) = studio_with_servers(cx);
+        let notes = listed(&servers[0], "notes", cx);
+        let places = places_in_a_folder();
+        // A directory where the file should be.
+        std::fs::create_dir_all(studio_workspace::workspace_file(
+            &places.data_dir,
+            &notes.key(),
+        ))
+        .unwrap();
+        let (pages, cx) = storage_page(places, cx);
+        click("clear-workspace-0", cx);
+        click("clear-workspace-yes-0", cx);
+        let (words, error) = pages.read_with(cx, |p, _| p.said.clone()).unwrap();
+        assert!(
+            error && words.starts_with("Not cleared:") && words.contains("could not be removed"),
+            "{words}"
+        );
+    }
+
+    /// Hidden graphs are listed on the Connections page with no source offering them, and Show
+    /// puts one back in the picker without touching anything else.
+    #[gpui::test]
+    fn hidden_graphs_are_shown_again_from_connections(cx: &mut TestAppContext) {
+        let (_registry, _servers, _asked) = studio_with_servers(cx);
+        cx.update(|cx| {
+            command_palette::graph_prefs::hide(
+                command_palette::graph_prefs::Hidden {
+                    key: "server:https://gone.test/ghost".into(),
+                    name: "ghost".into(),
+                    place: "gone.test".into(),
+                },
+                cx,
+            )
+        });
+        let (pages, cx) = cx.add_window_view(|_, cx| {
+            graph_pages::GraphPages::with_places(
+                graph_pages::Page::Connections,
+                places_in_a_folder(),
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        click("show-hidden-0", cx);
+        assert!(
+            cx.update(|_, cx| command_palette::graph_prefs::hidden(cx))
+                .is_empty()
+        );
+        assert!(cx.debug_bounds("show-hidden-0").is_none());
+        let said = pages.read_with(cx, |p, _| p.said.clone()).unwrap();
+        assert!(!said.1 && said.0.contains("ghost"));
+    }
+
+    /// The picker, a status mark and a link lead to Settings › Connections: the tab opens on it.
+    /// A pasted address goes to the Add connection dialog over it, with the address in its field
+    /// and the keyboard there.
+    #[gpui::test]
+    fn the_picker_and_links_open_settings_on_connections(cx: &mut TestAppContext) {
+        let (_registry, _servers, _asked) = studio_with_servers(cx);
+        cx.update(|cx| {
+            cx.bind_keys([gpui::KeyBinding::new("enter", menu::Confirm, None)]);
+        });
+        let (workspace, cx) = cx.add_window_view(Workspace::new);
+        workspace.update_in(cx, |workspace, window, cx| {
+            open_connections(workspace, None, window, cx)
+        });
+        cx.run_until_parked();
+        let view = workspace.read_with(cx, |workspace, _| {
+            workspace
+                .all_items()
+                .find_map(|item| item.to_any().downcast::<settings_view::SettingsView>().ok())
+                .expect("the settings tab is open")
         });
         assert_eq!(
-            left,
-            [shown],
-            "the graph shown stays until its window closes it"
+            view.read_with(cx, |view, _| view.section()),
+            Some("Connections")
+        );
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.toggle_modal(window, cx, |window, cx| {
+                add_connection::AddConnectionModal::new(
+                    Some("https://typed.test".into()),
+                    window,
+                    cx,
+                )
+            });
+        });
+        let modal = workspace
+            .read_with(cx, |workspace, _| {
+                workspace.active_modal::<add_connection::AddConnectionModal>()
+            })
+            .expect("the dialog is open");
+        let (typed, error, looking) = modal.read_with(cx, |modal, cx| modal.state(cx));
+        assert_eq!(
+            (typed.as_str(), error, looking),
+            ("https://typed.test", None, false)
+        );
+        assert!(
+            cx.update(|window, cx| modal.read(cx).focus_handle(cx).contains_focused(window, cx))
+        );
+    }
+
+    /// Omnigraph Cloud's sign-in is offered only while it is what can be done: Cloud on at its own
+    /// address, signed out (or a sign-in that could not start, which asking again retries). Not
+    /// signed in, even to no organization; not under way; not off, not another plane; and it
+    /// starts the plane's own sign-in, the one Settings offers, with no second mechanism.
+    #[gpui::test]
+    fn cloud_sign_in_is_offered_only_while_it_is_what_can_be_done(cx: &mut TestAppContext) {
+        let (registry, _servers, _asked) = studio_with_servers(cx);
+        cx.update(register_cloud_sign_in);
+        let offered = |cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                studio_actions::registry::is_available(&SignInToOmnigraphCloud, cx)
+                    && cloud_to_sign_in(cx).is_some()
+            })
+        };
+        assert!(!offered(cx), "Cloud is off: no plane");
+        let plane = registry.update(cx, |registry, cx| {
+            registry.hold_cloud_for_tests(studio_settings::OMNIGRAPH_CLOUD, cx)
+        });
+        // At launch a plane is "offered" until the keychain's read of a kept sign-in is over:
+        // asking then would drop the kept one for a new sign-in.
+        assert!(!offered(cx), "the kept sign-in is still being read");
+        cx.run_until_parked();
+        assert!(offered(cx), "signed out");
+        plane.update(cx, |plane, cx| plane.unavailable_for_test("no network", cx));
+        assert!(offered(cx), "a sign-in that could not start is asked again");
+        plane.update(cx, |plane, cx| plane.waiting_for_test(cx));
+        assert!(
+            !offered(cx),
+            "under way: its own surfaces say so and cancel it"
+        );
+        plane.update(cx, |plane, cx| {
+            plane.signed_in_for_test(Vec::new(), Vec::new(), cx)
+        });
+        assert!(
+            !offered(cx),
+            "signed in to no organization is the waitlist's"
+        );
+        plane.update(cx, |plane, cx| {
+            plane.signed_in_for_test(
+                vec![control_client::OrganizationSummary {
+                    organization_id: "org_1".into(),
+                    name: None,
+                }],
+                Vec::new(),
+                cx,
+            )
+        });
+        assert!(!offered(cx), "signed in");
+        // A custom plane, or Cloud's address when it is not the default, is not Cloud.
+        let custom = registry.update(cx, |registry, cx| {
+            registry.hold_cloud_for_tests("https://plane.example.test", cx)
+        });
+        assert!(
+            !offered(cx),
+            "the default plane is custom now, and Cloud is not it"
+        );
+        let _ = custom;
+    }
+
+    /// The two actions that name a server cannot be built without one, so the palette, which
+    /// builds what it lists from an empty object, offers neither; a row's button builds them.
+    #[gpui::test]
+    fn actions_that_need_a_server_are_not_offered_by_the_palette(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            for name in ["studio::ConnectWithToken", "studio::OpenGraphById"] {
+                assert!(
+                    cx.build_action(name, None).is_err(),
+                    "{name} built with no server"
+                );
+                assert!(
+                    cx.build_action(name, Some(serde_json::json!({"server": "https://a.test"})))
+                        .is_ok(),
+                    "{name} builds with one"
+                );
+            }
+        });
+    }
+
+    /// The action starts the plane's own sign-in: its state leaves "offered" at once (no browser,
+    /// no network here: the plane's fake transport answers nothing), and nothing starts when it
+    /// is not offered.
+    #[gpui::test]
+    fn the_action_starts_the_planes_own_sign_in(cx: &mut TestAppContext) {
+        let (registry, _servers, _asked) = studio_with_servers(cx);
+        cx.update(register_cloud_sign_in);
+        let (_workspace, cx) = cx.add_window_view(Workspace::new);
+        cx.dispatch_action(SignInToOmnigraphCloud);
+        let plane = registry.update(cx, |registry, cx| {
+            registry.hold_cloud_for_tests(studio_settings::OMNIGRAPH_CLOUD, cx)
+        });
+        // Once the launch's read of what the keychain kept is over.
+        cx.run_until_parked();
+        let state = |cx: &mut gpui::VisualTestContext| {
+            plane.read_with(cx, |plane, _| {
+                matches!(
+                    plane.sign_in_state(),
+                    graph_store::sign_in::SignIn::Offered { .. }
+                )
+            })
+        };
+        assert!(state(cx));
+        cx.dispatch_action(SignInToOmnigraphCloud);
+        assert!(
+            !state(cx),
+            "the sign-in began: Settings' Cancel is the way out"
+        );
+    }
+
+    /// A row's "Connect…" and "Open by ID…" ask in a dialog over the page, for the server they
+    /// name; a server no longer held asks nothing.
+    #[gpui::test]
+    fn a_row_asks_in_a_dialog_for_the_server_it_names(cx: &mut TestAppContext) {
+        let (_registry, servers, _asked) = studio_with_servers(cx);
+        let url = servers[0].read_with(cx, |c, _| c.server.url.clone());
+        let (workspace, cx) = cx.add_window_view(Workspace::new);
+        workspace.update_in(cx, |workspace, window, cx| {
+            prompt_connection(
+                workspace,
+                connection_prompt::Ask::Token,
+                "https://gone.test",
+                window,
+                cx,
+            )
+        });
+        assert!(
+            workspace
+                .read_with(cx, |w, _| w
+                    .active_modal::<connection_prompt::ConnectionPrompt>())
+                .is_none()
+        );
+        workspace.update_in(cx, |workspace, window, cx| {
+            prompt_connection(workspace, connection_prompt::Ask::Token, &url, window, cx)
+        });
+        assert!(
+            workspace
+                .read_with(cx, |w, _| w
+                    .active_modal::<connection_prompt::ConnectionPrompt>())
+                .is_some()
         );
     }
 

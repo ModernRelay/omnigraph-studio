@@ -588,7 +588,9 @@
       "tab": "studio_palette::NextScope",
       "shift-tab": "studio_palette::PreviousScope",
       "cmd-enter": "menu::SecondaryConfirm",
-      "cmd-d": "studio_palette::TogglePinnedGraph"
+      "cmd-d": "studio_palette::TogglePinnedGraph",
+      "cmd-.": "studio_palette::OpenGraphMenu",
+      "shift-f10": "studio_palette::OpenGraphMenu"
     }
   }
 ]

@@ -1,4 +1,4 @@
-//! The graph list's actions (spec 053): open a graph of the list, take one out, and give one the
+//! The graph list's actions (spec 053): open a graph of the list, and give one the
 //! address its source names now. The palette's Graphs scope offers them by an address's key;
 //! Studio runs them here, where its windows and what it saves of a graph are known.
 
@@ -8,7 +8,7 @@ use std::rc::Rc;
 use gpui::{AnyWindowHandle, App, Entity, Subscription};
 use graph_store::graph_list::Address;
 use graph_store::{ConnectionRegistry, GraphSession, Loadable};
-use studio_actions::workspace::{OpenListedGraph, RemoveListedGraph, UpdateListedGraph};
+use studio_actions::workspace::{OpenListedGraph, UpdateListedGraph};
 use studio_workspace::{ToastKind, Workspace};
 
 /// Registers the actions with every new workspace. Each reads every window's workspace, this
@@ -20,10 +20,6 @@ pub(crate) fn init(cx: &mut App) {
         workspace.register_action(|_, action: &OpenListedGraph, window, cx| {
             let (this, here, action) = (cx.entity(), window.window_handle(), action.clone());
             cx.defer(move |cx| open_listed(this, here, &action, cx));
-        });
-        workspace.register_action(|_, action: &RemoveListedGraph, window, cx| {
-            let (this, key) = (cx.entity(), action.key.clone());
-            window.defer(cx, move |_, cx| remove_listed(&this, &key, cx));
         });
         workspace.register_action(|_, action: &UpdateListedGraph, window, cx| {
             let (this, key) = (cx.entity(), action.key.clone());
@@ -200,23 +196,31 @@ fn open_in_a_window(address: &Address, cx: &App) -> Option<String> {
         .then(|| format!("Close {} in its window first.", address.graph))
 }
 
-/// Takes the graph at `key` out of the list and deletes what Studio keeps of it here. A graph a
-/// window has open, or is opening with, is closed first by the person.
-fn remove_listed(workspace: &Entity<Workspace>, key: &str, cx: &mut App) {
+/// Why the graph at `key` cannot have its local workspace cleared now: a window has it open or
+/// is opening with it, whose session saves its tabs under the graph's address. Asked when the
+/// person is offered the choice, and again when they confirm it.
+pub(crate) fn clear_refusal(key: &str, cx: &App) -> Option<String> {
+    let address = listed(key, cx)?;
+    open_in_a_window(&address, cx)
+}
+
+/// Clears the local workspace of the graph at `key`, the tabs and drafts Studio keeps for it
+/// on this computer ([`crate::graph_move::clear_workspace`]), and nothing else: the graph is
+/// not touched, nor its queries, saved views, settings, name, pin or hiding. Refused when a
+/// window has the graph open or is opening with it, which is checked here, at the time it
+/// runs, whatever was shown when the person was asked. `Ok` says whether anything was there.
+pub(crate) fn clear_local_workspace(
+    key: &str,
+    places: &crate::graph_move::Places,
+    cx: &App,
+) -> Result<bool, String> {
     let Some(address) = listed(key, cx) else {
-        return;
+        return Err("That graph is no longer in your list.".to_owned());
     };
     if let Some(message) = open_in_a_window(&address, cx) {
-        return refuse(workspace, message, cx);
+        return Err(message);
     }
-    ConnectionRegistry::global(cx).update(cx, |registry, cx| registry.remove_entry(&address, cx));
-    // A pin or a recent place for a graph the person removed would bring it back unasked.
-    command_palette::graph_prefs::forget(&address.key(), cx);
-    if let Err(error) =
-        crate::graph_move::delete_saved_state(&crate::graph_move::Places::real(), &address.key())
-    {
-        log::warn!("Studio could not delete what it kept of a graph removed: {error}");
-    }
+    crate::graph_move::clear_workspace(places, &address.key())
 }
 
 /// Gives the graph at `key` the address its operator-file target has now; what Studio keeps of

@@ -222,12 +222,8 @@ pub enum Group {
     Node,
     /// Studio's own actions.
     Studio,
-    /// The ways to add more: an address, a control plane's sign-in, the clusters.
+    /// The way on to Settings › Connections.
     Way,
-    /// What a source offers to add.
-    Offer,
-    /// Each control plane's clusters and their graphs.
-    Cluster,
     /// Actions from Zed's crates, such as the editor's.
     Other,
 }

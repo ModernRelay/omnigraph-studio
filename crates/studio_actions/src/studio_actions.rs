@@ -438,6 +438,12 @@ pub mod workspace {
             About: person(Window).unbound(),
             /// Open Studio's settings.
             OpenSettings: person(Window),
+            /// Sign in to Omnigraph Cloud in your browser: one sign-in lists every organization you
+            /// belong to, with its clusters. Offered while Omnigraph Cloud is on and you are signed
+            /// out.
+            SignInToOmnigraphCloud: person(Outside)
+                .unbound()
+                .when("Omnigraph Cloud is off, or you are signed in to it already."),
             /// Switch the window's graph to another branch.
             SwitchBranch: person(Window),
             /// Open a new window.
@@ -489,6 +495,50 @@ pub mod workspace {
         ]
     );
 
+    /// Open Settings › Connections: every source of graphs, with what each needs, its sign-in or
+    /// token, and its graphs.
+    #[derive(Clone, Debug, Default, PartialEq, Deserialize, JsonSchema, Action)]
+    #[action(namespace = studio)]
+    #[serde(default)]
+    pub struct OpenConnections {
+        /// The key of a control plane whose row to show first: what a link to one of its
+        /// clusters asks the person to sign in to.
+        pub plane: Option<String>,
+    }
+    entry!(OpenConnections: person(Window).unbound());
+
+    /// Add a connection: look at a server's or a control plane's address and add what answers
+    /// there.
+    #[derive(Clone, Debug, Default, PartialEq, Deserialize, JsonSchema, Action)]
+    #[action(namespace = studio)]
+    #[serde(default)]
+    pub struct AddConnection {
+        /// An address to put in the dialog's field, ready to look at: what was pasted where the
+        /// action was asked for.
+        pub address: Option<String>,
+    }
+    entry!(AddConnection: person(Window).unbound());
+
+    /// Connect to a server with a token: a dialog asks for it, and Studio keeps it in the keychain
+    /// for that address. It names its server, so the palette cannot build it: a row's button runs
+    /// it.
+    #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
+    #[action(namespace = studio)]
+    pub struct ConnectWithToken {
+        /// The server's address, as Settings › Connections lists it.
+        pub server: String,
+    }
+    entry!(ConnectWithToken: person(Window).unbound());
+
+    /// Open a graph by its ID on a server that lists none to you: a dialog asks for the ID.
+    #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
+    #[action(namespace = studio)]
+    pub struct OpenGraphById {
+        /// The server's address, as Settings › Connections lists it.
+        pub server: String,
+    }
+    entry!(OpenGraphById: person(Window).unbound());
+
     /// Join the Omnigraph Cloud waitlist: opens its page on omnigraph.dev in the browser.
     /// Studio sends nothing itself. Offered while Omnigraph Cloud is on at its own address and
     /// no sign-in there is in an organization (spec 047).
@@ -521,16 +571,6 @@ pub mod workspace {
         pub new_window: bool,
     }
     entry!(OpenListedGraph: person(Window).unbound());
-
-    /// Take a graph out of your list, by its address's key, and delete what Studio keeps of it
-    /// on this computer: its tabs, drafts and saved queries. The graph itself is not touched.
-    /// Asked first, where it is offered.
-    #[derive(Clone, Debug, PartialEq, serde::Deserialize, schemars::JsonSchema, gpui::Action)]
-    #[action(namespace = studio)]
-    pub struct RemoveListedGraph {
-        pub key: String,
-    }
-    entry!(RemoveListedGraph: person(Outside).unbound());
 
     /// Give a graph of your list the address its source names now (spec 053, a changed
     /// source), by its address's key; what Studio keeps of it moves with it.
@@ -614,6 +654,10 @@ pub mod palette {
             /// Pin the highlighted graph at the top of Open a graph, or unpin it. A pin is a
             /// place in the picker: it adds no graph and removes none.
             TogglePinnedGraph: person(Window),
+            /// Open the highlighted graph's menu: Pin, Rename, Copy address and Hide. Every
+            /// choice is local to this computer: none changes the graph, its server or its
+            /// saved work.
+            OpenGraphMenu: person(Window),
         ]
     );
 

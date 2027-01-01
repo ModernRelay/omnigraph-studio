@@ -83,7 +83,7 @@ fn every_action_has_an_entry_or_its_owners_row(cx: &App) {
 
 /// An entry that declares a condition has it from the crate that handles the action, once
 /// Studio starts: the three update actions, whose conditions `studio_actions::offered` held
-/// before the registry.
+/// before the registry, and Omnigraph Cloud's sign-in (spec 068).
 fn every_declared_condition_is_given(cx: &App) {
     let conditional: BTreeSet<&str> = registry::entries()
         .filter(|(_, entry)| matches!(entry.available(), Available::When(_)))
@@ -92,6 +92,7 @@ fn every_declared_condition_is_given(cx: &App) {
     assert_eq!(
         conditional,
         BTreeSet::from([
+            "studio::SignInToOmnigraphCloud",
             "studio_update::CheckForUpdates",
             "studio_update::DownloadUpdate",
             "studio_update::RestartToUpdate",

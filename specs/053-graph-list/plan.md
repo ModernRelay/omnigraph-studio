@@ -1,6 +1,6 @@
 # 053: Studio's graph list, where graphs come from, and links to them
 
-Status: built · 2026-12-04. Its `omnigraph-config` is ModernRelay/omnigraph#1664, merged as
+Status: built · 2026-12-04; its Remove… is replaced by Hide and Clear local workspace… ([067](../067-graph-visibility/plan.md)). Its `omnigraph-config` is ModernRelay/omnigraph#1664, merged as
 `140d90bd` on `main` (2026-12-09) and released in `v0.18.1` (2026-12-10), the tag Studio links.
 Corrections below. The Open a graph picker's three views (Graphs, Add, Clusters) are replaced by
 [059](../059-unified-graph-picker/plan.md)'s one list and Connections.

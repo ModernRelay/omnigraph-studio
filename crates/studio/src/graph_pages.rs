@@ -1,0 +1,330 @@
+//! Settings › Connections' hidden graphs and Settings › Storage (spec 067): what the graph picker
+//! leaves out of its sight, and what Studio keeps on this computer for a graph. Three things that were one
+//! "Remove" are three separate, named choices:
+//!
+//! - **Selecting** a graph is the picker's, and it never deletes (spec 059).
+//! - **Hiding** a graph is local presentation: the picker leaves it out, whichever source
+//!   offers it, until it is shown again here. It closes no window and deletes nothing.
+//! - **Clearing a local workspace** is the one deletion: a graph's open tabs and unsaved
+//!   drafts, after a confirmation that says what goes and what stays. It is offered only for a
+//!   graph no window has open, and asked again when it runs.
+//!
+//! The sources themselves, with their sign-in, token and graphs, are the page above the hidden
+//! graphs ([`crate::connections_page`], spec 068).
+
+use command_palette::graph_prefs::{self, Hidden};
+use gpui::{AnyElement, Context, SharedString, Subscription};
+use graph_store::ConnectionRegistry;
+use graph_store::graph_list::{Address, Entry};
+use studio_ui::ds::{self, Dotted as _, Tipped as _, space};
+use ui::prelude::*;
+
+use crate::graph_move::{self, Places};
+use crate::listed_graphs;
+
+/// Which of the two pages is drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Page {
+    Connections,
+    Storage,
+}
+
+impl Page {
+    /// Whether a search for `query` (lower case) is for this page: its headings and what it
+    /// offers, as the settings' own search matches a title.
+    pub(crate) fn found_by(self, query: &str) -> bool {
+        let words: &[&str] = match self {
+            Page::Connections => &[
+                "connection",
+                "sources",
+                "hidden graphs",
+                "hide",
+                "manage",
+                "token",
+                "sign in",
+                "server",
+            ],
+            Page::Storage => &["storage", "clear", "workspace", "tabs", "drafts"],
+        };
+        words.iter().any(|word| word.contains(query))
+    }
+}
+
+/// The pages' state: the graph whose clearing the person is being asked to confirm, and what the
+/// last choice said.
+pub(crate) struct GraphPages {
+    page: Page,
+    pub(crate) places: Places,
+    /// The graph, by its address's key, whose confirmation shows.
+    pub(crate) clearing: Option<String>,
+    /// What the last Clear or Show said, and whether it went wrong.
+    pub(crate) said: Option<(SharedString, bool)>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl GraphPages {
+    pub(crate) fn new(page: Page, cx: &mut Context<Self>) -> Self {
+        Self::with_places(page, Places::real(), cx)
+    }
+
+    pub(crate) fn with_places(page: Page, places: Places, cx: &mut Context<Self>) -> Self {
+        let mut subscriptions = Vec::new();
+        if let Some(registry) = ConnectionRegistry::try_global(cx) {
+            subscriptions.push(cx.observe(&registry, |_, _, cx| cx.notify()));
+        }
+        Self {
+            page,
+            places,
+            clearing: None,
+            said: None,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    /// Shows the hidden graph at `key` in the picker again.
+    fn show_again(&mut self, hidden: &Hidden, cx: &mut Context<Self>) {
+        graph_prefs::show(&hidden.key, cx);
+        self.said = Some((
+            format!("{} is back in the picker.", hidden.name).into(),
+            false,
+        ));
+        cx.notify();
+    }
+
+    /// Asks the person to confirm clearing the graph at `key`: nothing is deleted yet.
+    fn ask_to_clear(&mut self, key: String, cx: &mut Context<Self>) {
+        self.clearing = Some(key);
+        self.said = None;
+        cx.notify();
+    }
+
+    fn cancel_clearing(&mut self, cx: &mut Context<Self>) {
+        self.clearing = None;
+        cx.notify();
+    }
+
+    /// Clears the confirmed graph's local workspace. The window check is made again here, as the
+    /// graph may have been opened since the person was asked, and what goes wrong is said.
+    fn clear(&mut self, address: &Address, cx: &mut Context<Self>) {
+        self.clearing = None;
+        self.said = Some(
+            match listed_graphs::clear_local_workspace(&address.key(), &self.places, cx) {
+                Ok(true) => (format!("Cleared {}.", address.graph).into(), false),
+                Ok(false) => (
+                    format!("Nothing was saved for {}.", address.graph).into(),
+                    false,
+                ),
+                Err(message) => (format!("Not cleared: {message}").into(), true),
+            },
+        );
+        cx.notify();
+    }
+
+    /// The hidden graphs, each with Show: the end of Settings › Connections.
+    pub(crate) fn connections(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let hidden = graph_prefs::hidden(cx);
+        let rows: Vec<AnyElement> = hidden
+            .iter()
+            .enumerate()
+            .map(|(index, graph)| {
+                let shown = graph.clone();
+                let button = ds::button(("show-hidden", index), "Show")
+                    .style(ButtonStyle::Outlined)
+                    .tip(ds::tooltip(format!(
+                        "Show {} in the graph picker again",
+                        graph.name
+                    )))
+                    .on_click(cx.listener(move |this, _, _, cx| this.show_again(&shown, cx)));
+                let row = ds::setting_row(
+                    ("hidden-graph", index),
+                    graph.name.clone(),
+                    graph.place.clone(),
+                    div()
+                        .debug_selector(move || format!("show-hidden-{index}"))
+                        .child(button),
+                    None,
+                );
+                let row = v_flex().child(row);
+                if index + 1 < hidden.len() {
+                    row.border_b_1().dotted(cx).into_any_element()
+                } else {
+                    row.into_any_element()
+                }
+            })
+            .collect();
+        let said = self.said.clone();
+        // Nothing hidden, nothing to show again: no empty list, unless an action has a word to say.
+        if rows.is_empty() && said.is_none() {
+            return div().into_any_element();
+        }
+        v_flex()
+            .w_full()
+            .gap(px(space::BETWEEN))
+            .child(
+                v_flex()
+                    .gap(px(space::SM))
+                    .child(ds::text::body("Hidden graphs"))
+                    .child(ds::text::muted("Show a hidden graph in the picker again."))
+                    .child(if rows.is_empty() {
+                        ds::card(cx)
+                            .px(px(space::XL))
+                            .py(px(space::LG))
+                            .child(ds::text::muted("No hidden graphs."))
+                            .into_any_element()
+                    } else {
+                        ds::card(cx)
+                            .px(px(space::XL))
+                            .children(rows)
+                            .into_any_element()
+                    })
+                    .children(said.map(|(words, error)| said_line(words, error))),
+            )
+            .into_any_element()
+    }
+
+    /// The Storage page: each graph of the list, with what clearing its local workspace deletes
+    /// and keeps.
+    pub(crate) fn storage(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let registry = ConnectionRegistry::try_global(cx);
+        let mut entries: Vec<Entry> = registry
+            .map(|registry| registry.read(cx).entries().to_vec())
+            .unwrap_or_default();
+        entries.sort_by_key(|entry| {
+            graph_store::graph_list::order_key(&entry.address.copy_text(), &entry.address.graph)
+        });
+        let count = entries.len();
+        let rows: Vec<AnyElement> = entries
+            .into_iter()
+            .enumerate()
+            .map(|(index, entry)| self.storage_row(index, count, &entry, cx))
+            .collect();
+        let said = self.said.clone();
+        v_flex()
+            .w_full()
+            .gap(px(space::BETWEEN))
+            .child(
+                v_flex()
+                    .gap(px(space::SM))
+                    .child(ds::text::muted(
+                        "Clear saved tabs, layout and unsaved drafts on this computer. Saved \
+                         queries and views stay.",
+                    ))
+                    .child(if rows.is_empty() {
+                        ds::card(cx)
+                            .px(px(space::XL))
+                            .py(px(space::LG))
+                            .child(ds::text::muted("No graphs yet."))
+                            .into_any_element()
+                    } else {
+                        ds::card(cx)
+                            .px(px(space::XL))
+                            .children(rows)
+                            .into_any_element()
+                    })
+                    .children(said.map(|(words, error)| said_line(words, error))),
+            )
+            .into_any_element()
+    }
+
+    /// A graph's row: its name and address, and Clear local workspace…, which is off while a
+    /// window has the graph or nothing is saved, and says why. The confirmation replaces the
+    /// button, in the row, naming the graph and its address, what goes and what stays.
+    fn storage_row(
+        &mut self,
+        index: usize,
+        count: usize,
+        entry: &Entry,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let address = entry.address.clone();
+        let key = address.key();
+        let name = entry.label.clone().unwrap_or_else(|| address.graph.clone());
+        let where_it_is = address.copy_text();
+        let refusal = listed_graphs::clear_refusal(&key, cx);
+        let saved = graph_move::has_workspace(&self.places, &key);
+        let confirming = self.clearing.as_deref() == Some(key.as_str());
+        let row = if confirming {
+            let confirmed = address.clone();
+            let buttons = h_flex()
+                .gap(px(space::SM))
+                .child(
+                    div()
+                        .debug_selector(move || format!("clear-workspace-yes-{index}"))
+                        .child(
+                            ds::button(("clear-workspace-yes", index), "Clear workspace")
+                                .style(ButtonStyle::Filled)
+                                .on_click(
+                                    cx.listener(move |this, _, _, cx| this.clear(&confirmed, cx)),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .debug_selector(move || format!("clear-workspace-no-{index}"))
+                        .child(
+                            ds::button(("clear-workspace-no", index), "Cancel")
+                                .style(ButtonStyle::Outlined)
+                                .on_click(cx.listener(|this, _, _, cx| this.cancel_clearing(cx))),
+                        ),
+                );
+            ds::setting_row(
+                ("storage-graph", index),
+                format!("Clear {name}?"),
+                format!(
+                    "{where_it_is}. Deletes its saved tabs, layout and unsaved drafts. Saved \
+                     queries and views stay."
+                ),
+                buttons,
+                None,
+            )
+        } else {
+            let why = match (&refusal, saved) {
+                (Some(message), _) => Some(message.clone()),
+                (None, false) => Some("Nothing saved.".to_owned()),
+                (None, true) => None,
+            };
+            let key_to_ask = key.clone();
+            let button = ds::button(("clear-workspace", index), "Clear local workspace…")
+                .style(ButtonStyle::Outlined)
+                .disabled(why.is_some())
+                .when_some(why, |button, why| button.tip(ds::tooltip(why)))
+                .on_click(
+                    cx.listener(move |this, _, _, cx| this.ask_to_clear(key_to_ask.clone(), cx)),
+                );
+            let button = div()
+                .debug_selector(move || format!("clear-workspace-{index}"))
+                .child(button);
+            // Why it is off is on the row, not only the tooltip: a window has the graph.
+            let where_it_is = match &refusal {
+                Some(message) => {
+                    format!("{where_it_is}\n{message} Its tabs are saved as it closes.")
+                }
+                None => where_it_is,
+            };
+            ds::setting_row(("storage-graph", index), name, where_it_is, button, None)
+        };
+        let row = v_flex().child(row);
+        if index + 1 < count {
+            row.border_b_1().dotted(cx).into_any_element()
+        } else {
+            row.into_any_element()
+        }
+    }
+}
+
+fn said_line(words: SharedString, error: bool) -> AnyElement {
+    if error {
+        ds::text::error(words).into_any_element()
+    } else {
+        ds::text::meta(words).into_any_element()
+    }
+}
+
+impl Render for GraphPages {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        match self.page {
+            Page::Connections => self.connections(cx),
+            Page::Storage => self.storage(cx),
+        }
+    }
+}
