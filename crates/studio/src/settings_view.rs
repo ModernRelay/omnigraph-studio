@@ -1069,8 +1069,14 @@ impl Render for SettingsView {
             .size_full()
         };
         let chip_names: Vec<&'static str> = sections.clone();
+        // The chips keep their height up to half the tab, and scroll past it, so a short tab
+        // always leaves the page room.
         let chips = h_flex()
+            .id("settings-chips")
             .debug_selector(|| "settings-chips".into())
+            .flex_none()
+            .max_h_1_2()
+            .overflow_y_scroll()
             .flex_wrap()
             .gap(px(space::XS))
             .px(px(space::PAGE))
@@ -1090,10 +1096,12 @@ impl Render for SettingsView {
                     }))
             }));
         let nav = v_flex()
+            .id("settings-nav")
             .debug_selector(|| "settings-nav".into())
             .w(px(ds::size::NAV))
             .flex_none()
             .h_full()
+            .overflow_y_scroll()
             .pt(px(space::PAGE))
             .gap(px(space::WITHIN))
             .border_r_1()
@@ -1172,6 +1180,7 @@ impl Render for SettingsView {
         // The sources lead their page; a search finds them among the settings it lists.
         let sources_first = connections_shown && !searching;
         let body = v_flex()
+            .debug_selector(|| "settings-body".into())
             .w_full()
             .max_w(px(ds::size::READING_WIDTH))
             .gap(px(space::BETWEEN))
@@ -1347,9 +1356,11 @@ impl Render for SettingsView {
                     .child(page)
                     .into_any_element()
             } else {
+                // `h_flex` centres its children across; the page and the section list take the
+                // tab's height, or the page is as tall as its content and never scrolls.
                 h_flex()
                     .size_full()
-                    .items_start()
+                    .items_stretch()
                     .child(nav)
                     .child(page)
                     .into_any_element()
@@ -1715,5 +1726,76 @@ mod tests {
         cx.update(|window, _| window.remove_window());
         cx.run_until_parked();
         assert_eq!(writes.get(), 1);
+    }
+
+    /// Scrolls the wheel by `dy` (negative moves the content up) at `at`.
+    fn wheel(at: gpui::Point<Pixels>, dy: f32, cx: &mut VisualTestContext) {
+        cx.simulate_event(gpui::ScrollEvent {
+            position: at,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(dy))),
+            modifiers: gpui::Modifiers::none(),
+            touch_phase: gpui::TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
+        });
+        cx.run_until_parked();
+    }
+
+    /// A settings page taller than the tab scrolls with the wheel, top to bottom and back, at the
+    /// widest and at the compact width, in a tab too short to hold it: the page takes the tab's
+    /// height, so the wheel has something to scroll and its end is reachable. The section list
+    /// (a column, or chips) scrolls too where the tab is short, so no section is out of reach.
+    #[gpui::test]
+    fn a_tall_page_scrolls_top_to_bottom_and_back(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            editor::init(cx);
+            studio_settings::init_test(cx);
+            graph_store::ConnectionRegistry::init_for_tests(cx);
+        });
+        let (view, cx): (_, &mut VisualTestContext) =
+            cx.add_window_view(|window, cx| SettingsView::new(None, crate::tell, window, cx));
+        for (width, height) in [
+            (1000., 320.),
+            (400., 320.),
+            (1000., 200.),
+            (400., 240.),
+            (400., 160.),
+        ] {
+            cx.simulate_resize(gpui::size(px(width), px(height)));
+            view.update(cx, |view, cx| {
+                view.section = Some(CONNECTION);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            cx.run_until_parked();
+            let at = gpui::point(px(width - 60.), px(height - 40.));
+            let start = cx.debug_bounds("connections-address").expect("drawn").top();
+            let body = cx.debug_bounds("settings-body").expect("the page body");
+            assert!(
+                body.bottom() > px(height),
+                "{width}x{height}: the page is taller than the tab"
+            );
+            // Down, past the end.
+            for _ in 0..30 {
+                wheel(at, -400., cx);
+            }
+            let moved = cx.debug_bounds("connections-address").map(|b| b.top());
+            assert!(
+                moved.is_none_or(|top| top < start),
+                "{width}x{height}: the wheel moved the page ({start:?} → {moved:?})"
+            );
+            let body = cx.debug_bounds("settings-body").expect("the page body");
+            assert!(
+                body.bottom() <= px(height),
+                "{width}x{height}: the end of the page is reachable ({:?})",
+                body.bottom()
+            );
+            // And back to the top.
+            for _ in 0..30 {
+                wheel(at, 400., cx);
+            }
+            let back = cx.debug_bounds("connections-address").expect("drawn").top();
+            assert_eq!(back, start, "{width}x{height}: back at the top");
+        }
     }
 }
